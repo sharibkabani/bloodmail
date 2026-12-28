@@ -1,0 +1,125 @@
+/// Every shortcut you can change, what it is until you do, and how a key is written down.
+namespace bloodmail.hotkeys
+
+/// A key with what is held beside it. Always in one form, so two ways of typing the same thing are equal.
+@derive(Copy, Eq, Show)
+pub struct Key { pub key: ui.KeyIn, pub mods: ui.Mods }
+
+pub struct Action { pub id: str, pub group: str, pub name: str, pub usual: str }
+
+/// The name each is stored under, where Settings lists it, what it says there, and its usual key.
+const ACTIONS: [(str, str, str, str); 28] = [
+    ("next", "Getting around", "Next conversation", "j"), ("previous", "Getting around", "Previous conversation", "k")
+    ("search", "Getting around", "Search", "/"), ("command", "Getting around", "Every command", "cmd k")
+    ("refresh", "Getting around", "Check for new mail", "cmd r"), ("help", "Getting around", "Show these hotkeys", "?")
+    ("archive", "Handling mail", "Archive", "e"), ("trash", "Handling mail", "Move to bin", "#"), ("junk", "Handling mail", "Mark as junk", "!")
+    ("inbox", "Handling mail", "Move to inbox", "i"), ("unread", "Handling mail", "Mark unread", "u"), ("star", "Handling mail", "Star", "s")
+    ("snooze", "Handling mail", "Snooze", "h"), ("move", "Handling mail", "Move to a folder", "v"), ("undo", "Handling mail", "Undo", "z")
+    ("select", "Handling mail", "Select", "x"), ("down", "Handling mail", "Select the next one too", "shift j"), ("up", "Handling mail", "Select the one above too", "shift k")
+    ("all", "Handling mail", "Select everything", "cmd a")
+    ("compose", "Writing", "New message", "c"), ("reply", "Writing", "Reply", "r"), ("everyone", "Writing", "Reply to all", "a"), ("forward", "Writing", "Forward", "f")
+    ("find", "The open message", "Find in it", "cmd f"), ("print", "The open message", "Print it", "cmd p")
+    ("bigger", "The open message", "Bigger text", "cmd +"), ("smaller", "The open message", "Smaller text", "cmd -"), ("usual", "The open message", "Usual text size", "cmd 0")
+]
+
+/// Keys that always do the same, and what.
+pub const FIXED: [(str, str); 9] = [
+    ("↑ ↓", "Move through the list"), ("Return", "Open"), ("Space", "Read on"), ("Esc", "Back or close"), ("Delete", "Move to bin")
+    ("1 to 6", "Inbox tabs"), ("⌘N", "New message"), ("⌘Return", "Send"), ("⌘,", "Settings")
+]
+
+pub fn actions() -> Vec<Action> {
+    let out: Vec<Action> = []
+    for a in ACTIONS { out.push(Action { id: a.0.clone(), group: a.1.clone(), name: a.2.clone(), usual: a.3.clone() }) }
+    out
+}
+
+/// The key an action has until you change it.
+pub fn usual(id: str) -> Option<Key> {
+    for a in ACTIONS { if a.0 == id { return read(a.3) } }
+    .None
+}
+
+priv fn letter(c: u32) -> bool { c >= 'a' && c <= 'z' }
+
+/// What was pressed, in its one form, or nothing for a key that cannot be a shortcut.
+pub fn pressed(key: ui.KeyIn, mods: ui.Mods) -> Option<Key> {
+    match key {
+        .Char(c) => {
+            let (ch, m) = (c, mods)
+            if ch >= 'A' && ch <= 'Z' { ch += 32; m.shift = true }
+            // Shift is how you reach a symbol, not part of it. Plus shares its key with the equals sign.
+            else if !letter(ch) && ch < 128 { m.shift = false; if ch == '=' && m.cmd { ch = '+' } }
+            if ch <= ' ' || ch == 127 { .None } else { .Some(Key { key: .Char(ch), mods: m }) }
+        }
+        .F(n) => .Some(Key { key: .F(n), mods })
+        _ => .None
+    }
+}
+
+/// The ways this key can arrive.
+pub fn ways(k: Key) -> Vec<(ui.KeyIn, ui.Mods)> {
+    let .Char(c) = k.key else { return [(k.key, k.mods)] }
+    if letter(c) { return if k.mods.shift { [(k.key, k.mods), (ui.KeyIn.Char(c - 32), k.mods)] } else { [(k.key, k.mods)] } }
+    let out: Vec<(ui.KeyIn, ui.Mods)> = []
+    for shift in [false, true] {
+        out.push((k.key, ui.Mods { shift, ..k.mods }))
+        if c == '+' { out.push((ui.KeyIn.Char('='), ui.Mods { shift, ..k.mods })) }
+    }
+    out
+}
+
+/// "cmd shift k", the form it is stored in.
+pub fn write(k: Key) -> str {
+    let out = ""
+    for x in [(k.mods.ctrl, "ctrl "), (k.mods.opt, "opt "), (k.mods.shift, "shift "), (k.mods.cmd, "cmd ")] { if x.0 { out.push(x.1) } }
+    match k.key { .Char(c) => out.push_scalar(c), .F(n) => out.push("f$n"), _ => {} }
+    out
+}
+
+pub fn read(s: str) -> Option<Key> {
+    let mods = ui.Mods {}
+    for w in s.split(" ") {
+        match w.clone() {
+            "ctrl" => mods.ctrl = true, "opt" => mods.opt = true, "shift" => mods.shift = true, "cmd" => mods.cmd = true
+            x => {
+                if x.len() > 1 && x.starts_with("f") { let n = std.text.parse_u64(x[1..].clone()) ?? 0; return if n >= 1 && n <= 20 { .Some(Key { key: .F(n.to_u8()), mods }) } else { .None } }
+                // One character, however many bytes it takes.
+                let one: Option<Key> = .None
+                let n = 0u64
+                for c in x.chars() { n += 1; if n == 1 { one = pressed(.Char(c), mods) } }
+                return if n == 1 { one } else { .None }
+            }
+        }
+    }
+    .None
+}
+
+/// As a person would read it: ⇧⌘K.
+pub fn show(k: Key) -> str {
+    let out = ""
+    for x in [(k.mods.ctrl, "⌃"), (k.mods.opt, "⌥"), (k.mods.shift, "⇧"), (k.mods.cmd, "⌘")] { if x.0 { out.push(x.1) } }
+    match k.key { .Char(c) => out.push_scalar(if letter(c) { c - 32 } else { c }), .F(n) => out.push("F$n"), _ => {} }
+    out
+}
+
+/// What this key always does, if that cannot change.
+pub fn taken(k: Key) -> Option<str> {
+    let .Char(c) = k.key else { return .None }
+    let plain = !k.mods.cmd && !k.mods.ctrl && !k.mods.opt
+    if plain && c >= '1' && c <= '6' { return .Some("an inbox tab") }
+    if !k.mods.cmd || k.mods.ctrl || k.mods.opt || k.mods.shift { return .None }
+    match c { 'q' => .Some("Quit"), 'w' => .Some("Close"), 'h' => .Some("Hide"), 'm' => .Some("Minimize"), 'c' => .Some("Copy"), 'v' => .Some("Paste"), 'x' => .Some("Cut"), 'z' => .Some("Undo"), ',' => .Some("Settings"), 'n' => .Some("New message"), _ => .None }
+}
+
+/// What an action does when its key is pressed.
+pub fn does(id: str) -> bloodmail.app.Msg {
+    match id {
+        "next" => .Move(1), "previous" => .Move(-1), "search" => .Search, "command" => .Command, "refresh" => .Refresh, "help" => .Settings(.Hotkeys)
+        "archive" => .Do(.Archive), "trash" => .Do(.Trash), "junk" => .Do(.Junk), "inbox" => .Do(.Inbox), "unread" => .Do(.Unread), "star" => .Do(.Star)
+        "snooze" => .Choose(.Snooze), "move" => .Choose(.Move), "undo" => .Undo, "select" => .Mark, "down" => .Stretch(1), "up" => .Stretch(-1), "all" => .MarkAll
+        "compose" => .Compose, "reply" => .Reply(false), "everyone" => .Reply(true), "forward" => .Forward
+        "find" => .Find, "print" => .Print, "bigger" => .Zoom(1), "smaller" => .Zoom(-1), "usual" => .Zoom(0)
+        _ => .Bell
+    }
+}

@@ -151,6 +151,16 @@ static BOOL night(void) { return [[NSApp.effectiveAppearance bestMatchFromAppear
     look.submenu = looks;
     NSInteger at = 0;
     for (NSMenuItem *i in @[about, NSMenuItem.separatorItem, settings, look, NSMenuItem.separatorItem]) [app insertItem:i atIndex:at++];
+    // macOS adds its own search box to the menu it is told is Help.
+    NSMenu *help = [[NSMenu alloc] initWithTitle:@"Help"];
+    for (NSArray<NSString *> *l in @[@[@"Hotkeys", @"hotkeys"], @[@"Report a Bug…", @"bug"], @[@"Suggest an Idea…", @"idea"]]) {
+        NSMenuItem *i = [help addItemWithTitle:l[0] action:@selector(dock:) keyEquivalent:@""];
+        i.target = self; i.representedObject = l[1];
+    }
+    NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:@"Help" action:nil keyEquivalent:@""];
+    top.submenu = help;
+    [NSApp.mainMenu addItem:top];
+    NSApp.helpMenu = help;
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)i { i.state = [i.representedObject isEqual:g_look] ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
 

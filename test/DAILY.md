@@ -40,6 +40,11 @@ Automatic checks first: `blood test *_tests.blood`, `blood run bloodmail.live.ma
 22. New mail while the app is behind another window: a notification within
     3 seconds, with who, the subject and the first line. Click it: that message opens. The same with
     the window hidden, and for mail you send to yourself.
-23. Command-comma: every setting shows its state and changes it. Bloodmail > Appearance in the menu
-    bar: Light, Dark, and Match System while the Mac changes.
-24. Turn the network off and on. The app says so, then catches up without help.
+23. Settings, by mouse: every section, every switch and choice, a color, the strip of colors. Then by
+    arrow keys and Return alone. Type "dark": it is found. Bloodmail > Appearance in the menu bar:
+    Light, Dark, and Match System while the Mac changes.
+24. Give Archive a new key, use it, take a key from another action, reset. The Help menu opens a bug report
+    with the versions in it, and nothing from your mail.
+25. Watch it move: tabs under the pointer and on a click, J and K, the sidebar, search, Settings opening,
+    changing sections and closing, light to dark. Nothing jumps, and nothing is waited for.
+26. Turn the network off and on. The app says so, then catches up without help.

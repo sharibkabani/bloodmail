@@ -308,6 +308,13 @@ priv fn perform(move e: bloodmail.app.Effect, mut s: bloodmail.app.State, mut r:
         .AttachFiles { draft, paths } => attach(mut s, draft, paths)?
         .Copy(text) => { let _ = r.with_window(.Main) { mut w => let _ = w.clipboard_write(text) } }
         .Notify { title, subtitle, body, thread } => { let _ = try ui.desktop.notify(ui.desktop.Notification { identifier: .Some(thread), title, subtitle: if subtitle.is_empty() { .None } else { .Some(subtitle) }, body }) }
+        .Report(bug) => {
+            let cmd = std.sys.command("/usr/bin/sw_vers")
+            cmd.args = ["-productVersion"]
+            let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            let system = match out { .Some(o) => std.text.from_utf8_lossy(o.stdout).trim().clone(), .None => "" }
+            let _ = try ui.desktop.open_url(bloodmail.app.report_link(bug, system))
+        }
         .NotifySettings => {
             let cmd = std.sys.command("/usr/bin/open")
             cmd.args = ["x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=org.bloodmail.app"]

@@ -84,7 +84,7 @@ test "keys act on the open message, whatever the keyboard calls plus" {
         press(mut s, mut w, mut sh, "p", cmd)
         assert s.effects.any({ e => e is .InPage { js, .. } && js == "openFind()" }) && s.effects.any({ e => e is .Print })
         press(mut s, mut w, mut sh, ",", cmd)
-        assert s.sheet is .Palette(_) && s.commands()[0].name == "Notifications"
+        assert s.sheet is .Settings(p) && p.section == .General && s.settings(p)[1].name == "Notifications"
     }
 }
 
@@ -250,6 +250,72 @@ test "tabs keep room between them at any width, and a drop lands on the one it i
     }
 }
 
+/// The red line under the tabs, as it is drawn right now: where it starts and how wide it is.
+priv fn red_line(w: ui.Scene<bloodmail.app.Msg>) -> Option<(f32, f32)> {
+    let p = w.slab.shown
+    let out: Option<(f32, f32)> = .None
+    // The last one that thin: the space before the line is drawn first.
+    for i in 0..p.presented.len() { let r = p.presented[i]; if r.h == 2.0 && r.w < 100.0 && std.f32.abs(r.y - (bloodmail.app.HEAD_H + bloodmail.app.TABS_H - 2.0)) < 0.6 { out = .Some((r.x, r.w)) } }
+    out
+}
+
+priv fn middle(s: bloodmail.app.State, i: u64) -> f32 { s.side() + s.tab_edge(i) + 9.0 }
+
+test "tabs open, close and hand over the red line without a jump" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        s.mid_w = 353.0
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let t: u64 = 1_000_000_000
+        send(mut s, mut w, mut sh, .Tick { now_ns: t })
+        let left = bloodmail.app.SIDE_W
+        let y = bloodmail.app.HEAD_H + 15.0
+        let (social, before) = (middle(s, 4), red_line(w) ?? fail std.NotFound {})
+        assert std.f32.abs(before.0 - left - s.tab_edge(1)) < 1.0
+        // Pointing opens a tab but the line stays with the chosen one.
+        send(mut s, mut w, mut sh, .Move { x: social, y })
+        assert s.tab_over() == .Some(4) && s.tab == 0
+        for _ in 0..40u64 { t += 16_000_000; send(mut s, mut w, mut sh, .Tick { now_ns: t }) }
+        let after = red_line(w) ?? fail std.NotFound {}
+        assert std.f32.abs(after.1 - before.1) < 1.0
+        // Choosing it takes the line there in small steps, all one way, and soon.
+        for i in [ui.Input.Down { x: social, y }, ui.Input.Up { x: social, y }] { send(mut s, mut w, mut sh, i) }
+        assert s.tab == 4
+        let (at, landed, steps) = (after.0, 0u64, 0u64)
+        for f in 0..60u64 {
+            t += 16_000_000
+            send(mut s, mut w, mut sh, .Tick { now_ns: t })
+            let now = red_line(w) ?? fail std.NotFound {}
+            assert now.0 >= at - 0.6 && now.0 - at < 32.0
+            if now.0 - at > 0.6 { steps += 1; landed = f }
+            at = now.0
+        }
+        assert std.f32.abs(at - left - s.tab_edge(4)) < 1.0
+        assert steps >= 8 && landed <= 28
+        // It is still under the pointer after the tabs have moved, and nothing else opened.
+        assert s.tab_over() is .None
+        send(mut s, mut w, mut sh, .Move { x: social + 3.0, y })
+        assert s.tab_over() is .None
+        // However fast the pointer sweeps, the tab that opens is the one a click would choose.
+        send(mut s, mut w, mut sh, .Move { x: 900.0, y: 400.0 })
+        assert s.tab_x is .None && s.tab_over() is .None
+        for sweep in [[0u64, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [2, 5, 0, 3, 1, 4]] {
+            for i in sweep {
+                let x = middle(s, i)
+                send(mut s, mut w, mut sh, .Move { x, y })
+                t += 30_000_000
+                send(mut s, mut w, mut sh, .Tick { now_ns: t })
+                assert s.tab_over() == .Some(i)
+            }
+        }
+        let x = middle(s, 3)
+        for i in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { send(mut s, mut w, mut sh, i) }
+        assert s.tab == 2
+    }
+}
+
 test "the theme is light, dark, or whatever the Mac is, and is kept" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
@@ -271,7 +337,7 @@ test "the theme is light, dark, or whatever the Mac is, and is kept" {
         // The menu bar is there while you sign in, and must not close that.
         s.update(.AddAccount, mut c)
         s.update(.Theme(.Dark), mut c)
-        s.update(.Choose(.Settings), mut c)
+        s.update(.Settings(.General), mut c)
         assert s.dark && s.sheet is .Setup(_)
     }
 }
@@ -401,6 +467,8 @@ priv fn place_of(w: ui.Scene<bloodmail.app.Msg>, name: str) -> Option<ui.Rect> {
 }
 
 priv fn click(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, name: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    // What has just opened is given the moment it takes to be seen.
+    send(mut s, mut w, mut sh, .Tick { now_ns: w.now_ns + 1_000_000_000 })
     let r = place_of(w, name) ?? fail std.NotFound {}
     let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
     for i in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { send(mut s, mut w, mut sh, i) }
@@ -444,6 +512,26 @@ test "the page gets the whole message, and what it says back is held to a short 
         s.update(.Do(.Junk), mut c)
         s.update(.Go(.Role("junk")), mut c)
         assert s.items.len() == 1 && bloodmail.reader.page(s)?.contains("\"pictures\":false")
+    }
+}
+
+test "after a suggested address is clicked, typing goes on in the same field" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        press(mut s, mut w, mut sh, "c", ui.Mods {})
+        send(mut s, mut w, mut sh, .Commit { text: "ad" })
+        assert s.suggest.len() > 0
+        // Her name is in the list as well, so this one is found by where it lies.
+        send(mut s, mut w, mut sh, .Tick { now_ns: 5_000_000_000 })
+        let (x, y) = ((s.reader_place() ?? fail std.NotFound {}).0 + 120.0, bloodmail.app.HEAD_H + bloodmail.app.LINE_H + 16.0)
+        for i in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { send(mut s, mut w, mut sh, i) }
+        assert s.suggest.len() == 0
+        assert w.eph.focus == bloodmail.app.compose_field("to")
+        send(mut s, mut w, mut sh, .Commit { text: "x" })
+        assert s.compose is .Some(m) && m.to.value.ends_with("ada@x.org>, x")
     }
 }
 
@@ -712,6 +800,217 @@ test "emptying asks first, and only ever the bin or junk" {
     }
 }
 
+priv fn panel(s: bloodmail.app.State) -> bloodmail.app.Panel fails { std.NotFound } { match s.sheet { .Settings(p) => p.clone(), _ => fail std.NotFound {} } }
+priv fn picked(s: bloodmail.app.State) -> str fails { std.NotFound } { let p = panel(s)?; s.settings(p)[p.pick].name.clone() }
+priv fn named(k: ui.KeyIn) -> ui.Input { .Key { key: k } }
+
+test "settings can be walked by key alone, and every row reached is on screen" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        press(mut s, mut w, mut sh, ",", ui.Mods { cmd: true })
+        assert w.eph.focus == bloodmail.app.settings_field() && picked(s)? == "Notifications"
+        // Across the sections and back, stopping at the ends.
+        for want in [bloodmail.app.Section.Appearance, .Hotkeys, .Accounts, .Help, .Help] { send(mut s, mut w, mut sh, named(.Right)); assert panel(s)?.section == want }
+        for want in [bloodmail.app.Section.Accounts, .Hotkeys] { send(mut s, mut w, mut sh, named(.Left)); assert panel(s)?.section == want }
+        // Down the longest list to its end, then up again.
+        for way in [ui.KeyIn.Down, .Up] {
+            for _ in 0..60u64 {
+                send(mut s, mut w, mut sh, named(way))
+                let p = panel(s)?
+                let all = s.settings(p)
+                let y = 8.0 - p.tops[p.page()]
+                for i in 0..p.pick { y += all[i].h() }
+                assert all[p.pick].live() && y >= 0.0 && y + all[p.pick].h() <= s.settings_room()
+            }
+            assert picked(s)? == (if way == .Down { "Put every hotkey back" } else { "Next conversation" })
+        }
+        // Return acts: a switch flips, a choice goes on to the next.
+        send(mut s, mut w, mut sh, named(.Left))
+        assert picked(s)? == "Theme" && s.look == .Dark
+        send(mut s, mut w, mut sh, named(.Enter))
+        assert s.look == .Auto && s.sheet is .Settings(_)
+        for _ in 0..3u64 { send(mut s, mut w, mut sh, named(.Down)) }
+        assert picked(s)? == "Animations" && !s.calm
+        send(mut s, mut w, mut sh, named(.Enter))
+        assert s.calm && s.sheet is .Settings(_)
+        send(mut s, mut w, mut sh, named(.Escape))
+        assert s.sheet is .None
+    }
+}
+
+test "settings can be found by typing, from every section, and used where they are found" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        act(mut s, mut w, mut sh, [.Settings(.General)])
+        send(mut s, mut w, mut sh, .Commit { text: "dark" })
+        assert picked(s)? == "Theme"
+        for x in [("unsend", "Time to undo sending"), ("log out", "Remove account"), ("colour", "Accent color"), ("shortcut archive", "Archive"), ("crash", "Report a bug"), ("new gmail", "Add an account")] {
+            act(mut s, mut w, mut sh, [.Unfind])
+            send(mut s, mut w, mut sh, .Commit { text: x.0.clone() })
+            assert picked(s)? == x.1
+        }
+        // Left and Right belong to the words being typed now.
+        send(mut s, mut w, mut sh, named(.Left))
+        assert panel(s)?.section == .General && panel(s)?.query.value == "new gmail"
+        send(mut s, mut w, mut sh, .Commit { text: "zzz" })
+        assert s.settings(panel(s)?).len() == 0
+        send(mut s, mut w, mut sh, named(.Enter))
+        send(mut s, mut w, mut sh, named(.Down))
+        // Escape clears the words first, and only then closes.
+        send(mut s, mut w, mut sh, named(.Escape))
+        assert !panel(s)?.searching() && picked(s)? == "Notifications"
+        send(mut s, mut w, mut sh, named(.Escape))
+        assert s.sheet is .None
+    }
+}
+
+test "everything in settings answers a click, and stays open for the next" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        click(mut s, mut w, mut sh, "Settings")?
+        click(mut s, mut w, mut sh, "Notify me about, Everything")?
+        assert s.news == 2
+        click(mut s, mut w, mut sh, "Time to undo sending, 20 s")?
+        assert s.undo == 20
+        click(mut s, mut w, mut sh, "Show pictures in mail")?
+        assert s.ask
+        click(mut s, mut w, mut sh, "Appearance")?
+        click(mut s, mut w, mut sh, "Theme, Light")?
+        assert !s.dark
+        click(mut s, mut w, mut sh, "Ocean")?
+        assert s.accent == 0x0369A1 && s.effects.any({ e => e is .InPage { js, .. } && js.starts_with("tint('#") })
+        click(mut s, mut w, mut sh, "+")?
+        assert s.zoom == 110
+        click(mut s, mut w, mut sh, "Accounts")?
+        assert s.sheet is .Settings(p) && p.section == .Accounts
+        // All of it is there next time.
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.news == 2 && again.undo == 20 && again.ask && !again.dark && again.accent == 0x0369A1 && again.zoom == 110
+        // Removing an account asks first, and moving on takes the question back.
+        click(mut s, mut w, mut sh, "Remove account, Remove")?
+        assert !s.effects.any({ e => e is .Forget(_) })
+        click(mut s, mut w, mut sh, "Keep")?
+        click(mut s, mut w, mut sh, "Remove account, Remove")?
+        click(mut s, mut w, mut sh, "Remove")?
+        assert s.effects.any({ e => e is .Forget(id) && id == s.accounts[0].id })
+        // Adding one comes back here when it is called off.
+        click(mut s, mut w, mut sh, "Add an account, Add")?
+        assert s.sheet is .Setup(_)
+        send(mut s, mut w, mut sh, named(.Escape))
+        assert panel(s)?.section == .Accounts
+        click(mut s, mut w, mut sh, "Help")?
+        click(mut s, mut w, mut sh, "Report a bug, Report")?
+        assert s.effects.any({ e => e is .Report(true) })
+    }
+}
+
+test "the name people see is kept, and signing in again does not lose it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let id = s.accounts[0].id
+        act(mut s, mut w, mut sh, [.Settings(.Accounts)])
+        assert picked(s)? == "Your name"
+        send(mut s, mut w, mut sh, named(.Enter))
+        assert w.eph.focus == bloodmail.app.name_field(id)
+        send(mut s, mut w, mut sh, .Commit { text: " Lovelace" })
+        assert s.accounts[0].name == "Me Lovelace" && bloodmail.store.accounts()?[0].name == "Me Lovelace"
+        let a = s.accounts[0].clone()
+        a.name = ""
+        let _ = bloodmail.store.save_account(a)?
+        assert bloodmail.store.accounts()?[0].name == "Me Lovelace"
+    }
+}
+
+test "a hotkey can be changed, taken from another action, refused and put back" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let none = ui.Mods {}
+        press(mut s, mut w, mut sh, "?", ui.Mods { shift: true })
+        assert panel(s)?.section == .Hotkeys
+        click(mut s, mut w, mut sh, "Archive, E")?
+        assert panel(s)?.record == "archive"
+        assert w.eph.focus != bloodmail.app.settings_field()
+        assert w.eph.focus == bloodmail.app.settings_catch()
+        // Keys that must keep their meaning are refused, and it goes on waiting.
+        press(mut s, mut w, mut sh, "3", none)
+        assert panel(s)?.refused.contains("an inbox tab") && panel(s)?.record == "archive"
+        // One that is taken asks, and Escape leaves both as they were.
+        press(mut s, mut w, mut sh, "r", none)
+        assert panel(s)?.clash is .Some(_)
+        send(mut s, mut w, mut sh, named(.Escape))
+        assert panel(s)?.record == "" && s.key_name("archive") == "E" && s.key_name("reply") == "R"
+        // A free one is taken at once, as text or as a chord.
+        click(mut s, mut w, mut sh, "Archive, E")?
+        send(mut s, mut w, mut sh, .Commit { text: "y" })
+        assert s.key_name("archive") == "Y" && panel(s)?.record == "" && w.eph.focus == bloodmail.app.settings_field()
+        click(mut s, mut w, mut sh, "Archive, Y")?
+        press(mut s, mut w, mut sh, "g", ui.Mods { cmd: true, shift: true })
+        assert s.key_name("archive") == "⇧⌘G"
+        // Saying it twice takes it from the other.
+        click(mut s, mut w, mut sh, "Archive, ⇧⌘G")?
+        press(mut s, mut w, mut sh, "r", none)
+        click(mut s, mut w, mut sh, "Use it here")?
+        assert s.key_name("archive") == "R" && s.key_name("reply") == ""
+        send(mut s, mut w, mut sh, named(.Escape))
+        assert s.sheet is .None
+        // It does what it says now, here and after a restart, and the old key does nothing.
+        let before = s.len()
+        press(mut s, mut w, mut sh, "e", none)
+        assert s.len() == before
+        press(mut s, mut w, mut sh, "r", none)
+        assert s.len() == before - 1 && s.compose is .None
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.key_name("archive") == "R" && again.key_name("reply") == ""
+        assert s.commands().any({ x => x.name == "Compose" && x.hint == "C" })
+        // Putting one back takes its key from whoever has it now.
+        s.update(.ResetKey("reply"), mut ui.Cmds.new<bloodmail.app.Msg>())
+        assert s.key_name("reply") == "R" && s.key_name("archive") == ""
+        s.update(.ResetKeys, mut ui.Cmds.new<bloodmail.app.Msg>())
+        for a in bloodmail.hotkeys.actions() { assert s.key_of(a.id) == bloodmail.hotkeys.usual(a.id) && bloodmail.store.setting("key.${a.id}")? == "" }
+    }
+}
+
+test "the strip of colors follows the pointer until it is let go" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        act(mut s, mut w, mut sh, [.Settings(.Appearance)])
+        send(mut s, mut w, mut sh, .Tick { now_ns: 5_000_000_000 })
+        let dot = place_of(w, "Ember") ?? fail std.NotFound {}
+        let y = dot.y + 30.0 + 11.0 + 8.0
+        for i in [ui.Input.Move { x: dot.x + 100.0, y }, ui.Input.Down { x: dot.x + 100.0, y }] { send(mut s, mut w, mut sh, i) }
+        let first = s.accent
+        assert first != bloodmail.tint.BLOOD
+        send(mut s, mut w, mut sh, .Move { x: dot.x + 400.0, y })
+        assert s.accent != first
+        // Past the end it stays at the end.
+        send(mut s, mut w, mut sh, .Move { x: 1170.0, y })
+        let last = s.accent
+        send(mut s, mut w, mut sh, .Up { x: 1170.0, y })
+        send(mut s, mut w, mut sh, .Move { x: dot.x + 200.0, y })
+        assert s.accent == last && bloodmail.tint.read(bloodmail.store.setting("accent")?) == .Some(last)
+    }
+}
+
 test "being told notifications are off happens once" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
@@ -721,8 +1020,8 @@ test "being told notifications are off happens once" {
         s.toast = .None
         s.update(bloodmail.reader.told("mac 0101") ?? fail std.NotFound {}, mut c)
         assert s.toast is .None
-        s.update(.Choose(.Settings), mut c)
-        assert s.commands().any({ x => x.name == "Notifications" && x.hint == "Off" })
+        s.update(.Settings(.General), mut c)
+        assert s.section(.General).any({ x => x.name == "Notifications" && x.control is .Press { label, .. } && label == "Turn on" })
     }
 }
 
@@ -844,7 +1143,7 @@ test "a signature is written like a message and kept per account" {
         let s = small_box()?
         let c = ui.Cmds.new<bloodmail.app.Msg>()
         let a = s.accounts[0].id
-        s.update(.Choose(.Settings), mut c)
+        s.update(.Settings(.General), mut c)
         assert s.commands().any({ x => x.name == "Signature" })
         s.update(.Signature(a), mut c)
         s.update(wrote(s, "<div>Ada, <i>Analyst</i></div>"), mut c)

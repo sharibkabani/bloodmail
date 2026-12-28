@@ -29,7 +29,7 @@ fn samples() -> Vec<Sample> {
     ]
 }
 
-fn seed() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn seed() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     bloodmail.store.migrate()?
     let a = bloodmail.store.save_account(bloodmail.store.Account { email: "you@example.org", name: "You", username: "you", imap_host: "h", smtp_host: "h" })?
     bloodmail.store.save_folders(a, [
@@ -62,7 +62,7 @@ fn run(dir: str) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db, u
         Shot { name: "light", w: 1180.0, h: 760.0, msgs: [.Theme(.Light), .Move(1)] }
         Shot { name: "compose", w: 1180.0, h: 760.0, msgs: [.Move(1), .Reply(false), .ShowCc] }
         Shot { name: "palette", w: 1180.0, h: 760.0, msgs: [.Command] }
-        Shot { name: "help", w: 1180.0, h: 760.0, msgs: [.Help] }
+        Shot { name: "help", w: 1180.0, h: 760.0, msgs: [.Settings(.Hotkeys)] }
         Shot { name: "archived", w: 1180.0, h: 760.0, msgs: [.Do(.Archive)] }
         Shot { name: "drag", w: 1180.0, h: 760.0, msgs: [.Press { row: 1, x: 300.0, y: 170.0, mods: ui.Mods {} }, .Pull { x: 250.0, y: 200.0 }, .Pull { x: 96.0, y: 356.0 }] }
         Shot { name: "selected", w: 1180.0, h: 760.0, msgs: [.Stretch(1), .Stretch(1)] }

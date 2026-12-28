@@ -48,33 +48,44 @@ While the project is in testing, Google signs you out every 7 days. An app passw
 
 ## Keys
 
-Press `?` for the list and `⌘K` for every command.
+Press `?` for the list and `⌘K` for every command. Every key below except the last four can be changed in Settings.
 
 | | |
 |---|---|
 | `J` `K` | Next, previous |
 | `E` `#` `!` | Archive, bin, junk |
-| `Z` | Undo. Works for sent mail too, for 6 seconds |
+| `Z` | Undo. Works for sent mail too, for as long as you set |
 | `H` | Snooze |
 | `V` | Move to a folder |
 | `X`, `⇧J` `⇧K`, `⌘A` | Select several |
-| `Space` | Read on |
 | `C` `R` `A` `F` | Write, reply, reply all, forward |
-| `1`–`6` | All, Primary, Business, Promotions, Social, Updates |
 | `/` | Search |
 | `⌘F` `⌘P` | Find in the message, print it |
 | `⌘+` `⌘-` `⌘0` | Message text size |
-| `⌘,` | Settings: notifications, open at login, make Bloodmail your mail app, light or dark |
+| `1`–`6` | All, Primary, Business, Promotions, Social, Updates |
+| `Space` | Read on |
+| `⌘Return` | Send |
+| `⌘,` | Settings |
 
 Right-click mail, a label, an account, or the Dock icon for what you can do with it. Drag mail onto a label to move it, or onto a tab to teach Bloodmail where that sender belongs.
 
-Write with bold, lists, links and quotes; `⌘B`, `⌘I`, `⌘U` and `⌘K` do what you expect, and misspelled words are underlined. Paste a screenshot into the text, or drop a file anywhere on the message to attach it. Replies and forwards keep the original's design. Your signature, one per account, is under `⌘,`.
+Write with bold, lists, links and quotes; `⌘B`, `⌘I`, `⌘U` and `⌘K` do what you expect, and misspelled words are underlined. Paste a screenshot into the text, or drop a file anywhere on the message to attach it. Replies and forwards keep the original's design. Your name and signature, one each per account, are in Settings.
 
 Click an attachment to look at it, or the arrow beside it to save it. To mark a whole mailbox read, or empty the bin or junk, right-click it in the sidebar.
 
 The red button only hides the window: mail keeps arriving, and the Dock icon brings it back. `⌘Q` quits.
 
 Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back. Widen the list to see the names of all six tabs; until then only the chosen one has its name.
+
+## Settings
+
+`⌘,`, the gear at the bottom left, or the Bloodmail menu. Click, or use the arrow keys and Return. Typing finds any setting in any section.
+
+- **General**: what may notify you, how long sending can be undone, pictures, open at login, default mail app.
+- **Appearance**: light, dark or match the Mac, the accent color (nine of them, or any hue), message text size, animations. Every accent is adjusted until it can be read on black and on white.
+- **Hotkeys**: click an action and press its new key. If another action has that key, it asks first.
+- **Accounts**: the name people see, signature, sign in again, remove, add.
+- **Help**: report a bug, suggest an idea.
 
 ## The inbox
 
@@ -88,7 +99,7 @@ Deleting a label in Gmail leaves its mail in Archive. On other servers, deleting
 
 - Sorting happens on this Mac, or by Google if it is a Gmail account. Nothing about your mail goes to anyone but your own provider.
 - Scripts in mail never run, and nothing it loads can store cookies.
-- Pictures load by themselves, and a sender can tell from that when you opened something. One-pixel trackers are always removed, and pictures in Junk always wait. To be asked first everywhere, press `⌘K` and choose "Ask before showing pictures".
+- Pictures load by themselves, and a sender can tell from that when you opened something. One-pixel trackers are always removed, and pictures in Junk always wait. To be asked first everywhere, turn off "Show pictures in mail" in Settings.
 - To find an unknown provider's servers, the part of your address after the @ is looked up with public services.
 
 ## Limits

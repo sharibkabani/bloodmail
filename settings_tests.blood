@@ -1,0 +1,46 @@
+namespace bloodmail.hotkeys
+
+test "a key is written one way however it was typed" {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    assert pressed(.Char('E'), none) == read("shift e") && pressed(.Char('e'), shift) == read("shift e")
+    assert pressed(.Char('#'), none) == pressed(.Char('#'), shift) && pressed(.Char('='), cmd) == read("cmd +")
+    assert pressed(.Char(' '), none) is .None && pressed(.Tab, none) is .None && pressed(.F(5), cmd) == read("cmd f5")
+    for a in actions() {
+        let k = read(a.usual) ?? fail std.NotFound {}
+        assert write(k) == a.usual && taken(k) is .None && !(does(a.id) is .Bell)
+        assert show(k) != "" && ways(k).len() > 0
+        // No two actions start out with the same key.
+        assert actions().filter({ b => read(b.usual) == .Some(k) }).len() == 1
+        for w in ways(k) { assert pressed(w.0, w.1) == .Some(k) }
+    }
+    assert show(read("shift cmd k") ?? fail std.NotFound {}) == "⇧⌘K"
+    assert read("") is .None && read("cmd") is .None && read("banana") is .None && read("f99") is .None
+    for c in ["q", "w", "c", "v", ",", "z"] { assert taken(read("cmd $c") ?? fail std.NotFound {}) is .Some(_) }
+    assert taken(read("1") ?? fail std.NotFound {}) is .Some(_) && taken(read("7") ?? fail std.NotFound {}) is .None
+}
+
+namespace bloodmail.tint
+
+test "every accent can be read, on black, on white, and under white" {
+    let all: Vec<u32> = []
+    for n in NAMED { all.push(n.1) }
+    for i in 0..60u64 { all.push(hue(i.to_f32() / 60.0)) }
+    for c in all {
+        let t = of(c)
+        assert contrast(t.fill, 0xFFFFFF) >= 4.5 && contrast(t.on_dark, 0x0B0B0C) >= 4.5 && contrast(t.on_light, 0xFFFFFF) >= 4.5
+        assert read(hex(c)) == .Some(c)
+    }
+    for i in 0..60u64 { assert std.f32.abs(hue_of(hue(i.to_f32() / 60.0)) - i.to_f32() / 60.0) < 0.01 }
+    assert read("") is .None && read("#12345") is .None && read("#12345g") is .None && read("red") is .None
+}
+
+namespace bloodmail.app
+
+test "a report says which versions, and is a proper address" {
+    let link = report_link(true, "27.2.1 & more")
+    assert link.starts_with("https://github.com/sharibkabani/bloodmail/issues/new?labels=bug&title=Bug%3A%20&body=")
+    assert link.contains("Bloodmail%20$VERSION%2C%20macOS%2027.2.1%20%26%20more") && !link.contains(" ") && !link.contains("\n")
+    assert report_link(false, "").contains("labels=enhancement")
+}

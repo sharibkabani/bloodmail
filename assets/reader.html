@@ -5,8 +5,15 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https:; img-src data: https:; font-src data: https:; frame-src about:">
 <meta name="referrer" content="no-referrer">
 <style>
-:root { --z: 1; --text: #ececee; --muted: #8c8c94; --faint: #606068; --line: #1f1f22; --sel: #1d1d21; --vein: #e0404c }
-.light { --text: #111113; --muted: #6a6a72; --faint: #9a9aa2; --line: #e9e9eb; --sel: #f1f1f3; --vein: #a8141f }
+/* Colours that are declared can be faded from one to the next. */
+@property --text { syntax: '<color>'; inherits: true; initial-value: #ececee }
+@property --muted { syntax: '<color>'; inherits: true; initial-value: #8c8c94 }
+@property --faint { syntax: '<color>'; inherits: true; initial-value: #606068 }
+@property --line { syntax: '<color>'; inherits: true; initial-value: #1f1f22 }
+@property --sel { syntax: '<color>'; inherits: true; initial-value: #1d1d21 }
+@property --vein { syntax: '<color>'; inherits: true; initial-value: #e0404c }
+:root { --z: 1; --text: #ececee; --muted: #8c8c94; --faint: #606068; --line: #1f1f22; --sel: #1d1d21; --alarm: #e0404c; transition: --text .3s, --muted .3s, --faint .3s, --line .3s, --sel .3s, --vein .3s }
+.light { --text: #111113; --muted: #6a6a72; --faint: #9a9aa2; --line: #e9e9eb; --sel: #f1f1f3; --alarm: #a8141f }
 * { box-sizing: border-box }
 body { margin: 0; padding: 6px 34px 60px; color: var(--text); font: 14px/22px -apple-system, sans-serif; -webkit-font-smoothing: antialiased; cursor: default }
 @media (max-width: 560px) { body { padding: 6px 18px 60px } }
@@ -45,7 +52,7 @@ button:focus-visible, header:focus-visible { outline: 2px solid var(--vein); out
 #find[hidden] { display: none }
 #find input { width: 180px; border: 0; outline: 0; background: none; color: var(--text); font: 13px -apple-system, sans-serif; padding: 3px 6px; caret-color: var(--vein) }
 #find small { min-width: 44px; text-align: right; color: var(--muted); font-size: 12px }
-#find.none small { color: var(--vein) }
+#find.none small { color: var(--alarm) }
 ::highlight(hits) { background-color: #f3c9cc; color: #111 } ::highlight(hit) { background-color: #b3151f; color: #fff }
 body.writing { padding: 0; height: 100vh; display: flex; overflow: hidden }
 body.writing main { display: none }
@@ -59,7 +66,7 @@ body.writing main { display: none }
 #tools svg { display: block; width: 16px; height: 16px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round }
 #tools input { flex: 1; min-width: 0; height: 26px; margin-left: 6px; padding: 0 9px; border: 0; border-radius: 6px; outline: 0; background: var(--sel); color: var(--text); font: 13px -apple-system, sans-serif; caret-color: var(--vein) }
 #tools input[hidden] { display: none }
-@media print { :root { --text: #000; --muted: #333; --faint: #555; --line: #ccc; --vein: #a8141f } body { padding: 0 } #find, .more, .files, .bar { display: none !important } }
+@media print { :root { --text: #000; --muted: #333; --faint: #555; --line: #ccc } body { padding: 0 } #find, .more, .files, .bar { display: none !important } }
 ::-webkit-scrollbar { width: 10px }
 ::-webkit-scrollbar-thumb { background: var(--sel); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box }
 </style>
@@ -88,8 +95,35 @@ function press(label, cls, f) {
 
 // Called by the app with everything the conversation shows. Mail already on screen is left alone,
 // so marking something read never reloads or moves it.
+// The app's colours inside a message's own frame, under names no message uses.
+const SHADES = { dark: { text: '#ececee', muted: '#8c8c94', faint: '#606068', line: '#1f1f22' }, light: { text: '#111113', muted: '#6a6a72', faint: '#9a9aa2', line: '#e9e9eb' } }
+let accent = ['#e0404c', '#a8141f'], dim = null, still = false
+function dye(d) {
+  for (const [n, v] of Object.entries({ ...SHADES[dim === false ? 'light' : 'dark'], vein: accent[0], link: accent[1] })) d.documentElement.style.setProperty('--bm-' + n, v)
+}
+// A new accent: on this background, and on white paper.
+function tint(vein, link) {
+  accent = [vein, link]
+  document.documentElement.style.setProperty('--vein', vein)
+  document.documentElement.style.setProperty('--link', link)
+  for (const f of document.querySelectorAll('iframe')) {
+    const d = f.contentDocument
+    if (!d || !d.documentElement) continue
+    // Links fade to a new colour, but never on the way in.
+    d.documentElement.style.setProperty('--bm-ease', '.3s')
+    dye(d)
+    clearTimeout(d.eased)
+    d.eased = setTimeout(() => d.documentElement.style.removeProperty('--bm-ease'), 350)
+  }
+}
+
 function show(d) {
+  const other = d.key !== key || (dim !== null && dim !== d.dark)
+  dim = d.dark
+  still = !!d.calm
+  tint(d.accent, d.link)
   document.documentElement.className = d.dark ? '' : 'light'
+  if (other && !still) main.animate([{ opacity: 0, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }], { duration: 180, easing: 'ease-out' })
   zoom = (d.zoom || 100) / 100
   document.documentElement.style.setProperty('--z', zoom)
   if (d.key !== key) { closeFind(); key = d.key; made.clear(); main.replaceChildren(title); scrollTo(0, 0); kept = 0 }
@@ -260,15 +294,14 @@ function page(box, m, i, dark) {
   link(doc.body)
   const paper = !!doc.querySelector(PAPER)
   const folded = fold(doc)
-  const root = getComputedStyle(document.documentElement), ink = n => root.getPropertyValue(n)
   const base = `html { overflow: hidden; display: flow-root; height: auto !important; -webkit-text-size-adjust: none }
     body { margin: 0; height: auto !important; min-height: 0 !important; overflow-wrap: break-word; font: 14px/1.55 -apple-system, sans-serif; -webkit-font-smoothing: antialiased }
-    img { max-width: 100% } a:link { color: #b3151f; text-decoration: underline; text-underline-offset: 2px; cursor: pointer }
+    img { max-width: 100% } a:link { color: var(--bm-link); transition: color var(--bm-ease, 0s); text-decoration: underline; text-underline-offset: 2px; cursor: pointer }
     ::highlight(hits) { background-color: #f3c9cc; color: #111 } ::highlight(hit) { background-color: #b3151f; color: #fff }`
   const skin = paper ? `body { color: #111; padding: ${doc.querySelector('table') && !doc.querySelector(QUOTE) ? 0 : 20}px } img:not([height]) { height: auto }`
-    : `html, body { background: transparent !important; max-width: 720px } body, body * { color: ${ink('--text')} !important; background-color: transparent !important }
-       a, a * { color: ${ink('--vein')} !important } a { text-decoration: underline !important } img { height: auto }
-       @media print { body, body * { color: #000 !important } } p { margin: 0 0 10px } blockquote { margin: 0 0 0 2px; padding-left: 12px; border-left: 2px solid ${ink('--line')} !important }`
+    : `html, body { background: transparent !important; max-width: 720px } body, body * { color: var(--bm-text) !important; background-color: transparent !important }
+       a, a * { color: var(--bm-vein) !important; transition: color var(--bm-ease, 0s) } a { text-decoration: underline !important } img { height: auto }
+       @media print { body, body * { color: #000 !important } } p { margin: 0 0 10px } blockquote { margin: 0 0 0 2px; padding-left: 12px; border-left: 2px solid var(--bm-line) !important }`
   const guard = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https:; font-src https: data:; img-src data:${m.pictures ? ' https:' : ''}; upgrade-insecure-requests">`
   doc.head.insertAdjacentHTML('afterbegin', guard + `<meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}${skin}</style>` + (folded ? '<style id="hide-old">[data-old] { display: none !important }</style>' : ''))
 
@@ -287,6 +320,7 @@ function page(box, m, i, dark) {
   d.open()
   d.write('<!doctype html>' + doc.documentElement.outerHTML)
   d.close()
+  dye(d)
   let last = ''
   // As tall as its content, at the size asked for. A design wider than the window is fitted to it
   // first, and scrolls sideways if it is then made bigger. WebKit's own page zoom skips messages
@@ -402,6 +436,7 @@ for (const [name, label, face] of TOOLS) {
 // Called with the message to write, or nothing when none is open. One already open is left alone.
 function write(w) {
   document.body.classList.toggle('writing', !!w)
+  if (w && desk.hidden && !still) desk.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'ease-out' })
   desk.hidden = !w
   if (!w) { if (pen) { clearTimeout(pen.timer); pen = null; scrollTo(0, kept); app('done') } return }
   if (pen && pen.id === w.id) { skin(w); if (w.sign !== pen.sign) { sign(w.sign); report() } return }
@@ -444,15 +479,15 @@ function write(w) {
 }
 
 function skin(w) {
-  const root = getComputedStyle(document.documentElement), ink = n => root.getPropertyValue(n)
+  dye(pen.d)
   pen.d.querySelector('style').textContent = `html { height: 100% }
-    body { box-sizing: border-box; min-height: 100%; margin: 0; padding: 12px 18px 40px 14px; outline: 0; overflow-wrap: anywhere; color: ${ink('--text')}; caret-color: ${ink('--vein')}; font: ${14 * zoom}px/1.55 -apple-system, sans-serif; -webkit-font-smoothing: antialiased }
-    body[data-empty]::before { content: '${w.signing ? 'Your signature' : 'Write something'}'; position: absolute; color: ${ink('--faint')}; pointer-events: none }
-    :where(a) { color: ${ink('--vein')}; text-underline-offset: 2px } img { max-width: 100%; height: auto } ul, ol { margin: 0; padding-left: 24px }
-    blockquote { margin: 0 !important; padding-left: 12px !important; border-left: 2px solid ${ink('--line')} !important }
-    .gmail_attr, .gmail_signature { color: ${ink('--muted')} } .gmail_attr { margin: 14px 0 8px }
-    .original { overflow-x: auto } .original.paper { padding: 12px; border-radius: 10px; background-color: #fff; color: #111 } .original.paper > * { zoom: var(--fit, 1) } :where(.original.paper a) { color: #b3151f }
-    .original:not(.paper) * { color: inherit !important; background-color: transparent !important } .original:not(.paper) a { color: ${ink('--vein')} !important }`
+    body { box-sizing: border-box; min-height: 100%; margin: 0; padding: 12px 18px 40px 14px; outline: 0; overflow-wrap: anywhere; color: var(--bm-text); caret-color: var(--bm-vein); font: ${14 * zoom}px/1.55 -apple-system, sans-serif; -webkit-font-smoothing: antialiased }
+    body[data-empty]::before { content: '${w.signing ? 'Your signature' : 'Write something'}'; position: absolute; color: var(--bm-faint); pointer-events: none }
+    :where(a) { color: var(--bm-vein); text-underline-offset: 2px } img { max-width: 100%; height: auto } ul, ol { margin: 0; padding-left: 24px }
+    blockquote { margin: 0 !important; padding-left: 12px !important; border-left: 2px solid var(--bm-line) !important }
+    .gmail_attr, .gmail_signature { color: var(--bm-muted) } .gmail_attr { margin: 14px 0 8px }
+    .original { overflow-x: auto } .original.paper { padding: 12px; border-radius: 10px; background-color: #fff; color: #111 } .original.paper > * { zoom: var(--fit, 1) } :where(.original.paper a) { color: var(--bm-link) }
+    .original:not(.paper) * { color: inherit !important; background-color: transparent !important } .original:not(.paper) a { color: var(--bm-vein) !important }`
 }
 
 // The original's own styles, kept off the words around it. They travel at the front of the message.

@@ -7,7 +7,7 @@ namespace bloodmail.reader
     id: i64, from: str, addr: str, route: str, when: str, preview: str, unread: bool, open: bool, state: i64
     html: str, text: str, pictures: bool, files: Vec<File>, inlines: Vec<Part>
 }
-@derive(std.Json) priv struct Page { key: str, subject: str, dark: bool, zoom: i64, items: Vec<Entry>, write: Option<Write> }
+@derive(std.Json) priv struct Page { key: str, subject: str, dark: bool, calm: bool, accent: str, link: str, zoom: i64, items: Vec<Entry>, write: Option<Write> }
 /// The message being written: what it says so far, or what a new one starts from.
 @derive(std.Json) priv struct Write {
     id: i64, html: str, start: str, old: str, lead: str, cite: bool, sign: str, signing: bool, pictures: bool, inlines: Vec<Part>
@@ -26,7 +26,8 @@ priv fn writing(s: bloodmail.app.State, c: bloodmail.app.Compose) -> Write needs
 }
 
 pub fn page(s: bloodmail.app.State) -> str needs { sql.Db } fails { sql.Error } {
-    let out = Page { key: s.open_thread.clone(), subject: if s.items.len() > 0 { s.items[s.items.len() - 1].message.subject.clone() } else { "" }, dark: s.dark, zoom: s.zoom, items: [], write: .None }
+    let t = bloodmail.tint.of(s.accent)
+    let out = Page { key: s.open_thread.clone(), subject: if s.items.len() > 0 { s.items[s.items.len() - 1].message.subject.clone() } else { "" }, dark: s.dark, calm: s.calm, accent: bloodmail.tint.hex(if s.dark { t.on_dark } else { t.on_light }), link: bloodmail.tint.hex(t.on_light), zoom: s.zoom, items: [], write: .None }
     if s.compose is .Some(c) { out.write = .Some(writing(s, c)?) }
     for it in s.items {
         let m = it.message
@@ -71,7 +72,7 @@ pub fn told(line: str) -> Option<bloodmail.app.Msg> {
         "dock" => match rest {
             "compose" => .Some(.Compose), "search" => .Some(.Search), "check" => .Some(.Refresh), "account" => .Some(.AddAccount)
             "inbox" => .Some(.Go(.Role("inbox"))), "starred" => .Some(.Go(.Starred)), "drafts" => .Some(.Go(.Drafts))
-            "settings" => .Some(.Choose(.Settings)), "auto" => .Some(.Theme(.Auto)), "light" => .Some(.Theme(.Light)), "dark" => .Some(.Theme(.Dark))
+            "settings" => .Some(.Settings(.General)), "hotkeys" => .Some(.Settings(.Hotkeys)), "bug" => .Some(.Report(true)), "idea" => .Some(.Report(false)), "auto" => .Some(.Theme(.Auto)), "light" => .Some(.Theme(.Light)), "dark" => .Some(.Theme(.Dark))
             _ => .None
         }
         _ => .None

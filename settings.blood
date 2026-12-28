@@ -1,0 +1,319 @@
+/// Settings: what there is to set, and what happens when it is. `settings_view.blood` draws it.
+namespace bloodmail.app
+
+/// Kept equal to `package.blood` by the build.
+pub const VERSION: str = "0.1.0"
+const REPORTS: str = "https://github.com/sharibkabani/bloodmail/issues/new"
+
+@derive(Copy, Eq, Show)
+pub enum Section { General, Appearance, Hotkeys, Accounts, Help }
+
+pub const SECTIONS: [Section; 5] = [.General, .Appearance, .Hotkeys, .Accounts, .Help]
+
+pub fn Section.name(x: Section) -> str { match x { .General => "General", .Appearance => "Appearance", .Hotkeys => "Hotkeys", .Accounts => "Accounts", .Help => "Help" } }
+pub fn Section.at(x: Section) -> u64 { SECTIONS[..].find_index({ y => y == x }) ?? 0 }
+
+pub struct Panel {
+    pub section: Section = .General
+    pub query: ui.TextField = ui.TextField {}
+    /// The row that Return acts on.
+    pub pick: u64 = 0
+    /// How far each section is scrolled, and what was found; `hops` counts the scrolls that must not glide.
+    pub tops: [f32; 6] = [0.0; 6]
+    pub hops: u64 = 0
+    /// The action waiting for a new key, a key that another action has, and why a key was refused.
+    pub record: str = ""
+    pub clash: Option<Clash> = .None
+    pub refused: str = ""
+    /// The account whose removal is waiting for a second yes.
+    pub leaving: i64 = 0
+    pub names: Vec<(i64, ui.TextField)> = []
+    /// The pointer is holding the strip of colours.
+    pub dragging: bool = false
+}
+
+@derive(Copy)
+pub struct Clash { pub key: bloodmail.hotkeys.Key, pub owner: u64 }
+
+/// What a row of settings holds on its right.
+pub enum Control {
+    /// A heading, or something to read.
+    Heading, Words(str)
+    Switch { on: bool, msg: Msg }
+    /// One of a few; `at` is the one in use.
+    OneOf { names: Vec<str>, at: u64, msgs: Vec<Msg> }
+    Step { label: str, less: Msg, more: Msg }
+    Press { label: str, msg: Msg }
+    /// Something that asks once more: what no and yes say.
+    Sure { no: str, yes: str, back: Msg, go: Msg }
+    Colours
+    /// The key of the action with this id.
+    Hotkey(str)
+    /// The name an account sends under.
+    Name(i64)
+}
+
+pub struct Setting { pub section: Section, pub key: str, pub name: str, pub note: str = "", pub words: str = "", pub control: Control }
+
+pub fn Setting.h(x: Setting) -> f32 { match x.control { .Heading => 42.0, .Colours => 128.0, _ => if x.note.is_empty() { 44.0 } else { 58.0 } } }
+/// Whether there is something to do here.
+pub fn Setting.live(x: Setting) -> bool { match x.control { .Heading | .Words(_) => false, _ => true } }
+
+/// The key an action has now.
+pub fn State.key_of(s: State, id: str) -> Option<bloodmail.hotkeys.Key> { match s.keys.find({ k => k.0 == id }) { .Some(k) => k.1, .None => .None } }
+/// The same, to show beside its name.
+pub fn State.key_name(s: State, id: str) -> str { match s.key_of(id) { .Some(k) => bloodmail.hotkeys.show(k), .None => "" } }
+
+pub fn State.load_keys(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.keys = []
+    for a in bloodmail.hotkeys.actions() {
+        let kept = bloodmail.store.setting("key.${a.id}")?
+        s.keys.push((a.id.clone(), if kept == "none" { .None } else { bloodmail.hotkeys.read(if kept.is_empty() { a.usual } else { kept }) }))
+    }
+}
+
+pub fn State.set_key(mut s: State, id: str, k: Option<bloodmail.hotkeys.Key>) needs { sql.Db } fails { sql.Error } {
+    let text = match k { .Some(x) => bloodmail.hotkeys.write(x), .None => "none" }
+    let usual = match bloodmail.hotkeys.actions().find({ a => a.id == id }) { .Some(a) => a.usual, .None => "" }
+    // Kept only when it differs, so a better usual key can still reach people later.
+    bloodmail.store.set("key.$id", if text == usual { "" } else { text })?
+    for i in 0..s.keys.len() { if s.keys[i].0 == id { s.keys[i] = (id.clone(), k) } }
+}
+
+/// Everything in one section, in order.
+pub fn State.section(s: State, x: Section) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let mac = std.os.target() is .MacOs
+    match x {
+        .General => {
+            out.push(Setting { section: x, key: "h1", name: "New mail", control: .Heading })
+            if mac { out.push(Setting { section: x, key: "notify", name: "Notifications", note: "macOS keeps this switch in System Settings.", words: "alert banner sound", control: .Press { label: if s.notify { "On" } else { "Turn on" }, msg: .NotifySettings } }) }
+            out.push(Setting { section: x, key: "news", name: "Notify me about", words: "notifications alert promotions social", control: .OneOf { names: ["Primary", "Most mail", "Everything"], at: s.news, msgs: [.News(0), .News(1), .News(2)] } })
+            out.push(Setting { section: x, key: "h2", name: "Sending and reading", control: .Heading })
+            out.push(Setting { section: x, key: "undo", name: "Time to undo sending", note: "Mail waits this long before it leaves.", words: "unsend delay cancel seconds", control: .OneOf { names: ["6 s", "10 s", "20 s", "30 s"], at: UNDO[..].find_index({ u => u == s.undo }) ?? 0, msgs: [.UndoFor(6), .UndoFor(10), .UndoFor(20), .UndoFor(30)] } })
+            out.push(Setting { section: x, key: "pictures", name: "Show pictures in mail", note: "Trackers are always removed. Pictures in Junk always wait.", words: "images load privacy", control: .Switch { on: !s.ask, msg: .AskPictures } })
+            if mac {
+                out.push(Setting { section: x, key: "h3", name: "This Mac", control: .Heading })
+                out.push(Setting { section: x, key: "login", name: "Open at login", words: "start startup launch", control: .Switch { on: s.at_login, msg: .SetMac("login") } })
+                out.push(Setting { section: x, key: "links", name: "Default mail app", note: "Mail links everywhere open in Bloodmail.", words: "mailto", control: if s.mail_links { Control.Words("Bloodmail") } else { Control.Press { label: "Use Bloodmail", msg: .SetMac("links") } } })
+            }
+        }
+        .Appearance => {
+            out.push(Setting { section: x, key: "h1", name: "Color", control: .Heading })
+            out.push(Setting { section: x, key: "theme", name: "Theme", words: "dark light mode night appearance system", control: .OneOf { names: ["Match Mac", "Light", "Dark"], at: match s.look { .Auto => 0, .Light => 1, .Dark => 2 }, msgs: [.Theme(.Auto), .Theme(.Light), .Theme(.Dark)] } })
+            out.push(Setting { section: x, key: "accent", name: "Accent color", words: "colour red blue green highlight", control: .Colours })
+            out.push(Setting { section: x, key: "h2", name: "Text and motion", control: .Heading })
+            out.push(Setting { section: x, key: "size", name: "Message text size", words: "zoom font bigger smaller", control: .Step { label: "${s.zoom}%", less: .Zoom(-1), more: .Zoom(1) } })
+            out.push(Setting { section: x, key: "motion", name: "Animations", note: "Off, everything changes at once.", words: "animation reduce motion", control: .Switch { on: !s.calm, msg: .Calm } })
+        }
+        .Hotkeys => {
+            let group = ""
+            for a in bloodmail.hotkeys.actions() {
+                if a.group != group { group = a.group.clone(); out.push(Setting { section: x, key: "h-$group", name: group.clone(), control: .Heading }) }
+                out.push(Setting { section: x, key: a.id.clone(), name: a.name.clone(), words: "hotkey shortcut key ${s.key_name(a.id)}", control: .Hotkey(a.id.clone()) })
+            }
+            out.push(Setting { section: x, key: "h-fixed", name: "Always the same", control: .Heading })
+            for f in bloodmail.hotkeys.FIXED { out.push(Setting { section: x, key: "f-${f.0}", name: f.1.clone(), words: "hotkey shortcut key", control: .Words(f.0.clone()) }) }
+            out.push(Setting { section: x, key: "h-reset", name: "Start over", control: .Heading })
+            out.push(Setting { section: x, key: "reset", name: "Put every hotkey back", words: "reset default shortcut", control: .Press { label: "Reset all", msg: .ResetKeys } })
+        }
+        .Accounts => {
+            for a in s.accounts {
+                let bad = s.health.any({ h => h.account == a.id && h.state is .SignIn })
+                out.push(Setting { section: x, key: "h${a.id}", name: a.email.clone(), control: .Heading })
+                out.push(Setting { section: x, key: "name${a.id}", name: "Your name", note: "What people see beside your address.", words: "${a.email} sender from display", control: .Name(a.id) })
+                out.push(Setting { section: x, key: "sign${a.id}", name: "Signature", words: a.email.clone(), control: .Press { label: "Edit", msg: .Signature(a.id) } })
+                out.push(Setting { section: x, key: "again${a.id}", name: "Sign in again", note: if bad { "Bloodmail can't get your mail until you do." } else { "" }, words: "${a.email} password", control: .Press { label: "Sign in", msg: .SignInAgain(a.id) } })
+                out.push(if s.leaving() == a.id {
+                    Setting { section: x, key: "drop${a.id}", name: "Remove this account?", note: "Its mail leaves this Mac and stays with your provider.", words: "${a.email} delete log out", control: .Sure { no: "Keep", yes: "Remove", back: .Leaving(0), go: .RemoveAccount(a.id) } }
+                } else {
+                    Setting { section: x, key: "drop${a.id}", name: "Remove account", words: "${a.email} delete log sign out", control: .Press { label: "Remove", msg: .Leaving(a.id) } }
+                })
+            }
+            out.push(Setting { section: x, key: "h-add", name: if s.accounts.len() > 0 { "Another one" } else { "Your first one" }, control: .Heading })
+            out.push(Setting { section: x, key: "add", name: "Add an account", note: "Gmail, Outlook, iCloud, or any other with IMAP.", words: "new gmail outlook icloud yahoo", control: .Press { label: "Add", msg: .AddAccount } })
+        }
+        .Help => {
+            out.push(Setting { section: x, key: "h1", name: "Tell us", control: .Heading })
+            out.push(Setting { section: x, key: "bug", name: "Report a bug", note: "Opens GitHub with your versions filled in, and nothing from your mail.", words: "issue problem broken crash feedback", control: .Press { label: "Report", msg: .Report(true) } })
+            out.push(Setting { section: x, key: "idea", name: "Suggest an idea", words: "feature request feedback", control: .Press { label: "Suggest", msg: .Report(false) } })
+            out.push(Setting { section: x, key: "h2", name: "Learn", control: .Heading })
+            out.push(Setting { section: x, key: "keys", name: "Hotkeys", words: "shortcuts keyboard", control: .Press { label: "Show", msg: .Settings(.Hotkeys) } })
+            out.push(Setting { section: x, key: "apppw", name: "Gmail app passwords", note: "What they are and how to make one.", words: "google sign in", control: .Press { label: "Open", msg: .Link("https://support.google.com/accounts/answer/185833") } })
+            out.push(Setting { section: x, key: "h3", name: "About", control: .Heading })
+            out.push(Setting { section: x, key: "version", name: "Version", words: "about", control: .Words(VERSION) })
+        }
+    }
+    out
+}
+
+pub const UNDO: [i64; 4] = [6, 10, 20, 30]
+
+priv fn State.leaving(s: State) -> i64 { match s.sheet { .Settings(p) => p.leaving, _ => 0 } }
+
+pub fn Panel.searching(p: Panel) -> bool { !p.query.value.trim_view().is_empty() }
+/// Which of the scroll positions is in use: the section's own, or the one for what was found.
+pub fn Panel.page(p: Panel) -> u64 { if p.searching() { 5 } else { p.section.at() } }
+
+/// The rows on show: a section, or every setting with all the words typed.
+pub fn State.settings(s: State, p: Panel) -> Vec<Setting> {
+    if !p.searching() { return s.section(p.section) }
+    let words = std.text.lower(p.query.value.trim()).split(" ")
+    let out: Vec<Setting> = []
+    for x in SECTIONS {
+        let first = true
+        for i in s.section(x) {
+            if i.control is .Heading { continue }
+            let all = std.text.lower("${i.name} ${i.note} ${i.words} ${x.name()}")
+            if words.any({ w => !all.contains(w) }) { continue }
+            if first { first = false; out.push(Setting { section: x, key: "s-${x.name()}", name: x.name(), control: .Heading }) }
+            out.push(Setting { key: "${x.name()}-${i.key}", ..i.clone() })
+        }
+    }
+    out
+}
+
+/// Settings that make sense as a command: "Theme: Light".
+pub fn State.setting_commands(s: State) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for x in SECTIONS { for i in s.section(x) {
+        match i.control {
+            .Switch { on, msg } => out.push(Command { name: i.name.clone(), hint: if on { "On" } else { "Off" }, msg: msg.clone() })
+            .OneOf { names, at, msgs } => for n in 0..names.len() { out.push(Command { name: "${i.name}: ${names[n]}", hint: if n == at { "Now" } else { "" }, msg: msgs[n].clone() }) }
+            .Press { msg, .. } => if x != .Accounts && i.key != "reset" { out.push(Command { name: i.name.clone(), hint: "", msg: msg.clone() }) }
+            _ => {}
+        }
+    } }
+    out
+}
+
+/// How tall the window is, and how much of it shows rows.
+pub fn State.settings_h(s: State) -> f32 { std.num.clamp(s.h - 96.0, 320.0, 580.0) }
+pub fn State.settings_room(s: State) -> f32 { s.settings_h() - 57.0 - 35.0 }
+
+pub fn State.with_panel(mut s: State, f: (mut Panel) -> ()) { let x = std.mem.replace(mut s.sheet, Sheet.None); match move x { .Settings(p) => { f(mut p); s.sheet = .Settings(move p) }, other => s.sheet = move other } }
+
+/// Shuts whatever is open over the mail, except Settings, which stays while you change things in it.
+pub fn State.shut(mut s: State) { if !(s.sheet is .Settings(_)) { s.sheet = .None } }
+
+pub fn State.open_settings(mut s: State, x: Section, mut cmds: ui.Cmds<Msg>) {
+    s.menu = false
+    s.context = .None
+    if s.sheet is .Settings(p) {
+        if p.section == x && !p.searching() { return }
+        s.with_panel { mut p => p.section = x; p.query = ui.TextField {}; p.pick = 0; p.record = ""; p.clash = .None; p.refused = ""; p.leaving = 0; p.hops += 1; p.tops[x.at()] = 0.0 }
+    } else {
+        let names: Vec<(i64, ui.TextField)> = []
+        for a in s.accounts { names.push((a.id, field(a.name))) }
+        s.sheet = .Settings(Panel { section: x, names: move names })
+    }
+    s.first_setting()
+    cmds.focus(settings_field())
+}
+
+/// Puts the highlight on the first row that does something.
+pub fn State.first_setting(mut s: State) {
+    let .Settings(p) = s.sheet else { return }
+    let i = s.settings(p).find_index({ x => x.live() }) ?? 0
+    s.with_panel { mut p => p.pick = i }
+}
+
+/// Moves the highlight and scrolls just enough to show it.
+pub fn State.steer_settings(mut s: State, by: i64) {
+    let .Settings(p) = s.sheet else { return }
+    let all = s.settings(p)
+    let at = p.pick.to_i64()
+    loop {
+        at += by
+        if at < 0 || at >= all.len().to_i64() { return }
+        if all[at.to_u64()].live() { break }
+    }
+    let i = at.to_u64()
+    let y = 8.0f32
+    for n in 0..i { y += all[n].h() }
+    let (h, room) = (all[i].h(), s.settings_room())
+    let end = settings_end(all, room)
+    s.with_panel { mut p =>
+        p.pick = i
+        p.leaving = 0
+        let g = p.page()
+        // The heading above comes along when there is one.
+        if y - 42.0 < p.tops[g] { p.tops[g] = std.num.max(y - 42.0, 0.0) }
+        if y + h + 8.0 > p.tops[g] + room { p.tops[g] = y + h + 8.0 - room }
+        p.tops[g] = std.num.clamp(p.tops[g], 0.0, end)
+    }
+}
+
+/// How far a list of settings can scroll.
+pub fn settings_end(all: Vec<Setting>, room: f32) -> f32 { let h = 16.0f32; for x in all { h += x.h() }; std.num.max(h - room, 0.0) }
+
+/// What Return does on the highlighted row.
+pub fn State.run_setting(s: State) -> Option<Msg> {
+    let .Settings(p) = s.sheet else { return .None }
+    let all = s.settings(p)
+    if p.pick >= all.len() { return .None }
+    match all[p.pick].control {
+        .Switch { msg, .. } => .Some(msg.clone())
+        .Press { msg, .. } => .Some(msg.clone())
+        .OneOf { at, msgs, .. } => .Some(msgs[(at + 1) % msgs.len()].clone())
+        .Step { more, .. } => .Some(more.clone())
+        .Sure { go, .. } => .Some(go.clone())
+        .Colours => { let i = bloodmail.tint.NAMED[..].find_index({ c => c.1 == s.accent }) ?? 8; .Some(.Accent(bloodmail.tint.NAMED[(i + 1) % 9].1)) }
+        .Hotkey(id) => .Some(.Record(id.clone()))
+        .Name(id) => .Some(.EditName(id))
+        _ => .None
+    }
+}
+
+/// A key pressed while an action waits for one.
+pub fn State.recorded(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    let .Settings(p) = s.sheet else { return }
+    if p.record.is_empty() { return }
+    let id = p.record.clone()
+    let stop = false
+    if key == .Escape { stop = true }
+    else if key == .Backspace || key == .Delete { s.set_key(id, .None)?; stop = true }
+    else if key == .Enter && p.clash is .Some(c) { s.take_key(c)?; stop = true }
+    else {
+        let k = match bloodmail.hotkeys.pressed(key, mods) { .Some(k) => k, .None => { s.with_panel { mut p => p.clash = .None; p.refused = "Use a letter, a symbol or an F key" }; return } }
+        if bloodmail.hotkeys.taken(k) is .Some(what) { s.with_panel { mut p => p.clash = .None; p.refused = "${bloodmail.hotkeys.show(k)} is always $what" }; return }
+        if s.keys.find_index({ x => x.0 != id && x.1 == .Some(k) }) is .Some(owner) {
+            // The same key again means it.
+            if p.clash is .Some(c) && c.key == k { s.take_key(c)?; stop = true }
+            else { s.with_panel { mut p => p.refused = ""; p.clash = .Some(Clash { key: k, owner }) }; return }
+        } else { s.set_key(id, .Some(k))?; stop = true }
+    }
+    if stop { s.with_panel { mut p => p.record = ""; p.clash = .None; p.refused = "" }; cmds.focus(settings_field()) }
+}
+
+/// Gives the waiting action a key that another one had.
+pub fn State.take_key(mut s: State, c: Clash) needs { sql.Db } fails { sql.Error } {
+    let .Settings(p) = s.sheet else { return }
+    let id = p.record.clone()
+    let owner = s.keys[c.owner].0.clone()
+    s.set_key(owner, .None)?
+    s.set_key(id, .Some(c.key))?
+}
+
+/// Where a bug or an idea goes. Everything it says is in the address, for you to read before you send it.
+pub fn report_link(bug: bool, system: str) -> str {
+    let about = "Bloodmail $VERSION, macOS $system"
+    let body = if bug { "**What happened?**\n\n\n**What did you expect?**\n\n\n**How can we make it happen again?**\n1. \n\n---\n$about\n(Please leave out anything private from your mail.)" } else { "**What would you like Bloodmail to do?**\n\n\n---\n$about" }
+    "$REPORTS?labels=${if bug { "bug" } else { "enhancement" }}&title=${escape(if bug { "Bug: " } else { "Idea: " })}&body=${escape(body)}"
+}
+
+priv fn escape(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' { out.push_scalar(b.to_u32()); continue }
+        out.push("%")
+        for d in [b >> 4, b & 15] { out.push_scalar(if d < 10 { '0' + d.to_u32() } else { 'A' + d.to_u32() - 10 }) }
+    }
+    out
+}
+
+pub fn settings_field() -> ui.Id { at("settings-lay settings head find") }
+pub fn settings_catch() -> ui.Id { at("settings-lay settings head catch") }
+/// Rows that hold a name field are numbered by account, so that the field can be found.
+pub const NAME_ROW: u64 = 1_000_000
+pub fn name_field(id: i64) -> ui.Id { at("settings-lay settings body live rows").index(NAME_ROW + id.to_u64()).child("in").child("name") }

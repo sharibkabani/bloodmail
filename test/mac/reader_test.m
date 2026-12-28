@@ -86,7 +86,7 @@ static void check(BOOL ok, NSString *what, NSString *got) { if (!ok) failed++; p
 static void open_draft(NSDictionary *more) {
     NSMutableDictionary *w = [@{ @"id": @1, @"html": @"", @"start": @"", @"old": @"", @"lead": @"", @"cite": @NO, @"sign": @"", @"signing": @NO, @"pictures": @YES, @"inlines": @[] } mutableCopy];
     [w addEntriesFromDictionary:more];
-    NSDictionary *d = @{ @"key": @"w", @"subject": @"s", @"dark": @YES, @"zoom": @100, @"items": @[], @"write": more ? w : NSNull.null };
+    NSDictionary *d = @{ @"key": @"w", @"subject": @"s", @"dark": @YES, @"accent": @"#e0404c", @"link": @"#a8141f", @"zoom": @100, @"items": @[], @"write": more ? w : NSNull.null };
     NSData *j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
     bloodmail_mac_show(j.bytes, j.length);
     spin(0.4);
@@ -266,7 +266,7 @@ int main(void) { @autoreleasepool {
         "<p><a href='https://example.org/button' style='background:#06c;color:#fff;text-decoration:none;padding:8px'>Button</a></p>"
         "<p>Join at https://example.org/meet/abc?pwd=1&amp;x=2. Or (see www.example.net/help), write to bob.m@example.org, or try example.com/start</p></td></tr></table>";
     NSDictionary *(^item)(int, NSString *, NSString *) = ^(int i, NSString *h, NSString *t) { return @{ @"id": @(i), @"from": @"A", @"addr": @"a", @"route": @"a", @"when": @"1", @"preview": @"", @"unread": @NO, @"open": @YES, @"state": @1, @"html": h, @"text": t, @"files": @[@{ @"name": @"plan.pdf", @"size": @"1 KB" }], @"pictures": @YES, @"inlines": @[] }; };
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@{ @"key": @"t", @"subject": @"Links", @"dark": @YES, @"items": @[item(1, html, @""), item(2, @"<div>See <a href='https://example.org/simple'>the plan</a> or https://example.org/typed</div>", @""), item(3, @"", @"Look at https://example.org/plain, now. Version 2.0 costs 3.50")] } options:0 error:nil];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{ @"key": @"t", @"subject": @"Links", @"dark": @YES, @"accent": @"#e0404c", @"link": @"#a8141f", @"items": @[item(1, html, @""), item(2, @"<div>See <a href='https://example.org/simple'>the plan</a> or https://example.org/typed</div>", @""), item(3, @"", @"Look at https://example.org/plain, now. Version 2.0 costs 3.50")] } options:0 error:nil];
     bloodmail_mac_show(json.bytes, json.length);
     spin(2);
     if (getenv("TRACE")) run(@"window.seen = []; addEventListener('mousedown', e => seen.push(e.target.tagName + ' ' + e.clientX + ',' + e.clientY), true)");
@@ -309,7 +309,7 @@ int main(void) { @autoreleasepool {
     // Old replies fold away; what someone forwards does not.
     for (NSArray *t in @[@[@"Hi<div class=gmail_quote><div class=gmail_attr>On Monday Bob wrote:</div><blockquote>old</blockquote></div>", @"folded"], @[@"Hi<div class=gmail_quote><div class=gmail_attr>---------- Message transféré ----------<br>De : Bob</div><table><tr><td>new to you</td></tr></table></div>", @"open"],
         @[@"<div>FYI</div><div>Begin forwarded message:</div><blockquote type=cite>new to you</blockquote>", @"open"]]) {
-        json = [NSJSONSerialization dataWithJSONObject:@{ @"key": t[0], @"subject": @"Fold", @"dark": @YES, @"zoom": @100, @"items": @[item(20, t[0], @"")] } options:0 error:nil];
+        json = [NSJSONSerialization dataWithJSONObject:@{ @"key": t[0], @"subject": @"Fold", @"dark": @YES, @"accent": @"#e0404c", @"link": @"#a8141f", @"zoom": @100, @"items": @[item(20, t[0], @"")] } options:0 error:nil];
         bloodmail_mac_show(json.bytes, json.length); spin(0.3);
         NSString *now = run(@"return main.querySelector('iframe').contentDocument.getElementById('hide-old') ? 'folded' : 'open'");
         if (![now isEqualToString:t[1]]) failed++;
@@ -327,7 +327,7 @@ int main(void) { @autoreleasepool {
         @[@"z", @130, plain, @"1.30 0 | 18.2"],
     ];
     for (NSArray *t in steps) {
-        json = [NSJSONSerialization dataWithJSONObject:@{ @"key": t[0], @"subject": @"Size", @"dark": @YES, @"zoom": t[1], @"items": t[2] } options:0 error:nil];
+        json = [NSJSONSerialization dataWithJSONObject:@{ @"key": t[0], @"subject": @"Size", @"dark": @YES, @"accent": @"#e0404c", @"link": @"#a8141f", @"zoom": t[1], @"items": t[2] } options:0 error:nil];
         bloodmail_mac_show(json.bytes, json.length);
         NSString *now = nil; // A window nobody can see is redrawn late.
         for (int i = 0; i < 12 && ![(now = size()) isEqualToString:t[3]]; i++) spin(0.3);

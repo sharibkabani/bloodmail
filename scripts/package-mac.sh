@@ -3,6 +3,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 app=dist/Bloodmail.app
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
+grep -q "VERSION: str = \"$version\"" settings.blood || { echo "settings.blood and package.blood name different versions"; exit 1; }
 rm -rf "$app" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build bloodmail.main -o "$app/Contents/MacOS/Bloodmail"
 set=$(mktemp -d)/icon.iconset && mkdir "$set"
@@ -21,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<P
 <key>CFBundleExecutable</key><string>Bloodmail</string>
 <key>CFBundleIconFile</key><string>icon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>

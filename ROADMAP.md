@@ -7,16 +7,22 @@ Each stage ends with the automatic tests, [test/DAILY.md](test/DAILY.md) by hand
 
 ## Stage 3: make it yours
 
-A Settings window that covers everything, in sections.
+Done:
 
-- **General**: open at login, default mail app, notifications per account, how long Undo lasts, start on which tab.
-- **Appearance**: light, dark or match the Mac; accent colour, with blood red as the default; text size; roomy or compact rows.
+- Settings with sections, search, mouse and keys: General, Appearance, Hotkeys, Accounts, Help.
+- Light, dark or match the Mac, and any accent color.
+- A key of your own for every action.
+- The name people see, per account. How long sending can be undone. What may notify.
+- Report a bug, from Settings and the Help menu.
+- Everything moves: tabs, highlights, windows, themes.
+
+Next:
+
 - **Layout**: drag the three panes into any order, so the sidebar can sit on the right and the message on the left. Drag sidebar lines to reorder them, and hide ones you don't use.
 - **Tabs**: reorder, hide, or drag one into the sidebar and back.
-- **Shortcuts**: change the key for every action. It warns when a key is taken. One button puts them all back.
-- **Accounts**: name, colour, signature, sign in again, remove.
+- Roomy or compact rows, notifications per account, and an account's own color.
 - "Reset layout" always works, so nobody can get stuck.
-- A full menu bar (File, Edit, View, Mailbox, Message, Help) and a name on every icon button when you point at it.
+- The rest of the menu bar (File, Mailbox, Message), and a name on every icon button when you point at it.
 
 Not planned: placing things at any point on the screen. Panes, lines, tabs and toolbar buttons move
 between fixed places, so every layout stays usable.
@@ -39,7 +45,7 @@ Found by going through the app, most important first.
 - **Opens on any Mac.** Notarized by Apple, one download for Apple silicon and Intel, tested on macOS 15 and later.
 - **Updates.** "Check for Updates…" in the Bloodmail menu and a quiet daily check, using Sparkle, which most Mac apps outside the App Store use. One command publishes a new version, and only updates signed with our key install.
 - **Outlook sign-in** with a button, using one registration of ours instead of one per person.
-- **Report a Bug** in the Help menu and Settings. It opens a GitHub issue with the app and macOS versions filled in, and an email for people without GitHub. You see everything before it is sent, and nothing from your mail is ever included.
+- **Bug reports for everyone.** They open a GitHub issue in this repository, which only its owner can see while it is private. Point them at the public one, and offer an email for people without GitHub.
 - **First run**: a short welcome, and Gmail's app password explained step by step.
 - **Download page**: a link that always gives the newest version, a privacy page, and release notes.
 - **A trial with 5 to 10 people** before the link goes public.
