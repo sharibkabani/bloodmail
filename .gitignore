@@ -7,5 +7,5 @@
 *.o
 *.obj
 /bloodmail
-dist/
+.build/
 .DS_Store

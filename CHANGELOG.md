@@ -1,0 +1,13 @@
+# What is new
+
+## 0.2.0
+
+The first version for everyone.
+
+- Gmail, iCloud, Yahoo, Fastmail and any other mail with IMAP, several accounts at once, in one inbox or one each.
+- Drafts are on every device: start one here, finish it on your phone, or the other way round.
+- Search finds all your mail, not only what is on this Mac.
+- New mail within seconds, with who it is from, the subject and the first line.
+- Undo for everything, sending included. Send later, snooze, labels, signatures.
+- Panes, tabs, sidebar, colors and hotkeys are yours to arrange.
+- Bloodmail looks for updates once a day and asks before it installs one.

@@ -14,7 +14,7 @@ You need Blood 0.0.25 and Xcode's command line tools.
 sh scripts/package-mac.sh
 ```
 
-This makes `dist/Bloodmail.app`. Drag it to Applications. Unless you set `SIGN_ID` to one of your signing identities, every build looks like a new app to macOS, which will ask again before letting it read your saved passwords.
+This makes `.build/Bloodmail.app`. `open .build` shows it; drag it to Applications. Unless you set `SIGN_ID` to one of your signing identities, every build looks like a new app to macOS, which will ask again before letting it read your saved passwords.
 
 ## Sign in
 

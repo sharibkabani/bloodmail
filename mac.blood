@@ -21,7 +21,7 @@ pub extern service Sys {
     fn print() = "bloodmail_mac_print"
     /// Quick Look: shows a file without running it.
     fn look(path: [u8]) = "bloodmail_mac_look"
-    /// "login" flips opening at login, "links" makes this the mail app, "" only asks how things stand.
+    /// "login" flips opening at login, "links" makes this the mail app, "update" looks for a new version, "" only asks how things stand.
     fn set(name: [u8]) = "bloodmail_mac_set"
     fn news(mut out: [u8]) -> u64 = "bloodmail_mac_news"
     /// The pixels of `assets/letter.png`, or 0 bytes.

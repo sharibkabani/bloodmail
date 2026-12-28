@@ -97,6 +97,21 @@ static NSString *g_waiting;
 - (BOOL)performKeyEquivalent:(NSEvent *)e { return NO; }
 @end
 
+// Sparkle, when the app was packaged with it: it looks for a new version once a day and installs only what our
+// key has signed. It is loaded by name, so the app also builds and runs without it.
+@protocol Updates
+- (instancetype)initWithStartingUpdater:(BOOL)start updaterDelegate:(id)u userDriverDelegate:(id)d;
+- (void)checkForUpdates:(id)sender;
+@end
+static id<Updates> g_updates;
+static void start_updates(void) {
+    NSBundle *app = NSBundle.mainBundle;
+    if (![app objectForInfoDictionaryKey:@"SUFeedURL"]) return;
+    if (![[NSBundle bundleWithPath:[app.privateFrameworksPath stringByAppendingPathComponent:@"Sparkle.framework"]] load]) return;
+    Class c = NSClassFromString(@"SPUStandardUpdaterController");
+    g_updates = [(id<Updates>)[c alloc] initWithStartingUpdater:YES updaterDelegate:nil userDriverDelegate:nil];
+}
+
 @interface BloodmailHelper : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, QLPreviewPanelDataSource>
 @property NSURL *look;
 @end
@@ -159,6 +174,12 @@ static BOOL night(void) { return [[NSApp.effectiveAppearance bestMatchFromAppear
     look.submenu = looks;
     NSInteger at = 0;
     for (NSMenuItem *i in @[about, NSMenuItem.separatorItem, settings, look, NSMenuItem.separatorItem]) [app insertItem:i atIndex:at++];
+    start_updates();
+    if (g_updates) {
+        NSMenuItem *check = [[NSMenuItem alloc] initWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@""];
+        check.target = g_updates;
+        [app insertItem:check atIndex:1];
+    }
     // macOS adds its own search box to the menu it is told is Help.
     NSMenu *help = [[NSMenu alloc] initWithTitle:@"Help"];
     for (NSArray<NSString *> *l in @[@[@"Hotkeys", @"hotkeys"], @[@"Report a Bug…", @"bug"], @[@"Suggest an Idea…", @"idea"]]) {
@@ -243,7 +264,7 @@ void bloodmail_mac_start(int32_t bell) {
     class_addMethod(d, @selector(application:openURLs:), (IMP)open_urls, "v@:@@");
 }
 
-// "login" and "links" flip or claim what they name, "look x" ticks a theme in the menu; anything else only
+// "login" and "links" flip or claim what they name, "update" looks for a new version, "look x" ticks a theme in the menu; anything else only
 // asks for a fresh report.
 void bloodmail_mac_set(const uint8_t *name, uint64_t len) {
     NSString *s = text(name, len);
@@ -254,6 +275,7 @@ void bloodmail_mac_set(const uint8_t *name, uint64_t len) {
         if (me.status == SMAppServiceStatusEnabled) [me unregisterAndReturnError:&e]; else [me registerAndReturnError:&e];
         if (e) tell(@"failed macOS did not allow that. Check Login Items in System Settings.");
     }
+    if ([s isEqualToString:@"update"]) { if (g_updates) [g_updates checkForUpdates:nil]; else tell(@"failed This copy was built without the updater."); return; }
     if ([s isEqualToString:@"links"]) {
         [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:NSBundle.mainBundle.bundleURL toOpenURLsWithScheme:@"mailto" completionHandler:^(NSError *e) { dispatch_async(dispatch_get_main_queue(), ^{ [g_helper report]; }); }];
         return;

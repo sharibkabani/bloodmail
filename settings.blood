@@ -2,7 +2,7 @@
 namespace bloodmail.app
 
 /// Kept equal to `package.blood` by the build.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 const REPORTS: str = "https://github.com/sharibkabani/bloodmail/issues/new"
 
 @derive(Copy, Eq, Show)
@@ -174,6 +174,7 @@ pub fn State.section(s: State, x: Section) -> Vec<Setting> {
             out.push(Setting { section: x, key: "apppw", name: "Gmail app passwords", note: "What they are and how to make one.", words: "google sign in", control: .Press { label: "Open", msg: .Link("https://support.google.com/accounts/answer/185833") } })
             out.push(Setting { section: x, key: "h3", name: "About", control: .Heading })
             out.push(Setting { section: x, key: "version", name: "Version", words: "about", control: .Words(VERSION) })
+            out.push(Setting { section: x, key: "update", name: "Updates", note: "Bloodmail looks once a day, and asks before it installs one.", words: "new version check upgrade", control: .Press { label: "Check now", msg: .SetMac("update") } })
         }
     }
     out
