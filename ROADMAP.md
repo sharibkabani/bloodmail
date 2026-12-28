@@ -5,9 +5,7 @@ labels, signatures, notifications within seconds, light and dark.
 
 Each stage ends with the automatic tests, [test/DAILY.md](test/DAILY.md) by hand, and an install.
 
-## Stage 3: make it yours
-
-Done:
+## Stage 3: make it yours (done)
 
 - Settings with sections, search, mouse and keys: General, Appearance, Hotkeys, Accounts, Help.
 - Light, dark or match the Mac, and any accent color.
@@ -16,12 +14,8 @@ Done:
 - Report a bug, from Settings and the Help menu.
 - Everything moves: tabs, highlights, windows, themes.
 - Panes, tabs and sidebar lines are dragged into any order, tabs into the sidebar and back. Lines and tabs can be hidden, and Reset layout puts it all back.
-- Several accounts share one inbox or have one each, and notifications say which address the mail came to.
-
-Next:
-
-- Roomy or compact rows, notifications per account, and an account's own color.
-- The rest of the menu bar (File, Mailbox, Message), and a name on every icon button when you point at it.
+- Several accounts share one inbox or have one each. Each can have a color and keep quiet, and notifications say which address the mail came to.
+- A roomy or compact list, File, Mailbox and Message menus, and the name and key of every icon button when you point at it.
 
 Not planned: placing things at any point on the screen. Panes, lines and tabs move between
 fixed places, so every layout stays usable.

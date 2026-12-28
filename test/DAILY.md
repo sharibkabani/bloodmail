@@ -54,4 +54,8 @@ Automatic checks first: `blood test *_tests.blood`, `blood run bloodmail.live.ma
     line up and down. Right-click a line, hide it, and bring it back in Settings, Layout. Reset layout.
 27. With two accounts: Settings, Accounts, Inboxes, each of the three. A notification names the address
     it came to, and a click on it opens the right inbox.
-28. Turn the network off and on. The app says so, then catches up without help.
+28. View > Compact List, on and off, far down the list: the same mail stays on screen. Rest on the buttons at the top:
+    their names show, follow along the row, and go away on a click.
+29. Choose something from each menu. Then write a message with r, e, # and / in it, and change a hotkey to one
+    that a menu shows: the menus take no key away.
+30. Turn the network off and on. The app says so, then catches up without help.

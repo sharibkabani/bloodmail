@@ -122,6 +122,7 @@ pub fn paint(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>) -> f32 {
         if s.toast is .Some(t) { toast(t, mut v, k, if s.compose is .Some(_) { bloodmail.app.FOOT_H + 30.0 } else { 0.0 }) }
         if s.drag is .Some(d) && d.live { ghost(s, d, mut v, k) }
         if s.carry is .Some(c) && c.live && k.hold > 0.0 && c.what is .Line(p) { in_hand(s, c, p, mut v, k) }
+        hint(s, mut v, k)
         if s.intro < bloodmail.app.INTRO { bloodmail.intro.draw(s, mut v, k.bg, k.vein) }
     }
     if s.sheet is .None { keys(s, mut v) }
@@ -176,7 +177,9 @@ priv fn pane(s: bloodmail.app.State, p: bloodmail.app.Pane, w: f32, mut v: ui.Vi
             .Move => {
                 let near: Option<bloodmail.app.Pane> = if e.y < bloodmail.app.HEAD_H { .Some(p) } else { .None }
                 let on = near is .Some(_) && e.y < HANDLE_H && std.f32.abs(e.x - w / 2.0) < HANDLE_W / 2.0
-                if near == s.head && on == s.handle { .Pass } else { .Send(.OverHead { pane: near, handle: on }) }
+                let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+                if s.pointed && (std.f32.abs(x - s.hint.x) > 16.0 || y < s.hint.top || y > s.hint.bottom) { .Send(.Astray { x, y }) }
+                else if near == s.head && on == s.handle { .Pass } else { .Send(.OverHead { pane: near, handle: on }) }
             }
             .Leave => if s.head is .Some(_) { .Send(.OverHead { pane: .None, handle: false }) } else { .Pass }
             _ => .Pass
@@ -373,7 +376,7 @@ priv fn places(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink
     v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.SideScroll(dy)), _ => .Pass } }
     let foot = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
     v.row("side-foot", ui.Box { h: .Fixed(36.0), align: .Center, style: foot }) { mut v =>
-        icon_button(mut v, k, "settings", "gearshape", "Settings", .Settings(.General), false)
+        icon_button(s, mut v, k, "settings", "", "gearshape", "Settings", .Settings(.General), false)
         health(s, mut v, k)
     }
 }
@@ -397,8 +400,8 @@ priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.Vi
             let hs = v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 10.0 }, transition: .Curve(MOVE.enter) })
             v.row_ix(1_000_000_000 + x.account.to_u64(), ui.Box { h: .Fixed(x.h), align: .End, style: hs }) { mut v =>
                 let low = v.style(ui.Style { pad: ui.Insets { bottom: 6.0 } })
-                v.row("t", ui.Box { style: low }) { mut v => let st = v.style(type_style(k.faint, 11.0, ui.FACE_MEDIUM)); v.text("h", fit(mut v, x.label, font(11.0, ui.FACE_MEDIUM), w - 66.0), st) }
-                icon_button(mut v, k, "new", "plus", if s.google(x.account) { "New label" } else { "New folder" }, .Choose(.NewLabel(x.account)), false)
+                v.row("t", ui.Box { align: .Center, gap: 6.0, style: low }) { mut v => if s.accounts.len() > 1 && s.tones.lookup(x.account) is .Some(c) { spot_of(mut v, "tone", c, s.dark) }; let st = v.style(type_style(k.faint, 11.0, ui.FACE_MEDIUM)); v.text("h", fit(mut v, x.label, font(11.0, ui.FACE_MEDIUM), w - (if s.accounts.len() > 1 && s.tones.contains(x.account) { 79.0 } else { 66.0 })), st) }
+                icon_button(s, mut v, k, "new", "", "plus", if s.google(x.account) { "New label" } else { "New folder" }, .Choose(.NewLabel(x.account)), false)
             }
         }
         .Some(p) => {
@@ -465,12 +468,45 @@ priv fn health(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink
 
 // ---------------------------------------------------------------- list
 
+/// The name of the button pointed at, and its key.
+priv fn hint(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let up = std.num.clamp(v.spring("hint", if s.hinting { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0)
+    if up <= 0.0 { return }
+    let (h, f, key) = (s.hint.clone(), font(11.5, ui.FACE_MEDIUM), s.key_name(s.hint.hot))
+    let need = v.measure_text(h.label, f) + (if key.is_empty() { 0.0 } else { v.measure_text(key, f) + 8.0 }) + 18.0
+    // From one button to the next it glides, and grows or shrinks on the way.
+    let w = v.spring("w${s.hints}", need, MOVE)
+    let x = std.num.clamp(v.spring("x${s.hints}", h.x, MOVE) - w / 2.0, 6.0, std.num.max(s.w - w - 6.0, 6.0))
+    let y = if h.bottom + 34.0 < s.h { h.bottom + 5.0 } else { h.top - 29.0 }
+    let lay = v.style(ui.Style { overlay: true, blocks_input: false, transition: .Snap, snap_children: true, pad: ui.Insets { left: x, top: std.num.max(y, 0.0) } })
+    v.col("hint-lay", ui.Box { h: .Fill, style: lay }) { mut v =>
+        // The button itself carries the name for a screen reader.
+        v.decorative()
+        let st = v.style(ui.Style { overlay: true, blocks_input: false, opacity: up, radius: 6.0, bg: .Some(k.raised), border_w: 1.0, border: .Some(k.line), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+        v.row("hint", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+            let t = v.style(ui.Style { color: .Some(k.text), font: f })
+            // As wide as it needs from the start, so that it is uncovered and never cut short.
+            v.text_box("t", h.label, .Fixed(v.measure_text(h.label, f) + 1.0), .Hug, t)
+            if !key.is_empty() { let o = v.style(ui.Style { color: .Some(k.faint), font: f }); v.text("k", key, o) }
+        }
+    }
+}
+
 /// An icon has no words, so a labelled button sits under it to carry the name.
-priv fn icon_button(mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, symbol: str, label: str, move msg: bloodmail.app.Msg, on: bool) {
+priv fn icon_button(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, hot: str, symbol: str, label: str, move msg: bloodmail.app.Msg, on: bool) {
     let tint = if on { k.vein } else { k.muted }
     v.stack(key, ui.Box { w: .Fixed(30.0), h: .Fixed(28.0) }) { mut v =>
         let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.sel), pressed_bg: .Some(k.line), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() })
         v.button_box("b", label, .Fill, .Fill, st, move msg)
+        // Rested on, it says what it is called.
+        v.on_input { move e => match e.kind {
+            .Move => {
+                let h = bloodmail.app.Hint { label: label.clone(), hot: hot.clone(), x: e.rect.x + e.rect.w / 2.0, top: e.rect.y, bottom: e.rect.y + e.rect.h }
+                if s.pointed && s.hint == h || s.carry is .Some(c) && c.held { .Pass } else { .Send(.Point(.Some(h))) }
+            }
+            .Leave => if s.pointed { .Send(.Point(.None)) } else { .Pass }
+            _ => .Pass
+        } }
         v.row("o", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             v.system_symbol("i", symbol, 18.0, 13.0, 5, .Color { color: tint })
@@ -516,7 +552,7 @@ priv fn lead(s: bloodmail.app.State, k: Ink, p: bloodmail.app.Pane, usual: f32) 
 priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
         let head = v.style(ui.Style { pad: ui.Insets { left: lead(s, k, .List, if s.narrow() { 10.0 } else { 18.0 }), right: 10.0 } })
         v.row("head", ui.Box { h: .Fixed(bloodmail.app.HEAD_H), align: .Center, gap: 2.0, style: head }) { mut v =>
-            if s.narrow() { icon_button(mut v, k, "menu", "sidebar.left", "Folders", .Menu, false) }
+            if s.narrow() { icon_button(s, mut v, k, "menu", "", "sidebar.left", "Folders", .Menu, false) }
             let t = v.style(type_style(k.text, 14.0, ui.FACE_SEMIBOLD))
             v.text("title", fit(mut v, title_of(s), font(14.0, ui.FACE_SEMIBOLD), w - 150.0), t)
             v.describe_heading()
@@ -533,9 +569,9 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
             }
             v.space()
             // Red while mail is coming in.
-            icon_button(mut v, k, "refresh", "arrow.clockwise", "Check for new mail", .Refresh, busy(s))
-            icon_button(mut v, k, "find", "magnifyingglass", "Search", .Search, s.searching)
-            icon_button(mut v, k, "new", "square.and.pencil", "Compose", .Compose, false)
+            icon_button(s, mut v, k, "refresh", "refresh", "arrow.clockwise", "Check for new mail", .Refresh, busy(s))
+            icon_button(s, mut v, k, "find", "search", "magnifyingglass", "Search", .Search, s.searching)
+            icon_button(s, mut v, k, "new", "compose", "square.and.pencil", "Compose", .Compose, false)
         }
         let (find, kinds) = (std.num.clamp(v.spring("find", if s.searching { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0), std.num.clamp(v.spring("kinds", if s.strip() { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0))
         if s.searching || find > 0.01 {
@@ -664,18 +700,24 @@ priv fn rows(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
     let first = s.shown_from
     let end = first + s.shown.len()
     let clip = v.style(ui.Style { clip_children: true })
-    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * bloodmail.app.ROW_H - s.top, sticky: .None, count: s.len() }
+    // Places are counted in rows, so that when rows change height each keeps its place on the way.
+    let (each, past) = (v.spring("each", s.row_h(), MOVE), s.top / s.row_h())
+    let at = ui.ListAt { first, end, anchor: first, top: (first.to_f32() - past) * each, sticky: .None, count: s.len() }
     v.stack("rows", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
         // One highlight glides from row to row. The wheel carries it along, so then it starts afresh.
-        if !s.narrow() { plate(mut v, 0.0, v.spring("sel${s.wheels}", s.sel.to_f32() * bloodmail.app.ROW_H - s.top, MOVE), w, bloodmail.app.ROW_H, 0.0, k.sel, k.blood) }
+        if !s.narrow() { plate(mut v, 0.0, v.spring("sel${s.wheels}", s.sel.to_f32() - past, MOVE) * each, w, each, 0.0, k.sel, k.blood) }
         // Rows slide when the list itself changes. Scrolling moves them at once.
         let still = v.style(ui.Style { snap_children: !s.glide })
-        v.list("l", ui.Box { h: .Fixed(h), style: still }, at) { mut v => for r in s.shown { row(s, mut v, k, w, first, r); first += 1 } }
+        v.list("l", ui.Box { h: .Fixed(h), style: still }, at) { mut v => for r in s.shown { row(s, mut v, k, w, each, first, r); first += 1 } }
     }
     v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll(dy)), _ => .Pass } }
 }
 
-priv fn row(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32, i: u64, r: bloodmail.app.Row) {
+/// Between two values: the first at 0, the second at 1.
+priv fn between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// One conversation, `h` tall. Roomy, the subject is under the name; compact, beside it.
+priv fn row(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32, h: f32, i: u64, r: bloodmail.app.Row) {
     let on = i == s.sel && !s.narrow()
     let chosen = r.draft == 0 && s.picked.contains(r.index)
     let held = s.drag is .Some(d) && d.live && (on || chosen)
@@ -683,39 +725,52 @@ priv fn row(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w
     // Named by conversation, not by position: that is what lets a row slide when the list changes.
     let name = if r.draft > 0 { r.draft.to_u64() } else { r.index.to_u64() + 1_000_000_000 }
     let st = v.style(ui.Style { bg: fill, hover_bg: .Some(if fill is .Some(c) { c } else { k.hover }), pad: ui.Insets { right: 16.0 }, clip_children: true, opacity: if held { 0.4 } else { 1.0 }, transition: slide() })
-    v.row_ix(name, ui.Box { h: .Fixed(bloodmail.app.ROW_H), align: .Center, style: st }) { mut v =>
+    let t = std.num.clamp((bloodmail.app.ROW_H - h) / (bloodmail.app.ROW_H - bloodmail.app.TIGHT_H), 0.0, 1.0)
+    v.row_ix(name, ui.Box { h: .Fixed(h), style: st }) { mut v =>
         v.on_click(.Pick(i))
         if r.unread { v.describe(0, "Unread") }
         let edge = v.style(ui.Style { bg: if chosen { .Some(k.blood) } else { .None } })
         v.rect("edge", ui.Box { w: .Fixed(2.0), h: .Fill, style: edge })
-        let gutter = v.style(ui.Style { pad: ui.Insets { top: 16.0 } })
+        let gutter = v.style(ui.Style { pad: ui.Insets { top: between(16.0, 13.5, t) } })
         v.col("mark", ui.Box { w: .Fixed(20.0), h: .Fill, align: .Center, style: gutter }) { mut v => drop(mut v, "d", k, r.unread) }
         let inner = w - 2.0 - 20.0 - 16.0
-        v.col("body", ui.Box { gap: 4.0 }) { mut v =>
-            let ww = v.measure_text(r.when, font(11.5, ui.FACE_REGULAR))
-            let extra = if r.count > 1 { "${r.count}" } else { "" }
-            let ew = if extra.is_empty() { 0.0 } else { v.measure_text(extra, font(11.0, ui.FACE_REGULAR)) + 6.0 }
-            let marks = (if r.starred { 16.0 } else { 0.0 }) + (if r.files { 16.0 } else { 0.0 })
-            v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                let face = if r.unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-                let who = v.style(type_style(if r.unread { k.text } else { k.muted }, 13.0, face))
-                v.text("who", fit(mut v, r.who, font(13.0, face), inner - ww - ew - marks - 22.0), who)
-                if !extra.is_empty() { let c = v.style(type_style(k.faint, 11.0, ui.FACE_REGULAR)); v.text("n", extra, c) }
-                v.space()
-                if r.files { v.system_symbol("clip", if apple() { "paperclip" } else { "doc" }, 12.0, 10.0, 5, .Color { color: k.faint }); v.decorative() }
-                if r.starred { v.system_symbol("star", "star.fill", 12.0, 10.0, 5, .Color { color: k.vein }); v.decorative() }
-                let when = v.style(ui.Style { color: .Some(k.faint), font: ui.Font { tabular_digits: true, ..font(11.5, ui.FACE_REGULAR) } })
-                v.text("when", r.when, when)
+        let ww = v.measure_text(r.when, font(11.5, ui.FACE_REGULAR))
+        let extra = if r.count > 1 { "${r.count}" } else { "" }
+        let ew = if extra.is_empty() { 0.0 } else { v.measure_text(extra, font(11.0, ui.FACE_REGULAR)) + 6.0 }
+        // Where accounts are together, a dot in its colour says whose mail this is.
+        let tone: Option<u32> = if s.accounts.len() > 1 && !(s.place is .Folder(_)) { s.tones.get_cloned(r.account) } else { .None }
+        let marks = (if r.starred { 16.0 } else { 0.0 }) + (if r.files { 16.0 } else { 0.0 }) + (if tone is .Some(_) { 13.0 } else { 0.0 })
+        let names = std.num.min(inner * 0.36, 150.0)
+        v.stack("body", ui.Box { w: .Fixed(inner), h: .Fill }) { mut v =>
+            v.col("a", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("y", .Fill, .Fixed(between(11.5, 9.0, t)))
+                v.row("top", ui.Box { h: .Fixed(16.0), align: .Center, gap: 6.0 }) { mut v =>
+                    let face = if r.unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                    let who = v.style(type_style(if r.unread { k.text } else { k.muted }, 13.0, face))
+                    v.text("who", fit(mut v, r.who, font(13.0, face), between(inner - ww - ew - marks - 22.0, names - ew, t)), who)
+                    if !extra.is_empty() { let c = v.style(type_style(k.faint, 11.0, ui.FACE_REGULAR)); v.text("n", extra, c) }
+                    v.space()
+                    if r.files { v.system_symbol("clip", if apple() { "paperclip" } else { "doc" }, 12.0, 10.0, 5, .Color { color: k.faint }); v.decorative() }
+                    if r.starred { v.system_symbol("star", "star.fill", 12.0, 10.0, 5, .Color { color: k.vein }); v.decorative() }
+                    if tone is .Some(c) { spot_of(mut v, "tone", c, s.dark) }
+                    let when = v.style(ui.Style { color: .Some(k.faint), font: ui.Font { tabular_digits: true, ..font(11.5, ui.FACE_REGULAR) } })
+                    v.text("when", r.when, when)
+                }
             }
-            v.row("bottom", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                let sf = font(12.5, ui.FACE_REGULAR)
-                let subject = fit(mut v, if r.subject.is_empty() { "No subject" } else { r.subject.clone() }, sf, inner)
-                let sw = v.measure_text(subject, sf)
-                let st = v.style(type_style(if r.unread { k.text } else { k.muted }, 12.5, ui.FACE_REGULAR))
-                v.text("s", subject, st)
-                if inner - sw > 60.0 && !r.preview.is_empty() {
-                    let pt = v.style(type_style(k.faint, 12.5, ui.FACE_REGULAR))
-                    v.text("p", fit(mut v, r.preview, sf, inner - sw - 8.0), pt)
+            v.col("b", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("y", .Fill, .Fixed(between(31.5, 9.0, t)))
+                let beside = v.style(ui.Style { pad: ui.Insets { left: between(0.0, names + 14.0, t) } })
+                v.row("bottom", ui.Box { h: .Fixed(16.0), align: .Center, gap: 6.0, style: beside }) { mut v =>
+                    let room = between(inner, inner - names - 14.0 - ww - marks - 14.0, t)
+                    let sf = font(12.5, ui.FACE_REGULAR)
+                    let subject = fit(mut v, if r.subject.is_empty() { "No subject" } else { r.subject.clone() }, sf, room)
+                    let sw = v.measure_text(subject, sf)
+                    let st = v.style(type_style(if r.unread { k.text } else { k.muted }, 12.5, ui.FACE_REGULAR))
+                    v.text("s", subject, st)
+                    if room - sw > 60.0 && !r.preview.is_empty() {
+                        let pt = v.style(type_style(k.faint, 12.5, ui.FACE_REGULAR))
+                        v.text("p", fit(mut v, r.preview, sf, room - sw - 8.0), pt)
+                    }
                 }
             }
         }
@@ -730,6 +785,14 @@ priv fn row(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w
         .Wheel { dy, .. } => .Send(.Scroll(dy))
         _ => .Pass
     } }
+}
+
+/// A dot in an account's colour, lifted until it shows on this background.
+priv fn spot_of(mut v: ui.View<bloodmail.app.Msg>, key: str, c: u32, dark: bool) {
+    let t = bloodmail.tint.of(c)
+    let st = v.style(ui.Style { bg: .Some(rgb(if dark { t.on_dark } else { t.on_light })), radius: 3.5 })
+    v.rect(key, ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: st })
+    v.decorative()
 }
 
 /// What you are carrying. It keeps exactly to the pointer; only its arrival is animated.
@@ -764,19 +827,19 @@ priv fn reader(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink
         if s.compose is .Some(c) { composer(s, c, mut v, k, w); return }
         let bar = v.style(ui.Style { pad: ui.Insets { left: lead(s, k, .Reader, if s.narrow() { 10.0 } else { 14.0 }), right: 14.0 } })
         v.row("bar", ui.Box { h: .Fixed(bloodmail.app.HEAD_H), align: .Center, gap: 2.0, style: bar }) { mut v =>
-            if s.narrow() { icon_button(mut v, k, "back", "chevron.left", "Back", .Back, false) }
+            if s.narrow() { icon_button(s, mut v, k, "back", "", "chevron.left", "Back", .Back, false) }
             if s.items.len() > 0 {
                 let starred = s.current() is .Some(r) && r.starred
-                icon_button(mut v, k, "e", "tray", "Archive", .Do(.Archive), false)
-                icon_button(mut v, k, "t", "trash", "Move to bin", .Do(.Trash), false)
-                icon_button(mut v, k, "s", if starred { "star.fill" } else { "star" }, "Star", .Do(.Star), starred)
-                icon_button(mut v, k, "h", "clock", "Snooze", .Choose(.Snooze), false)
+                icon_button(s, mut v, k, "e", "archive", "tray", "Archive", .Do(.Archive), false)
+                icon_button(s, mut v, k, "t", "trash", "trash", "Move to bin", .Do(.Trash), false)
+                icon_button(s, mut v, k, "s", "star", if starred { "star.fill" } else { "star" }, "Star", .Do(.Star), starred)
+                icon_button(s, mut v, k, "h", "snooze", "clock", "Snooze", .Choose(.Snooze), false)
                 v.space()
                 if s.items.any({ x => x.message.leave }) {
                     small_button(mut v, "leave", "Unsubscribe", .Leave, k.muted, .None, k.sel)
                 }
-                icon_button(mut v, k, "r", if apple() { "arrowshape.turn.up.left" } else { "arrow.left" }, "Reply", .Reply(false), false)
-                icon_button(mut v, k, "f", if apple() { "arrowshape.turn.up.right" } else { "arrow.right" }, "Forward", .Forward, false)
+                icon_button(s, mut v, k, "r", "reply", if apple() { "arrowshape.turn.up.left" } else { "arrow.left" }, "Reply", .Reply(false), false)
+                icon_button(s, mut v, k, "f", "forward", if apple() { "arrowshape.turn.up.right" } else { "arrow.right" }, "Forward", .Forward, false)
             }
         }
         if s.items.len() == 0 {
@@ -907,7 +970,7 @@ priv fn composer(s: bloodmail.app.State, c: bloodmail.app.Compose, mut v: ui.Vie
         if many { v.on_click(.Sender) }
         v.space()
         if !c.show_cc && !c.signing { let cs = v.style(ui.Style { radius: 5.0, hover_bg: .Some(k.sel), pad: ui.Insets.xy(7.0, 3.0), ..type_style(k.faint, 12.5, ui.FACE_REGULAR) }); v.text("cc", "Cc Bcc", cs); v.on_click(.ShowCc) }
-        icon_button(mut v, k, "x", "xmark", if c.signing { "Close, keeping the signature" } else { "Close, keeping the draft" }, .Close, false)
+        icon_button(s, mut v, k, "x", "", "xmark", if c.signing { "Close, keeping the signature" } else { "Close, keeping the draft" }, .Close, false)
     }
     if !c.signing {
         line_field(mut v, k, "compose-to", "To", c.to, .To, offered(s, .To), s.suggest_pick)
@@ -928,10 +991,10 @@ priv fn composer(s: bloodmail.app.State, c: bloodmail.app.Compose, mut v: ui.Vie
     v.row("foot", ui.Box { h: .Fixed(bloodmail.app.FOOT_H), align: .Center, gap: 6.0, style: bs }) { mut v =>
         if c.signing { button(mut v, k, "done", "Done", bloodmail.app.chord("↵"), true, .Close); return }
         button(mut v, k, "send", "Send", bloodmail.app.chord("↵"), true, .Send)
-        icon_button(mut v, k, "attach", if apple() { "paperclip" } else { "plus" }, "Attach files", .Attach, false)
-        icon_button(mut v, k, "later", "clock", "Send later", .Choose(.Later), false)
+        icon_button(s, mut v, k, "attach", "", if apple() { "paperclip" } else { "plus" }, "Attach files", .Attach, false)
+        icon_button(s, mut v, k, "later", "", "clock", "Send later", .Choose(.Later), false)
         v.space()
-        icon_button(mut v, k, "discard", "trash", "Discard draft", .Discard, false)
+        icon_button(s, mut v, k, "discard", "", "trash", "Discard draft", .Discard, false)
     }
 }
 

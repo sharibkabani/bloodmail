@@ -4,7 +4,7 @@ A fast, quiet mail app for the Mac, written in [Blood](https://github.com/anomal
 
 ![The inbox](assets/screenshot.png)
 
-9.1 MB. With 20,000 messages on an M-series Mac the mailbox loads in about 23 ms, a search key takes 1 ms, and archiving takes 6 ms (`bench.blood`). Mail itself is drawn by WebKit, the engine in Safari, which macOS already has.
+9.1 MB. With 20,000 messages on an M-series Mac the mailbox loads in about 23 ms, a search key takes 2 ms, and archiving takes 6 ms (`bench.blood`). Mail itself is drawn by WebKit, the engine in Safari, which macOS already has.
 
 ## Build
 
@@ -48,7 +48,7 @@ While the project is in testing, Google signs you out every 7 days. An app passw
 
 ## Keys
 
-Press `?` for the list and `⌘K` for every command. Every key below except the last four can be changed in Settings.
+Press `?` for the list and `⌘K` for every command. The File, Mailbox and Message menus show them too, and so does resting the pointer on a button. Every key below except the last four can be changed in Settings.
 
 | | |
 |---|---|
@@ -107,10 +107,10 @@ Escape, or letting go over nothing, puts it back. Right-click a tab or a line to
 `⌘,`, the gear at the bottom left, or the Bloodmail menu. Click, or use the arrow keys and Return. Typing finds any setting in any section.
 
 - **General**: what may notify you, how long sending can be undone, pictures, open at login, default mail app.
-- **Appearance**: light, dark or match the Mac, the accent color (nine of them, or any hue), message text size, animations. Every accent is adjusted until it can be read on black and on white.
+- **Appearance**: light, dark or match the Mac, the accent color (nine of them, or any hue), message text size, a roomy or compact list, animations. Every accent is adjusted until it can be read on black and on white.
 - **Layout**: where the panes are, which kinds of mail are tabs, sidebar lines or hidden, and Reset layout.
 - **Hotkeys**: click an action and press its new key. If another action has that key, it asks first.
-- **Accounts**: the name people see, signature, sign in again, remove, add. With more than one, merge their inboxes, keep them separate, or have both. Notifications then say which address the mail came to.
+- **Accounts**: the name people see, signature, sign in again, remove, add. With more than one, merge their inboxes, keep them separate, or have both. Notifications then say which address the mail came to, each account can be told not to send any, and a color marks its mail where accounts are together.
 - **Help**: report a bug, suggest an idea.
 
 ## The inbox

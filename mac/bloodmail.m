@@ -89,6 +89,14 @@ static BloodmailReader *g_reader;
 static BOOL g_ready;
 static NSString *g_waiting;
 
+// Shows the app's keys but never acts on them. The app does, because it knows when a letter is a command,
+// when it is being typed, and when it is being chosen as a new key.
+@interface QuietMenu : NSMenu
+@end
+@implementation QuietMenu
+- (BOOL)performKeyEquivalent:(NSEvent *)e { return NO; }
+@end
+
 @interface BloodmailHelper : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, QLPreviewPanelDataSource>
 @property NSURL *look;
 @end
@@ -101,8 +109,8 @@ static BOOL night(void) { return [[NSApp.effectiveAppearance bestMatchFromAppear
     NSString *s = m.body;
     if ([s hasPrefix:@"typing "]) { g_typing = [s hasSuffix:@"1"]; return; }
     if ([s isEqualToString:@"done"]) { g_typing = NO; [g_reader.window makeFirstResponder:app_view(g_reader.window)]; return; }
-    // Only macOS itself may name a file to read.
-    if ([s hasPrefix:@"file "]) return;
+    // Only macOS itself may name a file to read, choose from a menu or say how things stand.
+    for (NSString *p in @[@"file ", @"do ", @"go ", @"menu ", @"dock ", @"mac "]) if ([s hasPrefix:p]) return;
     if (![s isEqualToString:@"ready"]) { tell(s); return; }
     g_ready = YES;
     if (g_waiting) { NSString *w = g_waiting; g_waiting = nil; [self show:w]; }
@@ -162,7 +170,12 @@ static BOOL night(void) { return [[NSApp.effectiveAppearance bestMatchFromAppear
     [NSApp.mainMenu addItem:top];
     NSApp.helpMenu = help;
 }
-- (BOOL)validateMenuItem:(NSMenuItem *)i { i.state = [i.representedObject isEqual:g_look] ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+- (BOOL)validateMenuItem:(NSMenuItem *)i {
+    if (i.action == @selector(dock:)) i.state = [i.representedObject isEqual:g_look] ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
+- (void)chose:(NSMenuItem *)i { tell(i.representedObject); }
+
 
 // ---- looking at attachments
 
@@ -278,6 +291,62 @@ void bloodmail_mac_run(const uint8_t *js, uint64_t len, int32_t focus) {
 // Lines of "title<tab>name<tab>1 to stay in the background"; an empty line is a divider.
 void bloodmail_mac_dock(const uint8_t *lines, uint64_t len) {
     g_dock = [text(lines, len) componentsSeparatedByString:@"\n"];
+}
+
+// "cmd shift k" on a menu item, as the Mac writes it.
+static void show_key(NSMenuItem *i, NSString *key) {
+    NSArray<NSString *> *w = [key componentsSeparatedByString:@" "];
+    NSString *last = w.lastObject;
+    if (!last.length) return;
+    NSEventModifierFlags f = 0;
+    if ([w containsObject:@"cmd"]) f |= NSEventModifierFlagCommand;
+    if ([w containsObject:@"shift"]) f |= NSEventModifierFlagShift;
+    if ([w containsObject:@"opt"]) f |= NSEventModifierFlagOption;
+    if ([w containsObject:@"ctrl"]) f |= NSEventModifierFlagControl;
+    if (last.length > 1 && [last hasPrefix:@"f"]) last = [NSString stringWithFormat:@"%C", (unichar)(NSF1FunctionKey + [last substringFromIndex:1].intValue - 1)];
+    i.keyEquivalent = last;
+    i.keyEquivalentModifierMask = f;
+}
+
+// Fills File, Mailbox and Message, and the top of View. See `Sys.menus` for the lines.
+void bloodmail_mac_menus(const uint8_t *lines, uint64_t len) {
+    NSMenu *bar = NSApp.mainMenu;
+    if (!bar) return;
+    NSMutableDictionary<NSString *, NSMenu *> *all = [NSMutableDictionary dictionary];
+    for (NSMenuItem *i in bar.itemArray) if (i.submenu.title.length) all[i.submenu.title] = i.submenu;
+    NSMutableDictionary<NSString *, NSNumber *> *next = [NSMutableDictionary dictionary];
+    const NSInteger ours = 77;
+    for (NSString *line in [text(lines, len) componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *p = [line componentsSeparatedByString:@"\t"];
+        NSMenu *m = all[p[0]];
+        if (!m) {
+            m = [[QuietMenu alloc] initWithTitle:p[0]];
+            m.autoenablesItems = NO;
+            NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:p[0] action:nil keyEquivalent:@""];
+            top.submenu = m;
+            // File comes after the app's own menu, the others before Window.
+            NSInteger window = [bar indexOfItemWithSubmenu:all[@"Window"]];
+            [bar insertItem:top atIndex:[p[0] isEqualToString:@"File"] ? 1 : window < 0 ? bar.numberOfItems : window];
+            all[p[0]] = m;
+        }
+        if (!next[p[0]]) {
+            for (NSMenuItem *i in [m.itemArray copy]) if (i.tag == ours) [m removeItem:i];
+            next[p[0]] = @0;
+            // What the menu had already stays below.
+            if (m.numberOfItems) { NSMenuItem *d = NSMenuItem.separatorItem; d.tag = ours; [m insertItem:d atIndex:0]; }
+        }
+        NSMenuItem *i = p.count < 5 ? NSMenuItem.separatorItem : [[NSMenuItem alloc] initWithTitle:p[1] action:@selector(chose:) keyEquivalent:@""];
+        i.tag = ours;
+        if (p.count >= 5) {
+            i.target = g_helper;
+            i.representedObject = p[2];
+            show_key(i, p[3]);
+            i.enabled = ![p[4] isEqualToString:@"0"];
+            i.state = [p[4] isEqualToString:@"2"] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        [m insertItem:i atIndex:next[p[0]].integerValue];
+        next[p[0]] = @(next[p[0]].integerValue + 1);
+    }
 }
 
 // Puts the reader at this place in the window, in points from its top left, or hides it.

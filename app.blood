@@ -221,7 +221,12 @@ pub enum Msg {
     Settings(Section)
     /// In Settings: point at a row, move the highlight, act on it, scroll, and clear the search.
     OverSetting(u64), SteerSetting(i64), RunSetting, ScrollSettings(f32), Unfind
-    Accent(u32), Hue(Option<f32>), News(u64), Inboxes(u64), UndoFor(i64), EditName(i64)
+    Accent(u32), Hue(Option<f32>), News(u64), Inboxes(u64), Compact(bool)
+    /// An account's colour, or none; and whether it may notify.
+    Tone { account: i64, color: Option<u32> }, Quiet(i64)
+    /// The pointer is on a button, or off them all; is somewhere else than the button last pointed at; has rested there.
+    Point(Option<Hint>), Astray { x: f32, y: f32 }, Hint
+    UndoFor(i64), EditName(i64)
     /// Ask before removing this account; 0 takes the question back.
     Leaving(i64)
     /// Wait for a new key for an action; the key; use one that another action has; put one or all back.
@@ -315,6 +320,22 @@ pub struct State {
     pub accent: u32 = bloodmail.tint.BLOOD
     /// What may notify: 0 Primary, 1 all but promotions and social, 2 everything.
     pub news: u64 = 1
+    /// One line to a conversation instead of two.
+    pub compact: bool = false
+    /// Ticks during which rows are made ready for the compact list, because it is still growing out of one.
+    priv loose: u64 = 0
+    /// The colour of an account, and those that never notify.
+    pub tones: Map<i64, u32> = Map.new()
+    pub quiet: Set<i64> = Set.new()
+    /// The button last pointed at, whether the pointer is still there, and whether its name shows.
+    pub hint: Hint = Hint {}
+    pub pointed: bool = false
+    pub hinting: bool = false
+    /// When the name is to show, on the monotonic clock, and when the last one went. `hints` counts those
+    /// that came up from nothing, which must not glide in from somewhere else.
+    pub hint_due: u64 = 0
+    priv hint_left: Option<u64> = .None
+    pub hints: u64 = 0
     /// With several accounts: 0 one inbox for all, 1 one for each, 2 both.
     pub inboxes: u64 = 0
     /// How many seconds sending can be undone.
@@ -381,6 +402,14 @@ pub struct State {
 
 pub const INTRO: f32 = 1.05
 
+/// What a button is called, the action whose hotkey goes with it, and where it is: its middle, top and bottom.
+@derive(Eq)
+pub struct Hint { pub label: str = "", pub hot: str = "", pub x: f32 = 0.0, pub top: f32 = 0.0, pub bottom: f32 = 0.0 }
+
+/// How long the pointer rests on a button before its name shows, and how long the next one shows at once.
+const HINT_NS: u64 = 500_000_000
+const WARM_NS: u64 = 400_000_000
+
 /// A press on a row that may become a drag.
 @derive(Copy)
 pub struct Drag {
@@ -439,7 +468,9 @@ pub const SPOT_H: f32 = 29.0
 /// Someone you exchange mail with. Those you have written to weigh more.
 priv struct Contact { name: str, addr: str, low: str, weight: u64 }
 
+/// A row of the list, roomy and compact.
 pub const ROW_H: f32 = 58.0
+pub const TIGHT_H: f32 = 34.0
 pub const HEAD_H: f32 = 52.0
 /// While writing: each line above the message, the row of buttons, and the rows for files and trouble.
 pub const LINE_H: f32 = 37.0
@@ -593,6 +624,8 @@ pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } 
     s.news = std.num.min(std.text.parse_u64(bloodmail.store.setting("news")?) ?? 1, 2)
     s.undo = std.num.clamp(std.text.parse_i64(bloodmail.store.setting("undo")?) ?? 6, 6, 30)
     s.inboxes = std.num.min(std.text.parse_u64(bloodmail.store.setting("inboxes")?) ?? 0, 2)
+    s.compact = bloodmail.store.setting("rows")? == "compact"
+    s.load_marks()?
     s.load_keys()?
     s.ask = bloodmail.store.setting("pictures")? == "ask"
     s.zoom = std.text.parse_i64(bloodmail.store.setting("zoom")?) ?? 100
@@ -604,6 +637,16 @@ pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } 
     s.stale = true
     s.settle()?
     if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}) }
+}
+
+/// What each account is marked with.
+priv fn State.load_marks(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.tones = Map.new()
+    s.quiet = Set.new()
+    for a in s.accounts {
+        if bloodmail.tint.read(bloodmail.store.setting("tone.${a.id}")?) is .Some(c) { s.tones.insert(a.id, c) }
+        if !bloodmail.store.setting("quiet.${a.id}")?.is_empty() { let _ = s.quiet.insert(a.id) }
+    }
 }
 
 pub fn State.keep_widths(s: State) needs { sql.Db } fails { sql.Error } {
@@ -794,15 +837,18 @@ priv fn State.ask_shown(mut s: State) {
 /// Prepares the rows on screen and a few below. None above: they would sit under the header, where a
 /// screen reader would still find them.
 priv fn State.dress(mut s: State) {
-    let first = (s.top / ROW_H).to_u64()
+    let h = s.row_h()
+    let first = (s.top / h).to_u64()
     let from = first
-    let end = std.num.min(first + (s.list_h() / ROW_H).to_u64() + 5, s.len())
+    let end = std.num.min(first + (s.list_h() / (if s.loose > 0 { TIGHT_H } else { h })).to_u64() + 5, s.len())
     s.shown = []
     s.shown_from = from
     for i in from..std.num.max(end, from) { if s.row(i) is .Some(r) { s.shown.push(r.clone()) } }
 }
 
-priv fn State.max_top(s: State) -> f32 { std.num.max(s.len().to_f32() * ROW_H + 8.0 - s.list_h(), 0.0) }
+pub fn State.row_h(s: State) -> f32 { if s.compact { TIGHT_H } else { ROW_H } }
+
+priv fn State.max_top(s: State) -> f32 { std.num.max(s.len().to_f32() * s.row_h() + 8.0 - s.list_h(), 0.0) }
 
 /// Brings everything derived up to date. Runs after every message, and does nothing if nothing changed.
 priv fn State.settle(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
@@ -881,6 +927,7 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
                 // Promotions and social noise can wait until you look.
                 if m.kind == 0 || s.news == 2 || (s.news == 1 && m.kind != 2 && m.kind != 4) { news.push(m.clone()) }
             }
+            if s.quiet.contains(account) { return s.settle()? }
             if !s.focused && news.len() > 3 { s.effects.push(.Notify { title: "${news.len()} new messages", subtitle: "", body: "${s.sent_to(account)}From ${sender(news[0])} and others", thread: "$account ${news[0].thread}" }) }
             else if !s.focused { for m in news { s.effects.push(s.announce(sender(m), m)) } }
         }
@@ -930,6 +977,7 @@ pub fn State.accounts_changed(mut s: State) needs { sql.Db, std.sys.Clock, std.s
     s.accounts = bloodmail.store.accounts()?
     s.folders = bloodmail.store.folders()?
     s.prune()?
+    s.load_marks()?
     s.mend_place()
     s.fill_mail()?
     s.health.retain { h => s.accounts.any({ a => a.id == h.account }) }
@@ -1338,6 +1386,9 @@ pub fn moments(now: i64, zone: i64) -> Vec<(str, i64)> {
 // ---------------------------------------------------------------- update
 
 pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    // Whatever is done to a button, its name is no longer the point.
+    let idle = match msg { .Point(_) | .Astray { .. } | .Hint | .Tick | .Bell | .OverHead { .. } | .OverTabs(_) | .Near(_) | .Window(_) | .OnMac { .. } | .Redraw => true, _ => false }
+    if !idle { s.hinting = false; s.hint_due = 0; s.hint_left = .None }
     let was = if s.compose is .Some(c) { c.id } else { 0 }
     let busy = !(s.sheet is .None)
     let r: Result<(), sql.Error> = try s.react(move msg, mut cmds)
@@ -1389,9 +1440,9 @@ pub fn State.go(mut s: State, want: Place) {
 
 /// Scrolls just enough to show the selected row.
 priv fn State.reveal(mut s: State) {
-    let y = s.sel.to_f32() * ROW_H
+    let (h, y) = (s.row_h(), s.sel.to_f32() * s.row_h())
     if y < s.top { s.top = y }
-    if y + ROW_H > s.top + s.list_h() { s.top = y + ROW_H - s.list_h() + 8.0 }
+    if y + h > s.top + s.list_h() { s.top = y + h - s.list_h() + 8.0 }
     s.top = std.num.clamp(s.top, 0.0, s.max_top())
 }
 
@@ -1405,6 +1456,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             if (s.now + s.zone) / 86400 != day { s.stale = true }
             let now = bloodmail.store.now_ms()
             if s.toast is .Some(t) && now >= t.until { s.toast = .None }
+            if s.loose > 0 { s.loose -= 1 }
             s.keep_draft()?
             s.wake(now)?
             s.ask_shown()
@@ -1651,6 +1703,38 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Unfind => { s.with_panel { mut p => p.query = ui.TextField {} }; s.first_setting(); cmds.focus(settings_field()) }
         .Accent(c) => s.paint(c)?
         .Hue(h) => { s.with_panel { mut p => p.dragging = h is .Some(_) }; if h is .Some(x) { s.paint(bloodmail.tint.hue(x))? } }
+        .Compact(on) => {
+            // The same rows stay on screen, whatever height they are.
+            let at = s.top / s.row_h()
+            s.compact = on
+            s.shut()
+            bloodmail.store.set("rows", if on { "compact" } else { "" })?
+            s.top = std.num.clamp(at * s.row_h(), 0.0, s.max_top())
+            s.glide = false
+            s.loose = 2
+        }
+        .Tone { account, color } => {
+            if color is .Some(c) { s.tones.insert(account, c) } else { let _ = s.tones.remove(account) }
+            bloodmail.store.set("tone.$account", match color { .Some(c) => bloodmail.tint.hex(c), .None => "" })?
+        }
+        .Quiet(id) => {
+            let on = s.quiet.insert(id)
+            if !on { let _ = s.quiet.remove(id) }
+            bloodmail.store.set("quiet.$id", if on { "1" } else { "" })?
+        }
+        .Point(h) => {
+            let now = std.sys.Clock.now()
+            s.hint_due = 0
+            s.pointed = h is .Some(_)
+            if h is .Some(x) {
+                s.hint = x.clone()
+                // Going along a row of buttons, the name follows without a wait.
+                if s.hinting || (s.hint_left is .Some(t) && now - t < WARM_NS) { s.hinting = true } else { s.hints += 1; s.hint_due = now + HINT_NS }
+            } else { if s.hinting { s.hint_left = .Some(now) }; s.hinting = false }
+        }
+        // A button that went away under the pointer never says that the pointer has left it.
+        .Astray { x, y } => if std.f32.abs(x - s.hint.x) > 16.0 || y < s.hint.top || y > s.hint.bottom { return s.react(.Point(.None), mut cmds)? }
+        .Hint => { s.hint_due = 0; s.hinting = s.pointed }
         .Inboxes(n) => {
             s.inboxes = n
             s.shut()

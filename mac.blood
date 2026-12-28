@@ -8,6 +8,9 @@ pub extern service Sys {
     fn start(bell: i32) = "bloodmail_mac_start"
     /// Lines of "title<tab>name<tab>1 to stay in the background"; an empty line is a divider.
     fn dock(lines: [u8]) = "bloodmail_mac_dock"
+    /// Lines of "menu<tab>title<tab>what it says when chosen<tab>key<tab>state": 0 cannot be chosen, 1 can, 2 is
+    /// ticked. A line with only the menu is a divider. The keys are for show; the app listens for them itself.
+    fn menus(lines: [u8]) = "bloodmail_mac_menus"
     fn place(x: f64, y: f64, w: f64, h: f64, shown: i32) = "bloodmail_mac_place"
     /// Whether a drag at the top leaves the window where it is.
     fn still(on: i32) = "bloodmail_mac_still"
@@ -63,3 +66,37 @@ pub fn dock_menu(unread: u64) -> str {
     let inbox = if unread > 0 { "Inbox ($unread)" } else { "Inbox" }
     "New Message\tcompose\t0\nSearch Mail\tsearch\t0\nCheck for New Mail\tcheck\t1\n\n$inbox\tinbox\t0\nStarred\tstarred\t0\nDrafts\tdrafts\t0\n\nAdd Account…\taccount\t0"
 }
+
+/// The menus the app fills, as `Sys.menus` wants them. What each says when chosen is for `reader.told`.
+pub fn menu_bar(s: bloodmail.app.State) -> str {
+    // While something is written or open, whatever acts on mail has to wait.
+    let free = !s.typing()
+    let open = free && s.items.len() > 0
+    let out: Vec<str> = []
+    let any = s.accounts.len() > 0
+    out.push("File\tNew Message\tdo compose\tcmd n\t${on(any)}")
+    out.push("File\tAdd Account…\tmenu account\t\t1")
+    out.push("File")
+    out.push(act(s, "File", "Print…", "print", on(open)))
+    out.push("View\tCompact List\tmenu ${if s.compact { "roomy" } else { "compact" }}\t\t${if s.compact { 2u64 } else { 1 }}")
+    out.push("View\tReset Layout\tmenu layout\t\t1")
+    out.push(act(s, "Mailbox", "Check for New Mail", "refresh", on(any)))
+    out.push(act(s, "Mailbox", "Search All Mail", "search", on(free && any)))
+    out.push("Mailbox")
+    for x in bloodmail.app.lines() { out.push("Mailbox\t${x.0}\tgo ${x.0}\t\t${if s.place == x.2 { 2u64 } else { on(any) }}") }
+    out.push("Mailbox")
+    out.push("Mailbox\tMark Everything Here as Read\tmenu readall\t\t${on(free && s.entries.len() > 0)}")
+    for x in [("Reply", "reply"), ("Reply to All", "everyone"), ("Forward", "forward"), ("", ""), ("Archive", "archive"), ("Move to Bin", "trash"), ("Mark as Junk", "junk"), ("Move to Inbox", "inbox"), ("Move to Folder…", "move"), ("", ""), ("Star", "star"), ("Mark as Unread", "unread"), ("Snooze…", "snooze")] {
+        let ticked = x.1 == "star" && open && s.current() is .Some(r) && r.starred
+        out.push(if x.1.is_empty() { "Message" } else { act(s, "Message", x.0, x.1, if ticked { 2 } else { on(open) }) })
+    }
+    out.push("Message\tSort This Sender As…\tmenu sort\t\t${on(open)}")
+    out.push("Message")
+    for x in [("Find in Message", "find"), ("Bigger Text", "bigger"), ("Smaller Text", "smaller"), ("Usual Text Size", "usual")] { out.push(act(s, "Message", x.0, x.1, on(open))) }
+    std.text.join(out, "\n")
+}
+
+priv fn on(yes: bool) -> u64 { if yes { 1 } else { 0 } }
+
+/// A line for something that has a hotkey.
+priv fn act(s: bloodmail.app.State, menu: str, title: str, id: str, state: u64) -> str { "$menu\t$title\tdo $id\t${match s.key_of(id) { .Some(k) => bloodmail.hotkeys.write(k), .None => "" }}\t$state" }

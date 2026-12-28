@@ -48,7 +48,7 @@ pub fn page(s: bloodmail.app.State) -> str needs { sql.Db } fails { sql.Error } 
     std.json.encode(out)
 }
 
-/// Reads one line from the page or the Dock. The page holds strangers' mail, so nothing it says is
+/// Reads one line from the page, the menus or the Dock. The page holds strangers' mail, so nothing it says is
 /// trusted beyond this list.
 pub fn told(line: str) -> Option<bloodmail.app.Msg> {
     let cut = line.find(" ") ?? line.len()
@@ -69,6 +69,13 @@ pub fn told(line: str) -> Option<bloodmail.app.Msg> {
         "file" => .Some(.Dropped(rest))
         "failed" => .Some(.Failed(rest))
         "mac" => if rest.len() == 4 { .Some(.OnMac { login: rest.byte(0) == '1', links: rest.byte(1) == '1', notify: rest.byte(2) == '1', night: rest.byte(3) == '1' }) } else { .None }
+        "do" => if bloodmail.hotkeys.actions().any({ a => a.id == rest }) { .Some(bloodmail.hotkeys.does(rest)) } else { .None }
+        "go" => match bloodmail.app.lines().find({ x => x.0 == rest }) { .Some(x) => .Some(.Go(x.2.clone())), .None => .None }
+        "menu" => match rest {
+            "account" => .Some(.AddAccount), "readall" => .Some(.ReadAll), "sort" => .Some(.Choose(.Sort)), "layout" => .Some(.ResetLayout)
+            "compact" => .Some(.Compact(true)), "roomy" => .Some(.Compact(false))
+            _ => .None
+        }
         "dock" => match rest {
             "compose" => .Some(.Compose), "search" => .Some(.Search), "check" => .Some(.Refresh), "account" => .Some(.AddAccount)
             "inbox" => .Some(.Go(.Role("inbox"))), "starred" => .Some(.Go(.Starred)), "drafts" => .Some(.Go(.Drafts))

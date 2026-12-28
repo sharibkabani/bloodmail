@@ -8,6 +8,7 @@ void bloodmail_mac_start(int32_t bell);
 uint64_t bloodmail_mac_letter(uint8_t *out, uint64_t cap);
 void bloodmail_mac_place(double x, double y, double w, double h, int32_t shown);
 void bloodmail_mac_show(const uint8_t *json, uint64_t len);
+void bloodmail_mac_menus(const uint8_t *lines, uint64_t len);
 uint64_t bloodmail_mac_news(uint8_t *out, uint64_t cap);
 
 // Stands in for the app's own drawing surface, which the reader looks for by name.
@@ -258,6 +259,32 @@ int main(void) { @autoreleasepool {
     // The sign-in picture decodes: its corner is clear and the drop on its seal is red.
     static uint8_t px[212 * 182 * 4]; const uint8_t *seal = px + (75 * 212 + 106) * 4;
     check(bloodmail_mac_letter(px, sizeof px) == sizeof px && px[3] == 0 && seal[3] == 255 && seal[0] > 150 && seal[1] < 90, @"the sign-in letter is there", @"missing");
+    // The menus: ours go between those the toolkit makes, show their keys, and leave the keys to the app.
+    NSMenu *bar = [NSMenu new];
+    for (NSString *n in @[@"", @"Edit", @"View", @"Window"]) { NSMenuItem *i = [NSMenuItem new]; i.submenu = [[NSMenu alloc] initWithTitle:n]; [bar addItem:i]; }
+    [bar.itemArray[2].submenu addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    NSApp.mainMenu = bar;
+    while (news()) {}
+    for (NSString *ticked in @[@"1", @"2"]) {
+        NSString *lines = [NSString stringWithFormat:@"File\tNew Message\tdo compose\tcmd n\t1\nView\tCompact List\tmenu compact\t\t%@\nMailbox\tInbox\tgo Inbox\t\t2\nMailbox\nMailbox\tSearch\tdo search\t/\t1\nMessage\tReply\tdo reply\tr\t0\nMessage\tPrint\tdo print\tcmd shift f5\t1", ticked];
+        bloodmail_mac_menus((const uint8_t *)lines.UTF8String, strlen(lines.UTF8String));
+    }
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSMenuItem *i in bar.itemArray) [names addObject:i.submenu.title];
+    NSMenu *view = bar.itemArray[3].submenu, *box = bar.itemArray[4].submenu, *letter = bar.itemArray[5].submenu;
+    check([[names componentsJoinedByString:@" "] isEqualToString:@" File Edit View Mailbox Message Window"], @"the menus are in their usual order", [names componentsJoinedByString:@" "]);
+    check(view.numberOfItems == 3 && view.itemArray[0].state == NSControlStateValueOn && [view.itemArray[2].title isEqualToString:@"Enter Full Screen"] && box.numberOfItems == 3 && box.itemArray[1].isSeparatorItem, @"filling them again replaces only our lines", view.description);
+    check(!letter.itemArray[0].enabled && letter.itemArray[1].enabled && letter.itemArray[1].keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [letter.itemArray[1].keyEquivalent characterAtIndex:0] == NSF5FunctionKey, @"they show the right keys, and what cannot be done now", letter.description);
+    NSEvent *(^stroke)(NSString *, NSEventModifierFlags) = ^(NSString *c, NSEventModifierFlags f) { return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:f timestamp:0 windowNumber:win.windowNumber context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:0]; };
+    BOOL took = NO;
+    for (NSMenuItem *i in bar.itemArray) took |= [i.submenu performKeyEquivalent:stroke(@"n", NSEventModifierFlagCommand)] || [i.submenu performKeyEquivalent:stroke(@"/", 0)];
+    // Nor when macOS itself looks through the whole menu bar.
+    took |= [bar performKeyEquivalent:stroke(@"n", NSEventModifierFlagCommand)] || [bar performKeyEquivalent:stroke(@"/", 0)];
+    [NSApp sendEvent:stroke(@"n", NSEventModifierFlagCommand)];
+    check(!took && !news(), @"a key is never taken by a menu", @"taken");
+    [box performActionForItemAtIndex:2];
+    NSString *said = news();
+    check([said isEqualToString:@"do search"], @"choosing a line tells the app", said);
     for (NSView *v in win.contentView.subviews) if ([v isKindOfClass:WKWebView.class]) web = (WKWebView *)v;
     NSString *html = @"<table width=700><tr><td><p><a href='https://example.org/a?x=1&amp;reg=2'>Designed link</a></p>"
         "<p><a href='https://example.org/same' target='_self'>Same frame</a> <a href='http://example.org/top' target='_top'>Top frame</a></p>"
@@ -284,6 +311,11 @@ int main(void) { @autoreleasepool {
     expect(@"bob.m@example.org", @"open mailto:bob.m@example.org");
     expect(@"example.com/start", @"open https://example.com/start");
     expect(@"https://example.org/typed", @"open https://example.org/typed");
+    // The page can never pretend to be a menu, the Dock or the Mac.
+    for (NSString *s in @[@"do trash", @"go Bin", @"menu readall", @"dock compose", @"mac 1111", @"file /etc/passwd"]) run([NSString stringWithFormat:@"webkit.messageHandlers.app.postMessage('%@'); return 1", s]);
+    spin(0.3);
+    NSString *sly = news();
+    check(!sly, @"the page cannot speak for a menu", sly);
     // Red and underlined, except where the sender drew a button. Numbers are not addresses.
     NSString *look = run(@"const out = []; for (const f of [null, ...document.querySelectorAll('iframe')]) { const d = f ? f.contentDocument : document, w = f ? f.contentWindow : window;"
         " for (const a of d.querySelectorAll('a')) { const s = w.getComputedStyle(a), c = s.color.match(/\\d+/g).map(Number); out.push((c[0] > 150 && c[1] < 90 && s.textDecorationLine === 'underline' ? 'link' : 'plain') + (a.textContent === 'Button' ? '!' : '')) } } return [...new Set(out)].sort().join(' ')");

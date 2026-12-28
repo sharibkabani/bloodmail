@@ -937,6 +937,79 @@ test "a tab goes to the sidebar and back, and what it shows goes with it" {
     }
 }
 
+test "a compact list keeps its place, shows more, and gets there in small steps" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let a = s.accounts[0].id
+        let inbox = bloodmail.store.role_folder(a, "inbox")?
+        for i in 3..80u32 { let _ = bloodmail.store.add(a, inbox, bloodmail.store.Arrival { uid: i, size: 9, seen: true, flagged: false, mail: bloodmail.mime.Mail { message_id: "m$i@x", subject: "Letter $i", date: i.to_i64(), from: bloodmail.mime.Addr { name: "Ada", addr: "ada@x.org" }, to: [] } })? }
+        s.accounts_changed()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        act(mut s, mut w, mut sh, [.Move(-1000), .Scroll(bloodmail.app.ROW_H * 20.0)])
+        rest(mut s, mut w, mut sh)
+        let first = s.shown[0].subject.clone()
+        let tall = s.shown.len()
+        // Where a row two below the top is drawn, by the name of its conversation.
+        let id = bloodmail.app.at("panes list in body rows l").index(s.shown[2].index.to_u64() + 1_000_000_000)
+        let y = (w.rect_of(id) ?? fail std.NotFound {}).y
+        act(mut s, mut w, mut sh, [.Compact(true)])
+        assert s.shown[0].subject == first && s.row_h() == bloodmail.app.TIGHT_H && s.shown.len() > tall + 6
+        let steps = 0u64
+        for _ in 0..40u64 {
+            send(mut s, mut w, mut sh, .Tick { now_ns: w.now_ns + 16_000_000 })
+            let now = (w.rect_of(id) ?? fail std.NotFound {}).y
+            assert now <= y + 0.6 && y - now < 12.0
+            if now != y { steps += 1 }
+            y = now
+        }
+        assert steps >= 8
+        let list = bloodmail.app.HEAD_H + bloodmail.app.TABS_H
+        assert std.f32.abs(y - list - 2.0 * bloodmail.app.TIGHT_H) < 0.6
+        // A click lands on the row under it, and the keys keep the chosen one on screen.
+        let at = (s.pane_x(.List) + 200.0, list + bloodmail.app.TIGHT_H * 5.5)
+        let under = s.shown[5].subject.clone()
+        for i in [ui.Input.Move { x: at.0, y: at.1 }, ui.Input.Down { x: at.0, y: at.1 }, ui.Input.Up { x: at.0, y: at.1 }] { send(mut s, mut w, mut sh, i) }
+        assert (s.current() ?? fail std.NotFound {}).subject == under
+        for _ in 0..30u64 { act(mut s, mut w, mut sh, [.Move(1)]); let y = s.sel.to_f32() * s.row_h() - s.top; assert y >= 0.0 && y + s.row_h() <= s.list_h() }
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.compact
+        act(mut s, mut w, mut sh, [.Settings(.Appearance)])
+        click(mut s, mut w, mut sh, "Message list, Roomy")?
+        assert !s.compact
+    }
+}
+
+test "the name of a button shows after a rest, follows along the row, and leaves with a click" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let (reply, forward) = (place_of(w, "Reply") ?? fail std.NotFound {}, place_of(w, "Forward") ?? fail std.NotFound {})
+        send(mut s, mut w, mut sh, .Move { x: reply.x + 10.0, y: reply.y + 10.0 })
+        assert s.pointed && s.hint.label == "Reply" && s.key_name(s.hint.hot) == "R" && !s.hinting && s.hint_due > 0
+        act(mut s, mut w, mut sh, [.Hint])
+        assert s.hinting
+        // Along the row it is there at once; it does not fall behind and does not ask to be waited for.
+        send(mut s, mut w, mut sh, .Move { x: forward.x + 10.0, y: forward.y + 10.0 })
+        assert s.hint.label == "Forward" && s.hinting && s.hint_due == 0
+        // Pressed, it has done its job, and stays away until the pointer comes back.
+        for i in [ui.Input.Down { x: forward.x + 10.0, y: forward.y + 10.0 }, ui.Input.Up { x: forward.x + 10.0, y: forward.y + 10.0 }] { send(mut s, mut w, mut sh, i) }
+        assert s.compose is .Some(_) && !s.hinting
+        act(mut s, mut w, mut sh, [.Discard])
+        send(mut s, mut w, mut sh, .Move { x: 900.0, y: 400.0 })
+        assert !s.pointed
+        // Leaving before the time is up shows nothing.
+        send(mut s, mut w, mut sh, .Move { x: reply.x + 10.0, y: reply.y + 10.0 })
+        send(mut s, mut w, mut sh, .Move { x: 900.0, y: 400.0 })
+        act(mut s, mut w, mut sh, [.Hint])
+        assert !s.hinting
+    }
+}
+
 test "tabs make way for each other without a jump" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
@@ -1113,7 +1186,7 @@ test "settings can be walked by key alone, and every row reached is on screen" {
         assert picked(s)? == "Theme" && s.look == .Dark
         send(mut s, mut w, mut sh, named(.Enter))
         assert s.look == .Auto && s.sheet is .Settings(_)
-        for _ in 0..3u64 { send(mut s, mut w, mut sh, named(.Down)) }
+        for _ in 0..4u64 { send(mut s, mut w, mut sh, named(.Down)) }
         assert picked(s)? == "Animations" && !s.calm
         send(mut s, mut w, mut sh, named(.Enter))
         assert s.calm && s.sheet is .Settings(_)
@@ -1612,6 +1685,60 @@ test "with several accounts a notification says which address the mail came to" 
         s.effects.clear()
         s.hear(.Fresh { account: b, messages: all })?
         assert s.effects.any({ e => e is .Notify { title, body, .. } && title == "4 new messages" && body == "To work@y.org\nFrom Bo and others" })
+    }
+}
+
+test "an account has a color where accounts are together, and can be told to keep quiet" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let a = s.accounts[0].id
+        assert !s.section(.Accounts).any({ x => x.name == "Color" || x.name == "Notifications" })
+        let b = second(mut s)?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        act(mut s, mut w, mut sh, [.Settings(.Accounts)])
+        // The first account's row comes first.
+        click(mut s, mut w, mut sh, "Color, Ocean")?
+        assert s.tones.lookup(a) == .Some(0x0369A1) && s.tones.lookup(b) is .None
+        act(mut s, mut w, mut sh, [.Tone { account: b, color: .Some(0xA16207) }, .Quiet(b), .Close])
+        let id = (s.mail.messages.find({ m => m.account_id == b }) ?? fail std.NotFound {}).id
+        s.effects.clear()
+        s.hear(.Fresh { account: b, messages: [id] })?
+        assert !s.effects.any({ e => e is .Notify { .. } })
+        s.hear(.Fresh { account: a, messages: [s.mail.messages[0].id] })?
+        assert s.effects.any({ e => e is .Notify { .. } })
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.tones.lookup(b) == .Some(0xA16207) && again.quiet.contains(b) && !again.quiet.contains(a)
+        act(mut s, mut w, mut sh, [.Quiet(b), .Tone { account: a, color: .None }])
+        assert s.quiet.len() == 0 && s.tones.lookup(a) is .None
+        // The next account to get this number starts afresh.
+        act(mut s, mut w, mut sh, [.Quiet(b)])
+        bloodmail.store.remove_account(b)?
+        s.accounts_changed()?
+        assert second(mut s)? == b && s.quiet.len() == 0 && s.tones.len() == 0
+    }
+}
+
+test "every line of the menus does something, and only when it can" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let lines = bloodmail.mac.menu_bar(s).split("\n")
+        for l in lines {
+            let p = l.split("\t")
+            assert p.len() == 1 || p.len() == 5 && bloodmail.reader.told(p[2]) is .Some(_) && !p[1].is_empty() && p[4] == (if p[1] == "Inbox" { "2" } else { "1" })
+        }
+        assert lines.contains("Message\tReply\tdo reply\tr\t1") && lines.contains("Mailbox\tCheck for New Mail\tdo refresh\tcmd r\t1")
+        s.update(bloodmail.reader.told("do star") ?? fail std.NotFound {}, mut ui.Cmds.new<bloodmail.app.Msg>())
+        assert bloodmail.mac.menu_bar(s).contains("Star\tdo star\ts\t2")
+        // A key of your own shows there too.
+        s.set_key("reply", bloodmail.hotkeys.read("opt y"))?
+        assert bloodmail.mac.menu_bar(s).contains("Reply\tdo reply\topt y\t1")
+        // While you write, mail cannot be filed from a menu.
+        s.update(.Compose, mut ui.Cmds.new<bloodmail.app.Msg>())
+        assert bloodmail.mac.menu_bar(s).contains("Archive\tdo archive\te\t0") && bloodmail.mac.menu_bar(s).contains("New Message\tdo compose\tcmd n\t1")
+        for bad in ["do", "do erase", "go", "go nowhere", "menu", "menu quit"] { assert bloodmail.reader.told(bad) is .None }
     }
 }
 

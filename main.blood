@@ -203,6 +203,7 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
     // How far the open message is from its place while its pane moves, as last drawn.
     let shift = 0.0f32
     let still = false
+    let menus = ""
     while r.next(mut state,
         { s, mut sh =>
             sh.window_with(.Main, "Bloodmail", ui.app.WindowSpec {
@@ -215,6 +216,7 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
             sh.at("begin", 1, .Begin)
             sh.every("tick", std.time.millis(500), .Tick)
             if s.ask_due > 0 { sh.at("ask", s.ask_due, .Seek) }
+            if s.hint_due > 0 { sh.at("hint", s.hint_due, .Hint) }
             if s.intro < bloodmail.app.INTRO { sh.frame() }
         },
         { _, s, mut v => shift = bloodmail.view.paint(s, mut v) },
@@ -245,6 +247,8 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
         if todo { r.invalidate_all() }
         let shape = if state.held() is .Some(_) { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default }
         if shape != cursor { cursor = shape; let _ = r.with_window(.Main) { mut w => let _ = w.set_cursor(shape) } }
+        let bar = bloodmail.mac.menu_bar(state)
+        if bar != menus { menus = bar; bloodmail.mac.Sys.menus(std.bytes.of_str(menus).view_of()) }
         // On a handle, a drag moves the pane and not the window.
         if state.handle != still { still = state.handle; bloodmail.mac.Sys.still(if still { 1 } else { 0 }) }
         let at = state.reader_place() ?? (0.0, 0.0, 0.0, 0.0)

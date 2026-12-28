@@ -49,6 +49,8 @@ pub enum Control {
     /// Something that asks once more: what no and yes say.
     Sure { no: str, yes: str, back: Msg, go: Msg }
     Colours
+    /// The colour of this account.
+    Tone(i64)
     /// The key of the action with this id.
     Hotkey(str)
     /// The name an account sends under.
@@ -106,6 +108,7 @@ pub fn State.section(s: State, x: Section) -> Vec<Setting> {
             out.push(Setting { section: x, key: "accent", name: "Accent color", words: "colour red blue green highlight", control: .Colours })
             out.push(Setting { section: x, key: "h2", name: "Text and motion", control: .Heading })
             out.push(Setting { section: x, key: "size", name: "Message text size", words: "zoom font bigger smaller", control: .Step { label: "${s.zoom}%", less: .Zoom(-1), more: .Zoom(1) } })
+            out.push(Setting { section: x, key: "rows", name: "Message list", words: "rows density compact roomy lines", control: .OneOf { names: ["Roomy", "Compact"], at: if s.compact { 1 } else { 0 }, msgs: [.Compact(false), .Compact(true)] } })
             out.push(Setting { section: x, key: "motion", name: "Animations", note: "Off, everything changes at once.", words: "animation reduce motion", control: .Switch { on: !s.calm, msg: .Calm } })
         }
         .Layout => {
@@ -147,6 +150,10 @@ pub fn State.section(s: State, x: Section) -> Vec<Setting> {
                 let bad = s.health.any({ h => h.account == a.id && h.state is .SignIn })
                 out.push(Setting { section: x, key: "h${a.id}", name: a.email.clone(), control: .Heading })
                 out.push(Setting { section: x, key: "name${a.id}", name: "Your name", note: "What people see beside your address.", words: "${a.email} sender from display", control: .Name(a.id) })
+                if s.accounts.len() > 1 {
+                    out.push(Setting { section: x, key: "tone${a.id}", name: "Color", note: "Marks its mail where accounts are together.", words: "${a.email} colour dot mark", control: .Tone(a.id) })
+                    out.push(Setting { section: x, key: "quiet${a.id}", name: "Notifications", words: "${a.email} mute quiet alerts", control: .Switch { on: !s.quiet.contains(a.id), msg: .Quiet(a.id) } })
+                }
                 out.push(Setting { section: x, key: "sign${a.id}", name: "Signature", words: a.email.clone(), control: .Press { label: "Edit", msg: .Signature(a.id) } })
                 out.push(Setting { section: x, key: "again${a.id}", name: "Sign in again", note: if bad { "Bloodmail can't get your mail until you do." } else { "" }, words: "${a.email} password", control: .Press { label: "Sign in", msg: .SignInAgain(a.id) } })
                 out.push(if s.leaving() == a.id {
@@ -208,7 +215,7 @@ pub fn State.setting_commands(s: State) -> Vec<Command> {
     let out: Vec<Command> = []
     for x in SECTIONS { for i in s.section(x) {
         match i.control {
-            .Switch { on, msg } => out.push(Command { name: i.name.clone(), hint: if on { "On" } else { "Off" }, msg: msg.clone() })
+            .Switch { on, msg } => if x != .Accounts { out.push(Command { name: i.name.clone(), hint: if on { "On" } else { "Off" }, msg: msg.clone() }) }
             .OneOf { names, at, msgs } => for n in 0..names.len() { out.push(Command { name: "${i.name}: ${names[n]}", hint: if n == at { "Now" } else { "" }, msg: msgs[n].clone() }) }
             .Press { msg, .. } => if x != .Accounts && i.key != "reset" { out.push(Command { name: i.name.clone(), hint: "", msg: msg.clone() }) }
             _ => {}
@@ -289,6 +296,11 @@ pub fn State.run_setting(s: State) -> Option<Msg> {
         .Step { more, .. } => .Some(more.clone())
         .Sure { go, .. } => .Some(go.clone())
         .Colours => { let i = bloodmail.tint.NAMED[..].find_index({ c => c.1 == s.accent }) ?? 8; .Some(.Accent(bloodmail.tint.NAMED[(i + 1) % 9].1)) }
+        .Tone(id) => {
+            // None, then each in turn.
+            let i = match s.tones.lookup(id) { .Some(c) => (bloodmail.tint.NAMED[..].find_index({ n => n.1 == c }) ?? 8) + 1, .None => 0 }
+            .Some(.Tone { account: id, color: if i < 9 { .Some(bloodmail.tint.NAMED[i].1) } else { .None } })
+        }
         .Hotkey(id) => .Some(.Record(id.clone()))
         .Name(id) => .Some(.EditName(id))
         _ => .None
