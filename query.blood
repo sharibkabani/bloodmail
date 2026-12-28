@@ -1,0 +1,166 @@
+/// What is typed in the search field, understood once and said three ways: to the store on this device,
+/// to Gmail in its own search language, and to any other server in IMAP's.
+namespace bloodmail.query
+
+@derive(Eq, Show)
+pub struct Query {
+    /// Words that may be anywhere in a message. One with spaces in it was quoted, and stands as it is.
+    pub words: Vec<str> = []
+    pub subject: Vec<str> = []
+    pub from: Vec<str> = []
+    pub to: Vec<str> = []
+    pub files: bool = false
+    pub unread: Option<bool> = .None
+    pub starred: bool = false
+    /// From this moment on, and up to this one, in Unix seconds. 0 for no limit.
+    pub after: i64 = 0
+    pub before: i64 = 0
+    /// Seconds east of UTC, for saying the days again.
+    pub zone: i64 = 0
+}
+
+/// Cuts what was typed at spaces, except inside quotes. The quotes stay.
+pub fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (word, quoted) = ("", false)
+    for c in "$text ".chars() {
+        if c == '"' || c == 0x201C || c == 0x201D { quoted = !quoted; word.push("\""); continue }
+        if (c == ' ' || c == '\t' || c == '\n') && !quoted { if !word.is_empty() { out.push(word.clone()) }; word = ""; continue }
+        word.push_scalar(c)
+    }
+    // A quote still open ends where the typing does.
+    if quoted { out.push("${word.trim()}\"") }
+    out
+}
+
+priv fn bare(s: str) -> str { s.replace("\"", "").trim() }
+
+/// The filter a piece names, and what it asks for: "from:ada" is ("from", "ada").
+priv fn filter(piece: str) -> Option<(str, str)> {
+    let at = piece.find(":") ?? return .None
+    let name = std.text.ascii_lower_str(piece[..at].clone())
+    for f in ["from", "to", "subject", "has", "is", "before", "after"] { if f == name { return .Some((name, bare(piece[at + 1..].clone()))) } }
+    .None
+}
+
+/// Reads what was typed. A filter with nothing after it, or something it does not know, is still being
+/// typed and changes nothing.
+pub fn read(text: str, zone: i64) -> Query {
+    let q = Query { zone }
+    for p in pieces(text) {
+        let .Some((name, value)) = filter(p) else { let w = bare(p); if !w.is_empty() { q.words.push(w) }; continue }
+        if value.is_empty() { continue }
+        let v = std.text.ascii_lower_str(value)
+        match name {
+            "from" => q.from.push(value.clone())
+            "to" => q.to.push(value.clone())
+            "subject" => q.subject.push(value.clone())
+            "has" => if v == "attachment" || v == "attachments" || v == "file" || v == "files" { q.files = true }
+            "is" => match v { "unread" => q.unread = .Some(true), "read" => q.unread = .Some(false), "starred" | "star" => q.starred = true, _ => {} }
+            "after" => if day(value) is .Some(d) { q.after = d * 86400 - zone }
+            _ => if day(value) is .Some(d) { q.before = d * 86400 - zone }
+        }
+    }
+    q
+}
+
+/// Nothing to look for yet.
+pub fn Query.empty(q: Query) -> bool { q == Query { zone: q.zone } }
+
+/// Whether anything but words narrows it.
+pub fn Query.narrow(q: Query) -> bool { q.from.len() + q.to.len() + q.subject.len() > 0 || q.files || q.starred || q.unread is .Some(_) || q.after != 0 || q.before != 0 }
+
+/// "2026-12-24", "2026/12" or "2026" as days since 1970.
+priv fn day(s: str) -> Option<i64> {
+    let part = s.replace("/", "-").split("-")
+    if part.len() > 3 { return .None }
+    let n: [i64; 3] = [0, 1, 1]
+    for i in 0..part.len() { let x: Option<i64> = try std.text.parse_i64(part[i]); n[i] = x ?? return .None }
+    if n[0] < 1900 || n[0] > 2200 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 31 { return .None }
+    .Some(std.time.days_from_civil(std.time.Date { year: n[0].to_i32(), month: std.time.Month(n[1].to_u8()), day: std.time.Day(n[2].to_u8()) }))
+}
+
+/// A word as Gmail takes it: quoted when Gmail would read something into it.
+priv fn gmail(w: str) -> str {
+    let plain = w != "OR" && w != "AND" && w != "AROUND"
+    for c in w.chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 127) { plain = false } }
+    if plain { w.clone() } else { "\"$w\"" }
+}
+
+/// The whole search in Gmail's language.
+pub fn Query.google(q: Query) -> str {
+    let out: Vec<str> = []
+    for w in q.words { out.push(gmail(w)) }
+    for w in q.subject { out.push("subject:${gmail(w)}") }
+    for w in q.from { out.push("from:${gmail(w)}") }
+    for w in q.to { out.push("to:${gmail(w)}") }
+    if q.files { out.push("has:attachment") }
+    if q.unread is .Some(u) { out.push(if u { "is:unread" } else { "is:read" }) }
+    if q.starred { out.push("is:starred") }
+    // In seconds, because Gmail's own days are those of California.
+    if q.after != 0 { out.push("after:${q.after - 1}") }
+    if q.before != 0 { out.push("before:${q.before}") }
+    std.text.join(out, " ")
+}
+
+/// Part of an IMAP command: words of the protocol, or text somebody typed.
+@derive(Eq, Show)
+pub enum Key { Say(str), Text(str) }
+
+/// The whole search in IMAP's language. It cannot ask for attachments, so mail made of several parts stands in.
+pub fn Query.imap(q: Query) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for w in q.words { out.push(.Say("TEXT")); out.push(.Text(w.clone())) }
+    for w in q.subject { out.push(.Say("SUBJECT")); out.push(.Text(w.clone())) }
+    for w in q.from { out.push(.Say("FROM")); out.push(.Text(w.clone())) }
+    for w in q.to { out.push(.Say("OR TO")); out.push(.Text(w.clone())); out.push(.Say("CC")); out.push(.Text(w.clone())) }
+    if q.files { out.push(.Say("HEADER Content-Type")); out.push(.Text("multipart/mixed")) }
+    if q.unread is .Some(u) { out.push(.Say(if u { "UNSEEN" } else { "SEEN" })) }
+    if q.starred { out.push(.Say("FLAGGED")) }
+    if q.after != 0 { out.push(.Say("SENTSINCE ${imap_day(q.after + q.zone)}")) }
+    if q.before != 0 { out.push(.Say("SENTBEFORE ${imap_day(q.before + q.zone)}")) }
+    out
+}
+
+priv fn imap_day(t: i64) -> str {
+    let d = std.time.utc(std.time.Timestamp { ns: t * 1_000_000_000 }).date
+    "${d.day.to_u64()}-${std.time.month_short(d.month)}-${d.year}"
+}
+
+/// The words of a search, for the index on this device. Each becomes a quoted prefix and a phrase stays
+/// together, so nothing typed can act as query syntax.
+pub fn Query.terms(q: Query) -> str {
+    let out: Vec<str> = []
+    for w in q.words {
+        let found: Vec<str> = []
+        let word = ""
+        for c in "$w ".chars() {
+            if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 127 { word.push_scalar(c); continue }
+            if !word.is_empty() { found.push(word.clone()); word = "" }
+        }
+        if w.contains(" ") && found.len() > 0 { out.push("\"${std.text.join(found, " ")}\"") } else { for f in found { out.push("\"$f\"*") } }
+    }
+    std.text.join(out, " ")
+}
+
+// ---------------------------------------------------------------- filters to click
+
+/// The filters offered under the search field: a name, and what it types.
+pub const OFFERS: [(str, str); 6] = [("From", "from:"), ("To", "to:"), ("Files", "has:attachment"), ("Unread", "is:unread"), ("Starred", "is:starred"), ("Since", "after:")]
+
+/// Whether a search already has this filter.
+pub fn has(text: str, i: u64) -> bool { pieces(text).any({ p => belongs(p, i) }) }
+
+priv fn belongs(piece: str, i: u64) -> bool { let (p, o) = (std.text.ascii_lower_str(piece), OFFERS[i].1); if o.ends_with(":") { p.starts_with(o) } else { p == o } }
+
+/// The search with this filter added at the end, or taken out. A day to start from is suggested, `today`
+/// being in days since 1970.
+pub fn toggle(text: str, i: u64, today: i64) -> str {
+    let all = pieces(text)
+    if has(text, i) { return std.text.join(all.filter({ p => !belongs(p, i) }), " ") }
+    let d = std.time.utc(std.time.Timestamp { ns: (today - 30) * 86400 * 1_000_000_000 }).date
+    all.push(if i == 5 { "after:${d.year}-${two(d.month.to_u64())}-${two(d.day.to_u64())}" } else { OFFERS[i].1.clone() })
+    std.text.join(all, " ")
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

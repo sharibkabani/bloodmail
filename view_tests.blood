@@ -1339,6 +1339,87 @@ test "undo puts you back on the message it restored" {
     }
 }
 
+/// What the servers were asked, if they were.
+priv fn questions(s: bloodmail.app.State) -> Vec<str> { let out: Vec<str> = []; for e in s.effects { if e is .Tell { cmd, .. } && cmd is .Find { text, .. } { out.push(text.clone()) } }; out }
+
+test "a search asks the servers once the typing pauses, and what they find joins in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let a = s.accounts[0].id
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        press(mut s, mut w, mut sh, "/", ui.Mods {})
+        s.effects.clear()
+        send(mut s, mut w, mut sh, .Commit { text: "hello 1" })
+        // At once, what is here. The servers hear nothing until the pause is over.
+        assert s.place == .Found && s.len() == 1 && s.ask_due > 0 && questions(s).len() == 0
+        act(mut s, mut w, mut sh, [.Seek])
+        assert questions(s) == ["hello 1"] && s.ask_due == 0 && s.seeking.contains(a)
+        // They find another, never seen here and with nothing of the words in its headers.
+        let inbox = bloodmail.store.role_folder(a, "inbox")?
+        let m = bloodmail.mime.Mail { message_id: "old@x", subject: "From long ago", date: 5, from: bloodmail.mime.Addr { name: "Bo", addr: "bo@x.org" }, to: [] }
+        let id = (bloodmail.store.add(a, inbox, bloodmail.store.Arrival { uid: 90, size: 9, seen: true, flagged: false, mail: move m })? ?? fail std.NotFound {}).id
+        s.hear(.Rows([id]))?
+        assert s.len() == 1
+        s.hear(.Hits { text: "hello", ids: [id] })?
+        assert s.len() == 1
+        s.hear(.Hits { text: "hello 1", ids: [id] })?
+        assert s.len() == 2 && s.shown[0].subject == "From long ago" && s.shown[1].subject == "Letter 1"
+        s.hear(.Looked { account: a, text: "hello", more: true })?
+        assert s.seeking.len() == 1
+        s.hear(.Looked { account: a, text: "hello 1", more: true })?
+        assert s.seeking.len() == 0
+        // The end of the list asks for the rest, once.
+        s.effects.clear()
+        act(mut s, mut w, mut sh, [.Move(1), .Move(1)])
+        assert questions(s) == ["hello 1"]
+        // A connection that drops answers nothing more.
+        s.hear(.Status { account: a, state: .Offline, text: "" })?
+        assert s.seeking.len() == 0 && s.cut_off()
+        s.effects.clear()
+        act(mut s, mut w, mut sh, [.Seek])
+        assert questions(s).len() == 0 && s.seeking.len() == 0
+        // Leaving forgets the question.
+        send(mut s, mut w, mut sh, .Commit { text: "1" })
+        assert s.ask_due > 0
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert s.ask_due == 0 && s.place == .Role("inbox")
+        s.effects.clear()
+        act(mut s, mut w, mut sh, [.Seek])
+        assert questions(s).len() == 0
+    }
+}
+
+test "filters are a click away, and typing goes on after them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        press(mut s, mut w, mut sh, "/", ui.Mods {})
+        click(mut s, mut w, mut sh, "Unread")?
+        assert s.query.value == "is:unread" && s.place == .Found && s.len() == 1 && s.shown[0].subject == "Letter 2"
+        // Half a filter narrows nothing yet, and the cursor is where the name goes.
+        click(mut s, mut w, mut sh, "Unread")?
+        assert s.query.value == "" && s.place == .Role("inbox") && s.len() == 2 && s.searching
+        click(mut s, mut w, mut sh, "From")?
+        assert s.query.value == "from:" && s.place == .Role("inbox") && w.eph.focus == bloodmail.app.search_field()
+        send(mut s, mut w, mut sh, .Commit { text: "ada" })
+        assert s.query.value == "from:ada" && s.len() == 2
+        click(mut s, mut w, mut sh, "Files")?
+        assert s.query.value == "from:ada has:attachment" && s.len() == 0
+        click(mut s, mut w, mut sh, "From")?
+        assert s.query.value == "has:attachment"
+        // They all fit the narrowest list, whole.
+        s.mid_w = 330.0
+        w.invalidate()
+        rest(mut s, mut w, mut sh)
+        let (first, last) = (place_of(w, "From") ?? fail std.NotFound {}, place_of(w, "Since") ?? fail std.NotFound {})
+        assert first.x >= s.pane_x(.List) && last.x + last.w <= s.pane_x(.List) + 330.0 - 8.0
+    }
+}
+
 test "leaving search stays on the message you opened" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?

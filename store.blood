@@ -418,19 +418,41 @@ pub fn preview(text: str) -> str {
     out
 }
 
-/// Every word becomes a quoted prefix, so nothing typed can act as query syntax.
-pub fn search(q: str, limit: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let terms = ""
-    let word = ""
-    for c in "$q ".chars() {
-        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 127 { word.push_scalar(c); continue }
-        if !word.is_empty() { if !terms.is_empty() { terms.push(" ") }; terms.push("\"$word\"*"); word = "" }
+/// Finds messages stored here, the newest arrivals first when there are more than `limit`.
+pub fn search(q: bloodmail.query.Query, limit: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let terms = q.terms()
+    let out: Vec<Id> = if !terms.is_empty() { sql"SELECT rowid AS id FROM search WHERE search MATCH $terms ORDER BY rowid DESC LIMIT $limit".query_as<Id>()? }
+        // Words with nothing in them to look up, such as "!!", are found nowhere.
+        else if q.words.len() > 0 || !q.narrow() { [] }
+        else { sql"SELECT id FROM messages ORDER BY id DESC".query_as<Id>()? }
+    if q.narrow() && out.len() > 0 {
+        let unread: i64 = match q.unread { .Some(true) => 1, .Some(false) => 0, .None => -1 }
+        let (after, before, starred, files) = (q.after, q.before, q.starred, q.files)
+        out = both(out, sql"""
+            SELECT id FROM messages WHERE ($after = 0 OR date >= $after) AND ($before = 0 OR date < $before)
+            AND ($unread < 0 OR seen <> $unread) AND (NOT $starred OR flagged) AND (NOT $files OR length(files) > 2)
+            """.query_as<Id>()?)
+        for w in q.subject { let x = like(w); out = both(out, sql"SELECT id FROM messages WHERE subject LIKE $x ESCAPE '!'".query_as<Id>()?) }
+        for w in q.from { let x = like(w); out = both(out, sql"SELECT id FROM messages WHERE from_name LIKE $x ESCAPE '!' OR from_addr LIKE $x ESCAPE '!'".query_as<Id>()?) }
+        for w in q.to { let x = like(w); out = both(out, sql"SELECT id FROM messages WHERE to_json LIKE $x ESCAPE '!' OR cc_json LIKE $x ESCAPE '!'".query_as<Id>()?) }
     }
-    if terms.is_empty() { return [] }
-    let out: Vec<i64> = []
-    for r in sql"SELECT rowid AS id FROM search WHERE search MATCH $terms LIMIT $limit".query_as<Id>()? { out.push(r.id) }
+    let ids: Vec<i64> = []
+    for r in out { if ids.len().to_i64() < limit { ids.push(r.id) } }
+    ids
+}
+
+priv fn like(w: str) -> str { "%${w.replace("!", "!!").replace("%", "!%").replace("_", "!_")}%" }
+
+priv fn both(a: Vec<Id>, b: Vec<Id>) -> Vec<Id> { let there: Set<i64> = Set.new(); for x in b { let _ = there.insert(x.id) }; a.filter { x => there.contains(x.id) } }
+
+/// The messages stored here out of a folder's numbers on the server: number and id.
+pub fn known(folder: i64) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, i64> = Map.new()
+    for r in sql"SELECT uid, id FROM messages WHERE srv_folder = $folder".query_as<Numbered>()? { out.insert(r.uid, r.id) }
     out
 }
+
+@derive(sql.Row, Copy) priv struct Numbered { uid: i64, id: i64 }
 
 // ---------------------------------------------------------------- queued changes
 

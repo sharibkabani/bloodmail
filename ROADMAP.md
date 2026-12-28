@@ -28,16 +28,17 @@ fixed places, so every layout stays usable.
 
 ## Stage 4: the missing mail basics
 
-Found by going through the app, most important first.
+Done: search in all mail, on this Mac and on the server, with filters.
 
-1. **Search all mail.** It only searches mail already on this Mac. Ask the server too, and add `from:`, `to:`, `has:attachment`, `is:unread`, `before:` and `after:`.
-2. **Drafts on every device.** They stay on this Mac today. Save them to the account's Drafts folder.
-3. **Old character sets.** Some Japanese, Chinese, Korean and Russian mail shows wrong characters.
-4. **Block a sender.**
-5. **Calendar invites**: show them, and answer yes, no or maybe.
-6. **Send from another address** (aliases).
-7. **Saved replies**, and a reminder when nobody has answered.
-8. **Message details**: full headers, and saving a message as a file.
+Still missing, most important first.
+
+1. **Drafts on every device.** They stay on this Mac today. Save them to the account's Drafts folder.
+2. **Old character sets.** Some Japanese, Chinese, Korean and Russian mail shows wrong characters.
+3. **Block a sender.**
+4. **Calendar invites**: show them, and answer yes, no or maybe.
+5. **Send from another address** (aliases).
+6. **Saved replies**, and a reminder when nobody has answered.
+7. **Message details**: full headers, and saving a message as a file.
 
 ## Stage 5: ship it
 
@@ -45,6 +46,7 @@ Found by going through the app, most important first.
 - **Updates.** "Check for Updates…" in the Bloodmail menu and a quiet daily check, using Sparkle, which most Mac apps outside the App Store use. One command publishes a new version, and only updates signed with our key install.
 - **Outlook sign-in** with a button, using one registration of ours instead of one per person.
 - **Bug reports for everyone.** They open a GitHub issue in this repository, which only its owner can see while it is private. Point them at the public one, and offer an email for people without GitHub.
+- **VoiceOver**: pointing at things in Settings, or while a notice is showing, finds the window and not the thing. Moving with the keyboard works.
 - **First run**: a short welcome, and Gmail's app password explained step by step.
 - **Download page**: a link that always gives the newest version, a privacy page, and release notes.
 - **A trial with 5 to 10 people** before the link goes public.

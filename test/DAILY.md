@@ -21,7 +21,9 @@ Automatic checks first: `blood test *_tests.blood`, `blood run bloodmail.live.ma
 10. Right-click Inbox, mark everything as read, Undo.
 11. Bin something, right-click Bin, empty it. It asks first.
 12. Drag a message onto a folder. Drag both dividers. Resize the window small and large.
-13. Search for a word, open a result, press Escape.
+13. Search for a word that is only in the text of an old message: it turns up a moment after what is on this
+    Mac. Click each filter on and off, type a phrase in quotes and a word with an accent. Open a result,
+    press Escape. The same with the network off: it says what it cannot see.
 
 ## Writing
 14. Reply, send, Undo. Reply again and let it go. It arrives, threaded.

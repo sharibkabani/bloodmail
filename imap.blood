@@ -428,6 +428,37 @@ pub fn Session.search(mut s: Session, mut p: bloodmail.net.Port, query: str) -> 
     out
 }
 
+/// Searches the selected folder for what somebody typed. Text beyond plain ASCII travels as a counted
+/// string, which every server must take, and which nothing in it can break out of.
+pub fn Session.find(mut s: Session, mut p: bloodmail.net.Port, keys: Vec<bloodmail.query.Key>) -> Vec<u32> needs { Wire } fails { bloodmail.net.Error } {
+    let wide = keys.any({ k => match k { .Text(t) => !plain(t), .Say(_) => false } })
+    s.tag += 1
+    let tag = "B${s.tag}"
+    let line = "$tag UID SEARCH${if wide { " CHARSET UTF-8" } else { "" }}"
+    let going = true
+    for k in keys {
+        match k {
+            .Say(w) => line.push(" $w")
+            .Text(t) => if plain(t) { line.push(" ${quote(t)?}") } else if going {
+                let ready = s.has("LITERAL+")
+                s.link.write(mut p, std.bytes.of_str("$line {${t.len()}${if ready { "+" } else { "" }}}\r\n").view_of())?
+                // Without the go-ahead the command is over, and its answer says why.
+                if !ready && !s.go_ahead(mut p, tag)? { going = false; continue }
+                line = t.clone()
+            }
+        }
+    }
+    if going { s.link.write(mut p, std.bytes.of_str("$line\r\n").view_of())? }
+    let out: Vec<u32> = []
+    s.finish(mut p, tag, { _, v =>
+        if v.len() > 1 && v[1].atom() == "SEARCH" { for i in 2..v.len() { let n = v[i].number(); if n > 0 { out.push(n.to_u32()) } } }
+    })?
+    out.sort()
+    out
+}
+
+priv fn plain(t: str) -> bool { for i in 0..t.len() { if t.byte(i) < 32 || t.byte(i) > 126 { return false } }; true }
+
 /// Reads "27-Dec-2026 20:31:00 +0100", whose zone may hold a dash that has to stay.
 priv fn arrival(s: str) -> i64 {
     let words = s.split_whitespace()

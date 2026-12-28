@@ -60,9 +60,10 @@ fn go(count: u64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     took("open the app (load everything, build the list)", 3) { s = bloodmail.app.State.new(); s.load()? }?
     std.sys.Stdio.eprintln("       ${s.mail.len()} messages, ${s.len()} conversations")
     let c = ui.Cmds.new<bloodmail.app.Msg>()
-    took("search the store, one word", 10) { let _ = bloodmail.store.search("lantern", 2000)? }?
-    took("search the store, two words", 10) { let _ = bloodmail.store.search("lantern viol", 2000)? }?
-    took("search the store, one letter", 10) { let _ = bloodmail.store.search("l", 2000)? }?
+    took("search the store, one word", 10) { let _ = bloodmail.store.search(bloodmail.query.read("lantern", 0), 5_000)? }?
+    took("search the store, two words", 10) { let _ = bloodmail.store.search(bloodmail.query.read("lantern viol", 0), 5_000)? }?
+    took("search the store, one letter", 10) { let _ = bloodmail.store.search(bloodmail.query.read("l", 0), 5_000)? }?
+    took("search the store, a sender and a date", 10) { let _ = bloodmail.store.search(bloodmail.query.read("lantern from:harb after:2026-01-01 is:unread", 0), 5_000)? }?
     took("a key pressed in the search field", 10) {
         s.query = ui.TextField {}
         s.update(.Field { slot: .Query, change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "lant" } }, mut c)

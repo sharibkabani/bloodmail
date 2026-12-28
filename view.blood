@@ -488,6 +488,28 @@ priv fn title_of(s: bloodmail.app.State) -> str {
     }
 }
 
+/// Under the search field, what a search can be narrowed by. One that is in use is filled; a second click takes it out.
+priv fn offered_filters(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let row = v.style(ui.Style { pad: ui.Insets { top: 6.0 } })
+    v.row("filters", ui.Box { h: .Fixed(28.0), gap: 4.0, style: row }) { mut v =>
+        for i in 0..6u64 {
+            let name = bloodmail.query.OFFERS[i].0
+            let on = std.num.clamp(v.spring("on$i", if bloodmail.query.has(s.query.value, i) { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0)
+            let fill = ui.Color.mix_srgb(k.sel, k.blood, on)
+            let st = v.style(ui.Style { radius: 6.0, bg: .Some(fill), hover_bg: .Some(ui.Color.over_srgb(fill, k.text, 0.08)), pressed_bg: .Some(ui.Color.over_srgb(fill, k.text, 0.14)), color: .Some(ui.Color.mix_srgb(k.muted, k.white, on)), font: font(11.5, ui.FACE_MEDIUM), pad: ui.Insets.xy(9.0, 0.0) })
+            v.button_box("f$i", name, .Hug, .Fixed(22.0), st, .Filter(i))
+            v.describe_switch(bloodmail.query.has(s.query.value, i))
+        }
+    }
+}
+
+/// What the search knows so far, beside its title.
+priv fn progress(s: bloodmail.app.State) -> str {
+    if s.seeking.len() > 0 || s.ask_due > 0 { return if s.cut_off() { "" } else { "Looking through all your mail" } }
+    let n = if s.len() == 0 { "" } else { "${s.len()} found" }
+    if s.cut_off() { if n.is_empty() { "Only mail on this Mac" } else { "$n on this Mac" } } else { n }
+}
+
 /// How far in the top of a pane starts: clear of the window's own buttons when it is under them.
 priv fn lead(s: bloodmail.app.State, k: Ink, p: bloodmail.app.Pane, usual: f32) -> f32 { std.num.max(usual, s.inset + 18.0 - (if s.narrow() { 0.0 } else { k.x[p.at()] })) }
 
@@ -504,6 +526,11 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
                 let a = v.style(ui.Style { pad: ui.Insets { left: 6.0 }, ..type_style(k.faint, 12.0, ui.FACE_REGULAR) })
                 v.text("of", fit(mut v, who, font(12.0, ui.FACE_REGULAR), w - 205.0), a)
             }
+            if s.place == .Found && s.picked.len() == 0 {
+                let a = v.style(ui.Style { pad: ui.Insets { left: 6.0 }, ..type_style(k.faint, 12.0, ui.FACE_REGULAR) })
+                v.text("progress", fit(mut v, progress(s), font(12.0, ui.FACE_REGULAR), w - 212.0), a)
+                v.describe_live_polite()
+            }
             v.space()
             // Red while mail is coming in.
             icon_button(mut v, k, "refresh", "arrow.clockwise", "Check for new mail", .Refresh, busy(s))
@@ -514,7 +541,10 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
         if s.searching || find > 0.01 {
             let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, bottom: 10.0 }, clip_children: true, opacity: std.num.max(find, 0.06) })
             // Never quite shut while it is wanted: what cannot be seen cannot take the first letters typed.
-            v.col("search", ui.Box { h: .Fixed(std.num.max(bloodmail.app.SEARCH_H * find, 2.0)), style: pad }) { mut v => input(mut v, k, "search-field", "Search mail", s.query, .Query) }
+            v.col("search", ui.Box { h: .Fixed(std.num.max(bloodmail.app.SEARCH_H * find, 2.0)), style: pad }) { mut v =>
+                input(mut v, k, "search-field", "Search all mail", s.query, .Query)
+                offered_filters(s, mut v, k)
+            }
         }
         if s.strip() || kinds > 0.01 {
             let shut = v.style(ui.Style { clip_children: true, opacity: kinds })
@@ -721,7 +751,7 @@ priv fn ghost(s: bloodmail.app.State, d: bloodmail.app.Drag, mut v: ui.View<bloo
 
 priv fn empty_list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
     let busy = s.health.any({ h => h.state == .Connecting || h.state == .Syncing })
-    let text = if s.place == .Found { if s.query.value.is_empty() { "Type to search your mail" } else { "Nothing matches" } } else if busy { "Fetching your mail" } else if s.place == .Role("inbox") { "Nothing left to read" } else { "Nothing here" }
+    let text = if s.place == .Found { if s.seeking.len() > 0 || s.ask_due > 0 && !s.cut_off() { "Looking further back" } else if s.cut_off() { "Nothing on this Mac matches, and you are offline" } else { "Nothing matches" } } else if busy { "Fetching your mail" } else if s.place == .Role("inbox") { "Nothing left to read" } else { "Nothing here" }
     v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
         let t = v.style(type_style(k.faint, 13.0, ui.FACE_REGULAR))
         v.text_box("t", text, .Hug, .Hug, t)

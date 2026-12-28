@@ -40,8 +40,8 @@ pub enum Cmd {
     Save { message: i64, index: u64, path: str, look: bool }
     /// Copy a message's attachments onto a draft being forwarded.
     Attach { message: i64, draft: i64 }
-    /// Search the server for mail not stored here.
-    Find(str)
+    /// Search the server, in every folder but the bin and junk. Takes the place of a search still waiting.
+    Find { text: str, zone: i64 }
     Key(Key)
     MakeFolder(str)
     RenameFolder { folder: i64, name: str }
@@ -66,6 +66,10 @@ pub enum Event {
     Done(str)
     Saved { path: str, look: bool }
     Attached(i64)
+    /// Messages the server says a search for `text` finds, now stored here.
+    Hits { text: str, ids: Vec<i64> }
+    /// That was all of them, unless there are `more` to ask for.
+    Looked { account: i64, text: str, more: bool }
     /// The provider replaced the sign-in token; keep the new one.
     Renewed { account: i64, refresh: str }
     /// The setup task's answers.
@@ -91,6 +95,7 @@ pub fn Hub.new() -> Hub { Hub {} }
 pub fn Hub.send(mut h: Hub, account: i64, move cmd: Cmd) {
     for b in mut h.boxes {
         if b.account == account {
+            if cmd is .Find { .. } { b.cmds.retain { c => !(c is .Find { .. }) } }
             b.cmds.push(move cmd)
             if b.waker is .Some(w) { w.wake() }
             return
@@ -135,7 +140,7 @@ pub fn tell(hub: Shared<Mutex<Hub>>, bell: std.os.Fd, move e: Event) needs { std
 }
 
 @derive(Copy, Eq)
-priv enum Job { Sync { folder: i64, full: bool }, Older(i64), Bodies }
+priv enum Job { Sync { folder: i64, full: bool }, Older(i64), Bodies, Look(i64), Looked }
 
 priv struct Worker {
     account: bloodmail.store.Account
@@ -151,6 +156,10 @@ priv struct Worker {
     checked_next: i64 = 0
     /// How long to go between questions; longer once the server has objected.
     ask_ns: u64 = 0
+    /// What was last searched for, and whether some of what was found is still only on the server.
+    sought: bloodmail.query.Query = bloodmail.query.Query {}
+    sought_text: str = ""
+    sought_more: bool = false
     /// Google sorts this inbox, and has shown it knows how.
     smart: bool = false
     stop: bool = false
@@ -283,6 +292,8 @@ priv fn Worker.live(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, app
             match job {
                 .Sync { folder, full } => w.sync(hub, bell, mut p, mut s, folder, full)?
                 .Older(folder) => w.older(hub, bell, mut p, mut s, folder)?
+                .Look(folder) => w.look(hub, bell, mut p, mut s, folder)?
+                .Looked => { tell(hub, bell, .Looked { account: id, text: w.sought_text.clone(), more: w.sought_more }); w.jobs.push(.Bodies) }
                 .Bodies => if w.bodies(hub, bell, mut p, mut s)? { w.jobs.push(.Bodies) }
             }
             continue
@@ -337,7 +348,14 @@ priv fn Worker.obey(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
         .Kick => {}
         .Stop => w.stop = true
         .Key(k) => { w.key = move k; w.token = "" }
-        .Refresh => { w.polled_at = std.sys.Clock.now(); w.schedule() }
+        .Refresh => {
+            // Folders made or renamed elsewhere are part of looking again.
+            let list = s.folders(mut p)?
+            try { bloodmail.store.save_folders(w.account.id, list)? } catch { e => fail db(e) }
+            tell(hub, bell, .Folders)
+            w.polled_at = std.sys.Clock.now()
+            w.schedule()
+        }
         .Glance => { w.jobs.insert(0, .Sync { folder: w.inbox, full: false }) ?? (); w.jobs.push(.Bodies) }
         .Open(f) => {
             if !w.watched.contains(f) { w.watched.push(f) }
@@ -351,7 +369,7 @@ priv fn Worker.obey(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
         .MakeFolder(name) => w.tidy(hub, bell, mut p, mut s, 0, name)?
         .RenameFolder { folder, name } => w.tidy(hub, bell, mut p, mut s, folder, name)?
         .RemoveFolder(id) => w.tidy(hub, bell, mut p, mut s, id, "")?
-        .Find(q) => w.find(hub, bell, mut p, mut s, q)?
+        .Find { text, zone } => w.seek(text, zone)?
         .Save { message, index, path, look } => {
             let said = match w.raw(mut p, mut s, message)? {
                 .None => "That message is no longer on the server."
@@ -613,24 +631,55 @@ priv fn Worker.raw(mut w: Worker, mut p: bloodmail.net.Port, mut s: bloodmail.im
     if out.len() == 0 { .None } else { .Some(move out) }
 }
 
-/// Asks the server about mail older than what is stored here, and brings the matches in.
-priv fn Worker.find(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session, q: str)
+/// How many messages new to this device one search brings from each folder. Reaching the end of the list asks again.
+const LOOK: u64 = 100
+
+/// Lines up one look per folder, ahead of everything else and in place of any search before it. What you
+/// open meanwhile is fetched between them.
+priv fn Worker.seek(mut w: Worker, text: str, zone: i64) needs { sql.Db } fails { bloodmail.net.Error } {
+    w.sought = bloodmail.query.read(text, zone)
+    w.sought_text = text.clone()
+    w.sought_more = false
+    w.jobs.retain { j => !(j is .Look(_) || j is .Looked) }
+    if w.sought.empty() { return }
+    let all = try { bloodmail.store.folders()? } catch { e => fail db(e) }
+    let mine = all.filter { f => f.account_id == w.account.id && f.remote && f.role != "trash" && f.role != "junk" && f.role != "drafts" }
+    let order: Vec<i64> = []
+    for role in ["inbox", "archive", "sent", ""] { for f in mine { if f.role == role { order.push(f.id) } } }
+    // Gmail's archive holds all mail there is, so labels have nothing to add.
+    if w.account.provider == "google" && mine.any({ f => f.role == "archive" }) { order.truncate(mine.filter({ f => !f.role.is_empty() }).len()) }
+    let at: u64 = 0
+    for f in order { w.jobs.insert(at, .Look(f)) ?? (); at += 1 }
+    w.jobs.insert(at, .Looked) ?? ()
+}
+
+/// Searches one folder: reports what is here already, then fetches the newest of what is not.
+priv fn Worker.look(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session, folder: i64)
     needs { bloodmail.imap.Wire, sql.Db } fails { bloodmail.net.Error } {
-    for b in 0..q.len() { if q.byte(b) > 127 { return } } // servers disagree about non-ASCII search
-    let folders = bloodmail.store.folders() ?? []
-    for f in folders {
-        if f.account_id != w.account.id || !f.remote || !(f.role == "inbox" || f.role == "archive") || !w.pick(mut p, mut s, f.id)? { continue }
-        let quoted = try { bloodmail.imap.quote(q)? } catch { _ => return }
-        let hits = try { s.search(mut p, "TEXT $quoted")? } catch { e => { if e.fault == .Refused { continue }; fail e } }
-        let fresh: Vec<u32> = []
-        let from = if hits.len() > 60 { hits.len() - 60 } else { 0 }
-        for i in from..hits.len() {
-            let u = hits[i]
-            if (sql"SELECT id FROM messages WHERE srv_folder = ${f.id} AND uid = $u".scalar_opt<i64>() ?? .None) is .None { fresh.push(u) }
-        }
-        w.fetch_heads(hub, bell, mut p, mut s, f.id, fresh, false)?
+    let .Some(f) = bloodmail.store.folder(folder) ?? .None else { return }
+    if !w.pick(mut p, mut s, folder)? { return }
+    let ask: Vec<bloodmail.query.Key> = if w.account.provider == "google" {
+        // What is in the inbox or sent is found there.
+        [.Say("X-GM-RAW"), .Text("${w.sought.google()}${if f.role == "archive" { " -in:inbox -in:sent" } else { "" }}")]
+    } else { w.sought.imap() }
+    let found = try { s.find(mut p, ask)? } catch { e => { if e.fault == .Refused { return }; fail e } }
+    let here = try { bloodmail.store.known(folder)? } catch { e => fail db(e) }
+    let (ids, fresh): (Vec<i64>, Vec<u32>) = ([], [])
+    for u in found { match here.lookup(u.to_i64()) { .Some(id) => ids.push(id), .None => fresh.push(u) } }
+    if ids.len() > 0 { tell(hub, bell, .Hits { text: w.sought_text.clone(), ids: move ids }) }
+    if fresh.len() > LOOK { w.sought_more = true; fresh = fresh.slice(fresh.len() - LOOK, fresh.len()) }
+    // The newest first, a screenful or two at a time.
+    let end = fresh.len()
+    while end > 0 {
+        let start = if end > 50 { end - 50 } else { 0 }
+        let some = fresh.slice(start, end)
+        w.fetch_heads(hub, bell, mut p, mut s, folder, some, false)?
+        let now = try { bloodmail.store.known(folder)? } catch { e => fail db(e) }
+        let got: Vec<i64> = []
+        for u in some { if now.lookup(u.to_i64()) is .Some(id) { got.push(id) } }
+        tell(hub, bell, .Hits { text: w.sought_text.clone(), ids: move got })
+        end = start
     }
-    w.jobs.insert(0, .Bodies) ?? ()
 }
 
 // ---------------------------------------------------------------- writing

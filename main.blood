@@ -214,6 +214,7 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
             sh.fd(ring, .Bell)
             sh.at("begin", 1, .Begin)
             sh.every("tick", std.time.millis(500), .Tick)
+            if s.ask_due > 0 { sh.at("ask", s.ask_due, .Seek) }
             if s.intro < bloodmail.app.INTRO { sh.frame() }
         },
         { _, s, mut v => shift = bloodmail.view.paint(s, mut v) },

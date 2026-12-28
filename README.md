@@ -59,7 +59,7 @@ Press `?` for the list and `⌘K` for every command. Every key below except the 
 | `V` | Move to a folder |
 | `X`, `⇧J` `⇧K`, `⌘A` | Select several |
 | `C` `R` `A` `F` | Write, reply, reply all, forward |
-| `/` | Search |
+| `/` | Search all mail |
 | `⌘F` `⌘P` | Find in the message, print it |
 | `⌘+` `⌘-` `⌘0` | Message text size |
 | `1`–`6` | The inbox tabs, from the left |
@@ -76,6 +76,21 @@ Click an attachment to look at it, or the arrow beside it to save it. To mark a 
 The red button only hides the window: mail keeps arriving, and the Dock icon brings it back. `⌘Q` quits.
 
 Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back. Where the names of the tabs don't all fit, only the chosen one has its name.
+
+## Search
+
+`/` searches all your mail. What is on this Mac shows as you type; a moment later the mail server is asked as well, for the text of older mail and for folders you have never opened, and what it finds joins the list. Only the bin and junk are left out. Offline, it says that it can only see this Mac.
+
+Narrow it by typing, or click the filters under the field:
+
+| | |
+|---|---|
+| `from:ada` `to:bo@x.org` | Who it is from, or to |
+| `subject:lease` | Words in the subject |
+| `has:attachment` | With a file |
+| `is:unread` `is:read` `is:starred` | |
+| `after:2026-12-01` `before:2026-12` | A day, a month or a year |
+| `"storage room"` | Exactly these words, together |
 
 ## Make it yours
 
@@ -102,7 +117,7 @@ Escape, or letting go over nothing, puts it back. Right-click a tab or a line to
 
 The inbox opens on Primary, and only Primary counts towards the number in the sidebar and on the Dock icon. For Gmail, the tabs follow Google's own categories, so Primary here is Primary there; receipts and bills among its updates go to Business. For everyone else, Bloodmail sorts by sender and subject on this Mac.
 
-Add as many accounts as you like, up to 12 syncing at once. Each gets its own inbox and labels under its address, and the inbox at the top holds them all.
+Add as many accounts as you like, up to 12 syncing at once. Each has its labels under its address. Their mail comes together in one inbox, unless Settings, Accounts says to keep the inboxes separate.
 
 Deleting a label in Gmail leaves its mail in Archive. On other servers, deleting a folder would destroy the mail in it, so Bloodmail moves that to the bin first.
 

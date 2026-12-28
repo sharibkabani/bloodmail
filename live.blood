@@ -117,6 +117,26 @@ fn story(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64) needs { std
     hub.with_mutex({ mut h => h.send(ada, .Open(folder(ada, "trash"))) })
     eventually("and its mail is in the bin") { has(ada, "trash", "Keep $tag") is .Some(_) }
 
+    // Mail in a folder nobody has opened, which only the server knows about.
+    server("doveadm mailbox create -u ada Attic; for i in 1 2 3; do printf \"From: Jörg Weiß <joerg@test.local>\nTo: ada@test.local\nSubject: Attic $$i $tag\nDate: $$i Mar 2024 10:00:00 +0000\nContent-Type: text/plain; charset=utf-8\n\nDie Brücke über den Fluß number$$i\n\" | doveadm save -u ada -m Attic; done; printf 'From: a@test.local\nSubject: Parts $tag\nDate: 9 Mar 2024 10:00:00 +0000\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nsee file\n--b--\n' | doveadm save -u ada -m Attic")
+    hub.with_mutex({ mut h => h.send(ada, .Refresh) })
+    eventually("a new folder is listed") { folder_named(ada, "Attic") is .Some(_) }
+    std.sys.Clock.sleep(std.time.millis(500))
+    let _ = hub.with_mutex({ mut h => h.take_events() })
+    for x in [("words with accents", "Brücke $tag", 3u64), ("a phrase", "\"über den Fluß\" $tag", 3), ("a sender and a number", "from:joerg number2 $tag", 1), ("a subject in quotes", "subject:\"Attic 3 $tag\"", 1), ("dates", "after:2024-03-02 before:2024-03-03 $tag", 1), ("attachments", "has:attachment after:2024-03-09 before:2024-03-10 $tag", 1), ("quotes and backslashes", "\\ $tag", 0)] {
+        hub.with_mutex({ mut h => h.send(ada, .Find { text: "never mind", zone: 0 }); h.send(ada, .Find { text: x.1.clone(), zone: 0 }) })
+        let (hits, done, wrong): (Set<i64>, bool, bool) = (Set.new(), false, false)
+        for _i in 0..200u64 {
+            for e in move hub.with_mutex({ mut h => h.take_events() }) {
+                match e { .Hits { text, ids } => if text == x.1 { for i in ids { let _ = hits.insert(i) } }, .Looked { text, .. } => if text == x.1 { done = true }, .Trouble { .. } => wrong = true, _ => {} }
+            }
+            if done { break }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        std.sys.Stdio.eprintln("  ${if done && !wrong && hits.len() == x.2 { "ok  " } else { "FAIL" }} the server is searched for ${x.0} (${hits.len()} of ${x.2})")
+    }
+    eventually("and the connection is still good") { folder_named(ada, "Attic") is .Some(f) && (bloodmail.store.known(f.id) ?? Map.new()).len() == 4 }
+
     // Read all at once, and an emptied bin, including mail there that was never stored here.
     let _ = write(bob, "bob", "ada", "Unread A $tag", "1", [])?
     let _ = write(bob, "bob", "ada", "Unread B $tag", "2", [])?

@@ -232,6 +232,8 @@ pub enum Msg {
     Choose(Menu)
     Snooze(i64), SendAt(i64), SortAs(i64)
     Tab(i64)
+    /// Ask the servers for what is typed in the search field; put one of `query.OFFERS` in it or take it out.
+    Seek, Filter(u64)
     /// Pick up a pane, a tab or a sidebar line, here in the window and this far into it; move it; let go; put it back.
     Lift { what: Thing, x: f32, y: f32, dx: f32, dy: f32, tab: bool }, Haul { x: f32, y: f32 }, Land, LetBack
     /// The pointer is near the top of this pane, and maybe on its handle.
@@ -299,6 +301,11 @@ pub struct State {
     pub query: ui.TextField = ui.TextField {}
     pub searching: bool = false
     priv hits: Set<i64> = Set.new()
+    /// When to ask the servers too, on the monotonic clock: once the typing pauses. 0 for no question.
+    pub ask_due: u64 = 0
+    /// The accounts still looking, and whether one of them has more to give.
+    pub seeking: Set<i64> = Set.new()
+    priv further: bool = false
     pub compose: Option<Compose> = .None
     pub sheet: Sheet = .None
     pub toast: Option<Toast> = .None
@@ -440,8 +447,8 @@ pub const FOOT_H: f32 = 52.0
 pub const FILES_H: f32 = 40.0
 pub const ERROR_H: f32 = 28.0
 pub const TABS_H: f32 = 34.0
-/// The search field and the space under it.
-pub const SEARCH_H: f32 = 54.0
+/// The search field, the filters under it, and the space below.
+pub const SEARCH_H: f32 = 82.0
 
 pub fn State.narrow(s: State) -> bool { s.w < 860.0 }
 pub fn State.list_h(s: State) -> f32 { std.num.max(s.h - HEAD_H - (if s.searching { SEARCH_H } else { 0.0 }) - (if s.strip() { TABS_H } else { 0.0 }), 1.0) }
@@ -862,6 +869,7 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
         .Status { account, state, text } => {
             // A connection that dropped took its questions with it.
             if state == .Offline { s.digging = Set.new(); s.awaited = Set.new() }
+            if state == .Offline || state == .SignIn { let _ = s.seeking.remove(account) }
             let h = Health { account, state, text }
             match s.health.find_index({ x => x.account == account }) { .Some(i) => s.health[i] = h, .None => s.health.push(h) }
         }
@@ -876,6 +884,8 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
             if !s.focused && news.len() > 3 { s.effects.push(.Notify { title: "${news.len()} new messages", subtitle: "", body: "${s.sent_to(account)}From ${sender(news[0])} and others", thread: "$account ${news[0].thread}" }) }
             else if !s.focused { for m in news { s.effects.push(s.announce(sender(m), m)) } }
         }
+        .Hits { text, ids } => if s.sought() == text { for id in ids { let _ = s.hits.insert(id) }; s.stale = true }
+        .Looked { account, text, more } => if s.sought() == text { let _ = s.seeking.remove(account); s.further = s.further || more }
         .Trouble { text, draft } => { s.stale = true; s.toast = .Some(Toast { text, bad: true, draft, until: bloodmail.store.now_ms() + 12_000 }) }
         .Done(text) => s.say(text)
         .Sent => { s.stale = true; s.say("Sent") }
@@ -1373,7 +1383,7 @@ pub fn State.go(mut s: State, want: Place) {
     s.picked = Set.new()
     s.stale = true
     s.moved = false
-    if place != .Found { s.searching = false; s.query = ui.TextField {} }
+    if place != .Found { s.searching = false; s.query = ui.TextField {}; s.ask_due = 0; s.seeking = Set.new() }
     for f in s.here() { let owner = (s.folders.find({ x => x.id == f }) ?? continue).account_id; s.effects.push(.Tell { account: owner, cmd: .Open(f) }) }
 }
 
@@ -1700,6 +1710,12 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             s.stale = true
             s.say("Mail from $from goes to ${bloodmail.sort.Kind.from_number(k).label()}")
         }
+        .Seek => s.seek()
+        .Filter(i) => {
+            s.query = field(bloodmail.query.toggle(s.query.value, i, (s.now + s.zone) / 86400))
+            s.look_up()?
+            cmds.focus(search_field())
+        }
         .Lift { what, x, y, dx, dy, tab } => { s.context = .None; s.carry = .Some(Carry { what, from_x: x, from_y: y, x, y, dx, dy: std.num.clamp(dy, 0.0, 28.0), tab, was: s.layout.clone() }) }
         .Haul { x, y } => s.haul(x, y)
         .Land => if s.land(true)? is .Some(m) { return s.react(m.clone(), mut cmds)? }
@@ -1831,6 +1847,7 @@ priv fn State.open_draft(mut s: State, id: i64) needs { sql.Db, std.sys.Clock, s
 
 /// Asks for older mail in the folders on screen.
 priv fn State.more(mut s: State) {
+    if s.place == .Found && s.further && s.seeking.len() == 0 { s.seek() }
     for f in s.here() {
         let x = s.folders.find({ x => x.id == f }) ?? continue
         // One batch at a time: the wheel turns far faster than mail arrives.
@@ -2014,22 +2031,49 @@ priv fn State.offer(mut s: State, slot: Slot) {
     }
 }
 
-priv fn State.type_in(mut s: State, slot: Slot, change: ui.FieldChange) needs { sql.Db } fails { sql.Error } {
+/// What the servers were last asked for, while that is still what is on screen.
+priv fn State.sought(s: State) -> str { if s.place == .Found { s.query.value.trim() } else { "\n" } }
+
+/// Shows what is typed in the search field as far as this device knows, and has the servers asked soon.
+priv fn State.look_up(mut s: State) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let q = bloodmail.query.read(s.query.value, s.zone)
+    s.hits = Set.new()
+    s.seeking = Set.new()
+    s.further = false
+    s.ask_due = 0
+    if q.empty() { s.place = s.inbox_of(0) } else {
+        s.place = .Found
+        for id in bloodmail.store.search(q, 5_000)? { let _ = s.hits.insert(id) }
+        s.ask_due = std.sys.Clock.now() + 300_000_000
+    }
+    s.sel = 0
+    s.top = 0.0
+    s.stale = true
+    s.moved = false
+}
+
+/// Asks every account that can answer.
+priv fn State.seek(mut s: State) {
+    s.ask_due = 0
+    if s.place != .Found { return }
+    s.further = false
+    for a in s.accounts {
+        if s.health.any({ h => h.account == a.id && (h.state == .Offline || h.state == .SignIn) }) { continue }
+        let _ = s.seeking.insert(a.id)
+        s.effects.push(.Tell { account: a.id, cmd: .Find { text: s.sought(), zone: s.zone } })
+    }
+}
+
+/// Whether no account can be asked about mail that is not on this device.
+pub fn State.cut_off(s: State) -> bool { s.accounts.all({ a => s.health.any({ h => h.account == a.id && (h.state == .Offline || h.state == .SignIn) }) }) }
+
+priv fn State.type_in(mut s: State, slot: Slot, change: ui.FieldChange) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     match slot {
         .Query => {
             let _ = s.query.apply_change(change)
-            let q = s.query.value.trim()
-            s.hits = Set.new()
-            if q.is_empty() { s.place = s.inbox_of(0) } else {
-                s.place = .Found
-                for id in bloodmail.store.search(q, 2000)? { let _ = s.hits.insert(id) }
-            }
-            s.sel = 0
-            s.top = 0.0
-            s.stale = true
-            s.moved = false
+            s.look_up()?
         }
-        .Setting => { s.with_panel { mut p => let _ = p.query.apply_change(change); p.tops[5] = 0.0; p.hops += 1; p.leaving = 0 }; s.first_setting() }
+        .Setting => { s.with_panel { mut p => let _ = p.query.apply_change(change); p.tops[FOUND] = 0.0; p.hops += 1; p.leaving = 0 }; s.first_setting() }
         .Name(id) => {
             let now = ""
             s.with_panel { mut p => for i in 0..p.names.len() { if p.names[i].0 == id { let _ = p.names[i].1.apply_change(change); now = p.names[i].1.value.trim() } } }

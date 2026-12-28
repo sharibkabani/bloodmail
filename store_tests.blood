@@ -90,11 +90,33 @@ test "search finds words by prefix, ignores accents, and cannot be given syntax"
         let inbox = role_folder(a, "inbox")?
         let id = put(a, inbox, 1, mail("a@x", [], "Quarterly café plan", 1))?
         save_body(id, mail("a@x", [], "Quarterly café plan", 1), "The invoice is attached. NEAR the end.")?
-        assert search("quart", 10)? == [id]
-        assert search("cafe invo", 10)? == [id]
-        assert search("missing", 10)?.len() == 0
-        for bad in ["\"", "* OR *", "body:x)", "NEAR(", "-", "a\" OR \"b", "' ; DROP TABLE messages"] { let _ = search(bad, 10)? }
+        assert search(bloodmail.query.read("quart", 0), 10)? == [id]
+        assert search(bloodmail.query.read("cafe invo", 0), 10)? == [id]
+        assert search(bloodmail.query.read("missing", 0), 10)?.len() == 0
+        for bad in ["\"", "* OR *", "body:x)", "NEAR(", "-", "a\" OR \"b", "' ; DROP TABLE messages"] { let _ = search(bloodmail.query.read(bad, 0), 10)? }
         assert messages()?.len() == 1
+    }
+}
+
+test "filters narrow a search by who, when and what is known of each message" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let day: i64 = 86_400
+        let m = mail("a@x", [], "Lease renewal", 100 * day)
+        m.from = bloodmail.mime.Addr { name: "Bo Marsh", addr: "bo_m@y.org" }
+        m.cc = [bloodmail.mime.Addr { name: "Zoe", addr: "zoe@y.org" }]
+        m.attachments = [bloodmail.mime.Attachment { index: 0, name: "lease.pdf", mime: "application/pdf", size: 9 }]
+        let one = put(a, inbox, 1, m.clone())?
+        save_body(one, m, "The storage room is yours")?
+        let two = put(a, inbox, 2, mail("b@x", [], "Storage", 200 * day))?
+        let _ = act(a, "b@x", .Read, [inbox])?
+        let _ = act(a, "b@x", .Star, [inbox])?
+        let ask: Vec<(str, Vec<i64>)> = [("from:marsh", [one]), ("from:BO_M", [one]), ("from:b%m", []), ("to:zoe", [one]), ("to:me@x.org", [two, one]), ("has:attachment", [one]), ("is:unread", [one]), ("is:read", [two]), ("is:starred", [two])
+            ("after:1970-05-01", [two]), ("before:1970-05-01", [one]), ("storage", [two, one]), ("storage is:unread", [one]), ("subject:storage", [two]), ("\"storage room\"", [one]), ("\"room storage\"", []), ("!!", []), ("from:marsh from:ada", [])]
+        for x in ask { assert search(bloodmail.query.read(x.0, 0), 10)? == x.1 }
+        // Too many: the latest to arrive are kept.
+        assert search(bloodmail.query.read("storage", 0), 1)? == [two] && search(bloodmail.query.read("to:me", 0), 1)? == [two]
     }
 }
 
@@ -108,7 +130,7 @@ test "a second copy reuses the body, and removing the account leaves nothing" {
         assert some_messages([copy])?[0].state == 1
         assert (body(copy)? ?? Body { text: "", html: "" }).text == "hello body"
         remove_account(a)?
-        assert messages()?.len() == 0 && accounts()?.len() == 0 && search("hello", 10)?.len() == 0
+        assert messages()?.len() == 0 && accounts()?.len() == 0 && search(bloodmail.query.read("hello", 0), 10)?.len() == 0
         assert sql.scalar<i64>("SELECT count(*) FROM bodies", [])? == 0
     }
 }

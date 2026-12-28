@@ -1,0 +1,47 @@
+namespace bloodmail.query
+
+/// Berlin in winter.
+priv const EAST: i64 = 3600
+
+test "filters are read out of what is typed, in any order and half finished" {
+    let q = read("lease from:ada \"the storage room\" TO:\"Bo Marsh\" has:attachment is:unread after:2026-12-01 before:2026/12/24 subject:keys", EAST)
+    assert q.words == ["lease", "the storage room"] && q.from == ["ada"] && q.to == ["Bo Marsh"] && q.subject == ["keys"]
+    assert q.files && q.unread == .Some(true) && !q.starred
+    assert q.after == 1_796_083_200 - 3600 && q.before - q.after == 23 * 86400
+    // Still being typed.
+    for t in ["from:", "is:", "is:unr", "has:att", "after:2026-", "after:2026-13-01", "before:soon", "\"", "\"\""] { assert read(t, 0).empty() }
+    // Not a filter at all.
+    assert read("re:invent https://x.org/a", 0).words == ["re:invent", "https://x.org/a"]
+    assert read("from:", 0) == read("  ", 0) && !read("a", 0).empty() && read("a", 0).narrow() == false && read("is:read", 0).narrow()
+    assert day("2026") == day("2026-01-01") && day("2026/2") == day("2026-02-01")
+}
+
+test "the same search is said to Gmail, to IMAP and to the index" {
+    let q = read("lease \"storage room\" from:ada@x.org to:Jörg has:file is:starred after:2026-12-01 before:2026-12-24", EAST)
+    assert q.google() == "lease \"storage room\" from:\"ada@x.org\" to:Jörg has:attachment is:starred after:${q.after - 1} before:${q.before}"
+    assert q.imap() == [
+        Key.Say("TEXT"), .Text("lease"), .Say("TEXT"), .Text("storage room"), .Say("FROM"), .Text("ada@x.org"), .Say("OR TO"), .Text("Jörg"), .Say("CC"), .Text("Jörg")
+        .Say("HEADER Content-Type"), .Text("multipart/mixed"), .Say("FLAGGED"), .Say("SENTSINCE 1-Dec-2026"), .Say("SENTBEFORE 24-Dec-2026")
+    ]
+    assert q.terms() == "\"lease\"* \"storage room\""
+    // Nothing typed can turn into an operator.
+    assert read("OR -secret {x} label:a", 0).google() == "\"OR\" \"-secret\" \"{x}\" \"label:a\""
+    assert read("a* OR NEAR(b) subject:c", 0).terms() == "\"a\"* \"OR\"* \"NEAR\"* \"b\"*"
+}
+
+test "a filter that is clicked is added once and taken out again" {
+    let today = day("2026-12-28") ?? 0
+    assert toggle("", 0, today) == "from:" && toggle("lease", 3, today) == "lease is:unread" && toggle("lease IS:unread now", 3, today) == "lease now"
+    assert toggle("from:\"Ada Byron\" keys", 0, today) == "keys" && has("from:\"Ada Byron\" keys", 0) && !has("a to: b", 0)
+    assert toggle("keys", 5, today) == "keys after:2026-11-28"
+}
+
+test "no text at all upsets a search" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let menu = ["from:", "to:", "is:", "unread", "after:", "2026", "-", "12", "99", "\"", " ", " ", "é", ":", "OR", "(", "\\", "\n", "a"]
+    let s = ""
+    for _i in 0..random.pick(40) { s.push(menu[random.pick(menu.len())]) }
+    let q = read(s, 0)
+    assert q.google().is_empty() == q.empty() && (q.imap().len() == 0) == q.empty()
+    for i in 0..6u64 { assert !has(toggle(s, i, 20_000), i) == has(s, i) }
+}
