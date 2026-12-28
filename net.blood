@@ -1,0 +1,187 @@
+/// One connection to a mail server with a deadline on every wait. macOS does the encrypting. A worker owns one `Port`: the poller
+/// its connection registers with, plus the waker other threads use to interrupt an idle wait.
+namespace bloodmail.net
+
+/// What went wrong decides what happens next, so it matters more than the text.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Credentials were refused. Retrying cannot help until the user signs in again.
+    Auth
+    /// The network or server is unreachable. Safe to retry.
+    Offline
+    /// The server understood and said no.
+    Refused
+    Internal
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub fault: Fault
+    pub text: str
+}
+
+pub fn offline(text: str) -> Error { Error { fault: .Offline, text: text.clone() } }
+pub fn refused(text: str) -> Error { Error { fault: .Refused, text: text.clone() } }
+
+/// Mail servers need TLS. Cleartext is accepted only for a server on this machine.
+@derive(Copy, Eq, Show)
+pub enum Security { Tls, StartTls, None }
+
+/// Which language the server speaks, for asking it to start encrypting.
+@derive(Copy, Eq)
+pub enum Talk { Imap, Smtp }
+
+const FD: u64 = 1
+const WAKE: u64 = 2
+pub const REPLY_NS: u64 = 60_000_000_000
+
+pub struct Port {
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// Set when another thread woke us; the owner clears it after draining its inbox.
+    pub woken: bool = false
+}
+
+pub fn Port.open() -> Port needs { std.sys.Poll } fails { Error } {
+    try { Port { poller: std.sys.Poll.open()?, events: [] } } catch { e => fail io_error("poll", e) }
+}
+
+pub fn Port.waker(mut p: Port) -> std.sys.Waker fails { Error } {
+    try { p.poller.waker(std.sys.Token { raw: WAKE })? } catch { e => fail io_error("waker", e) }
+}
+
+pub fn Port.close(mut p: Port) needs { std.sys.Poll } { std.sys.Poll.close(mut p.poller) ?? () }
+
+/// Sleeps until woken or `timeout_ns` passes.
+pub fn Port.rest(mut p: Port, timeout_ns: u64) needs { std.sys.Poll } {
+    if p.woken { return }
+    let _ = std.sys.Poll.wait(mut p.poller, mut p.events, .Some(timeout_ns)) ?? 0
+    for e in p.events { if e.token.raw == WAKE { p.woken = true } }
+}
+
+pub struct Link {
+    priv fd: std.os.Fd
+    /// Bytes received and not yet consumed by the protocol reader.
+    pub rx: std.bytes.Bytes
+    priv host: str
+}
+
+priv fn io_error(what: str, e: std.sys.IoError) -> Error { offline("$what: ${e.kind}") }
+
+pub fn is_loopback(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
+
+/// Waits for the socket. Returns false on timeout. Wakes are remembered, not returned.
+priv fn ready(mut p: Port, fd: std.os.BorrowedFd, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let want = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try { std.sys.Poll.modify_fd(mut p.poller, fd, std.sys.Token { raw: FD }, want)? } catch { e => fail io_error("poll", e) }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        try { let _ = std.sys.Poll.wait(mut p.poller, mut p.events, .Some(deadline - now))? } catch { e => fail io_error("poll", e) }
+        let hit = false
+        for e in p.events { if e.token.raw == WAKE { p.woken = true } else { hit = true } }
+        if hit { return true }
+    }
+}
+
+/// Connects. Cleartext goes nowhere but this machine.
+pub fn dial(mut p: Port, host: str, port: u16, security: Security, talk: Talk) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodmail.mac.Net } fails { Error } {
+    if security == .None && !is_loopback(host) { fail refused("Bloodmail will not send your password to $host without encryption.") }
+    let fd = if security == .None { try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 15, nsec: 0 }))? } catch { _ => fail offline("Could not reach $host.") } } else { secure(host, port, security, talk)? }
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut p.poller, fd.borrow(), std.sys.Token { raw: FD }, std.sys.Interest.of(.Readable))?
+    } catch { e => fail io_error("socket", e) }
+    Link { fd: move fd, rx: std.bytes.Bytes.new(), host: host.clone() }
+}
+
+priv fn secure(host: str, port: u16, security: Security, talk: Talk) -> std.os.Fd needs { bloodmail.mac.Net } fails { Error } {
+    let why: i32 = 0
+    let fd = bloodmail.mac.Net.dial(std.bytes.of_str(host).view_of(), port.to_u32(), if security == .Tls { 0 } else if talk == .Imap { 1 } else { 2 }, mut why)
+    if fd >= 0 { return std.os.from_raw(fd) }
+    match why {
+        1 => fail offline("Could not reach $host. Check the server name and your connection.")
+        2 => fail refused("The certificate for $host is not trusted, so Bloodmail did not connect.")
+        3 => fail refused("$host would not start an encrypted connection.")
+        _ => fail offline("$host did not complete a secure connection.")
+    }
+}
+
+/// Asks something of a web service. Only https, and never more than a quarter of a megabyte back.
+pub shareable service Web { fn ask(url: str, form: str, ms: u32) -> (u32, str) }
+
+pub layer Web.Mac: Web needs { bloodmail.mac.Net } {
+    fn ask(url: str, form: str, ms: u32) -> (u32, str) {
+        provide { std.mem.Arena } {
+            let room: [u8] = std.slice.new<u8>(262_144, 0u8)
+            let n: u64 = 0
+            let status = bloodmail.mac.Net.fetch(std.bytes.of_str(url).view_of(), std.bytes.of_str(form).view_of(), ms, mut room, mut n)
+            (status.to_u32(), std.text.from_utf8_lossy(room[0..n]))
+        }
+    }
+}
+
+priv fn dropped(l: Link) -> Error { offline("The connection to ${l.host} dropped.") }
+
+/// Offers bytes to the socket once. Returns how many it accepted.
+priv fn Link.write_some(mut l: Link, bytes: [u8]) -> u64 needs { std.sys.Net } fails { Error } {
+    match try std.sys.Net.send_vectored2(l.fd, bytes, b"") { .Ok(n) => n, .Err(e) => if e.kind is .WouldBlock { 0 } else { fail dropped(l) } }
+}
+
+priv fn Link.await_socket(l: Link, mut p: Port, write: bool, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !ready(mut p, l.fd.borrow(), write, deadline)? { fail offline("${l.host} stopped answering.") }
+}
+
+/// Sends all of `bytes`. Progress renews the deadline, so a large message on a slow line survives.
+pub fn Link.write(mut l: Link, mut p: Port, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    while at < bytes.len() {
+        let sent = l.write_some(bytes[at..std.num.min(at + 16_000, bytes.len())])?
+        at += sent
+        if sent > 0 { deadline = std.sys.Clock.now() + REPLY_NS } else { l.await_socket(mut p, true, deadline)? }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Got { Bytes, Nothing, End }
+
+priv fn Link.read_some(mut l: Link) -> Got needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(l.fd, mut l.rx, 65_536) { .Ok(0) => .End, .Ok(_) => .Bytes, .Err(e) => if e.kind is .WouldBlock { .Nothing } else { .End } }
+}
+
+/// Appends at least one byte to `rx`, or fails after `patience`.
+pub fn Link.fill(mut l: Link, mut p: Port, patience: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + patience
+    loop {
+        match l.read_some() {
+            .Bytes => return
+            .End => fail dropped(l)
+            .Nothing => l.await_socket(mut p, false, deadline)?
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stir { Data, Woken, Quiet }
+
+/// Waits for the server to speak, another thread to wake us, or `timeout_ns`.
+pub fn Link.idle(mut l: Link, mut p: Port, timeout_ns: u64) -> Stir needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        match l.read_some() { .Bytes => return .Data, .End => fail dropped(l), .Nothing => {} }
+        if p.woken { return .Woken }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Quiet }
+        let _ = std.sys.Poll.wait(mut p.poller, mut p.events, .Some(deadline - now)) ?? 0
+        for e in p.events { if e.token.raw == WAKE { p.woken = true } }
+    }
+}
+
+pub fn Link.close(move l: Link, mut p: Port) needs { std.sys.Net, std.sys.Poll } {
+    let Link { fd, .. } = move l
+    std.sys.Poll.deregister_fd(mut p.poller, fd.borrow()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}

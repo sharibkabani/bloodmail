@@ -1,0 +1,103 @@
+/// Draws the interface offscreen with invented mail and saves PNGs, so a change can be looked at
+/// without an account: `blood run bloodmail.demo.main -- OUT_DIR`.
+namespace bloodmail.demo
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+struct Sample { from: str, addr: str, subject: str, text: str, html: str = "", ago: i64, seen: bool = true, star: bool = false, refs: Vec<str> = [], files: bool = false, list: bool = false, role: str = "inbox" }
+
+fn samples() -> Vec<Sample> {
+    [
+        Sample { from: "Mara Lindqvist", addr: "mara@northlight.studio", subject: "Cover options for the spring issue", text: "", ago: 240, seen: false, files: true
+            html: "<div>Hi,</div><div><br></div><div>Three directions are attached. I lean towards the second: the type sits better and it survives being small.</div><div><br></div><ol><li>Full bleed photograph, title in the lower third</li><li>White field, one <b>red</b> thread running off the page</li><li>Type only</li></ol><div><br></div><div>The printer needs a decision by Thursday. Proofs are at <a href=\"https://northlight.studio/proofs\">northlight.studio/proofs</a>.</div><div><br></div><div>Mara</div>" }
+        Sample { from: "Tobias Renn", addr: "tobias@harbourworks.example", subject: "Re: Lease renewal", text: "The landlord accepted both changes. I'll send the signed copy tonight.\n\nOn 3 Dec 2026, you wrote:\n> Could we ask for the longer notice period?\n> And the storage room.", ago: 1900, seen: false, refs: ["lease-0"] }
+        Sample { from: "Ines Cabral", addr: "ines@cabral.example", subject: "Dinner on Saturday?", text: "We found a table for six at eight. Are you both in?", ago: 5200, star: true }
+        Sample { from: "Harbour Rail", addr: "tickets@harbourrail.example", subject: "Your tickets to Lisbon", text: "Seat 14A, coach 3. Boarding closes five minutes before departure.", ago: 9800, files: true }
+        Sample { from: "Priya Raman", addr: "priya@fieldnotes.example", subject: "Notes from this morning", text: "Short version: ship the smaller thing first. Long version attached.", ago: 21000, files: true }
+        Sample { from: "Paper & Ink", addr: "newsletter@paperandink.example", subject: "Three mills, two presses", text: "This month: a visit to the last hand-dipped paper mill in the valley.", ago: 30000, seen: false, list: true }
+        Sample { from: "GitHub", addr: "notifications@github.com", subject: "[bloodmail] Pull request #12", text: "Tobias asked for your review.", ago: 41000, list: true }
+        Sample { from: "Oskar Lund", addr: "oskar@lund.example", subject: "Photos from the hike", text: "The one at the ridge came out better than I expected.", ago: 90000 }
+        Sample { from: "City Library", addr: "noreply@citylibrary.example", subject: "Two books are due on Friday", text: "You can renew both online until Thursday night.", ago: 101000 }
+        Sample { from: "Mara Lindqvist", addr: "mara@northlight.studio", subject: "Invoice 0418", text: "Attached. Thirty days is fine.", ago: 180000, files: true }
+        Sample { from: "Jonah Whitfield", addr: "jonah@whitfield.example", subject: "Re: Standing desk", text: "Yours if you can collect it. It is heavier than it looks.", ago: 262000 }
+        Sample { from: "Studio Kiln", addr: "hello@studiokiln.example", subject: "Your bowls are ready", text: "Glaze came out a shade darker. We think you'll like it.", ago: 350000 }
+        Sample { from: "Ana Petrova", addr: "ana@petrova.example", subject: "Chapter four", text: "Rewrote the opening. The middle still sags, be honest.", ago: 700000, star: true }
+        Sample { from: "Water Company", addr: "billing@water.example", subject: "Your bill is ready", text: "£41.20, due on 14 January.", ago: 900000 }
+        Sample { from: "Tobias Renn", addr: "tobias@harbourworks.example", subject: "Keys", text: "Left them with the front desk.", ago: 1400000 }
+        Sample { from: "Lena Fischer", addr: "lena@fischer.example", subject: "Train times", text: "The 9:12 is quieter than the 8:40.", ago: 2200000 }
+    ]
+}
+
+fn seed() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    bloodmail.store.migrate()?
+    let a = bloodmail.store.save_account(bloodmail.store.Account { email: "you@example.org", name: "You", username: "you", imap_host: "h", smtp_host: "h" })?
+    bloodmail.store.save_folders(a, [
+        bloodmail.imap.Folder { path: "INBOX", name: "Inbox", role: "inbox" }, bloodmail.imap.Folder { path: "Sent", name: "Sent", role: "sent" }, bloodmail.imap.Folder { path: "Trash", name: "Trash", role: "trash" }
+        bloodmail.imap.Folder { path: "Archive", name: "Archive", role: "archive" }, bloodmail.imap.Folder { path: "Receipts", name: "Receipts", role: "" }, bloodmail.imap.Folder { path: "Travel", name: "Travel", role: "" }
+    ])?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let uid: u32 = 0
+    let all = samples()
+    all.push(Sample { from: "You", addr: "you@example.org", subject: "Lease renewal", text: "Could we ask for the longer notice period?\nAnd the storage room.", ago: 86000, role: "sent" })
+    for s in all {
+        uid += 1
+        let m = bloodmail.mime.Mail { message_id: if s.role == "sent" { "lease-0" } else { "m$uid" }, refs: s.refs.clone(), subject: s.subject.clone(), date: now - s.ago
+            from: bloodmail.mime.Addr { name: s.from.clone(), addr: s.addr.clone() }, to: [bloodmail.mime.Addr { name: "You", addr: "you@example.org" }], html: s.html.clone(), list: s.list, unsubscribe: if s.list { "<https://paperandink.example/u>" } else { "" }
+            attachments: if s.files { [bloodmail.mime.Attachment { index: 0, name: "cover-options.pdf", mime: "application/pdf", size: 2_430_000 }] } else { [] } }
+        let box = bloodmail.store.role_folder(a, s.role)?
+        let text = if s.html.is_empty() { s.text.clone() } else { bloodmail.page.words(bloodmail.page.parse(s.html)) }
+        if bloodmail.store.add(a, box, bloodmail.store.Arrival { uid, size: 1000, seen: s.seen, flagged: s.star, mail: m.clone() })? is .Some(x) { bloodmail.store.save_body(x.id, m, text)? }
+    }
+}
+
+struct Shot { name: str, w: f32, h: f32, msgs: Vec<bloodmail.app.Msg> }
+
+fn typed(slot: bloodmail.app.Slot, text: str) -> bloodmail.app.Msg { .Field { slot, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: text.clone() } } }
+
+fn run(dir: str) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db, ui.WindowHost } fails { sql.Error } {
+    seed()?
+    let shots: Vec<Shot> = [
+        Shot { name: "inbox", w: 1180.0, h: 760.0, msgs: [] }
+        Shot { name: "light", w: 1180.0, h: 760.0, msgs: [.Theme, .Move(1)] }
+        Shot { name: "compose", w: 1180.0, h: 760.0, msgs: [.Move(1), .Reply(false), .ShowCc] }
+        Shot { name: "palette", w: 1180.0, h: 760.0, msgs: [.Command] }
+        Shot { name: "help", w: 1180.0, h: 760.0, msgs: [.Help] }
+        Shot { name: "archived", w: 1180.0, h: 760.0, msgs: [.Do(.Archive)] }
+        Shot { name: "drag", w: 1180.0, h: 760.0, msgs: [.Press { row: 1, x: 300.0, y: 170.0, mods: ui.Mods {} }, .Pull { x: 250.0, y: 200.0 }, .Pull { x: 96.0, y: 356.0 }] }
+        Shot { name: "selected", w: 1180.0, h: 760.0, msgs: [.Stretch(1), .Stretch(1)] }
+        Shot { name: "snooze", w: 1180.0, h: 760.0, msgs: [.Choose(.Snooze)] }
+        Shot { name: "lists", w: 1180.0, h: 760.0, msgs: [.Tab(2)] }
+        Shot { name: "suggest", w: 1180.0, h: 760.0, msgs: [.Compose, typed(.To, "tob")] }
+        Shot { name: "setup", w: 1180.0, h: 760.0, msgs: [.AddAccount] }
+        Shot { name: "intro20", w: 1180.0, h: 760.0, msgs: [] }, Shot { name: "intro42", w: 1180.0, h: 760.0, msgs: [] }, Shot { name: "intro60", w: 1180.0, h: 760.0, msgs: [] }, Shot { name: "intro85", w: 1180.0, h: 760.0, msgs: [] }
+        Shot { name: "phone-list", w: 393.0, h: 852.0, msgs: [] }
+        Shot { name: "phone-read", w: 393.0, h: 852.0, msgs: [.Pick(0)] }
+    ]
+    for shot in shots {
+        let s = bloodmail.app.State.new()
+        s.load()?
+        s.dark = true
+        s.w = shot.w
+        s.h = shot.h
+        let r: ui.app.Runner<Win, bloodmail.app.Msg> = ui.app.Runner.open_headless()
+        for turn in 0..6u64 {
+            let _ = r.next(mut s, { s, mut sh => sh.every("tick", std.time.millis(20), .Tick); sh.window_with(.Main, "Bloodmail", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(shot.w, shot.h) }, theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light } }) },
+                { _, s, mut v => bloodmail.view.draw(s, mut v) }, { mut s, move m, mut c => s.update(move m, mut c) })
+            if shot.name.starts_with("intro") { s.intro = (std.text.parse_u64(shot.name[5..].clone()) ?? 0).to_f32() / 100.0; r.invalidate_all() }
+            if turn == 1 { for m in shot.msgs { let _ = r.send(mut s, .Main, m.clone(), { mut s, move m, mut c => s.update(move m, mut c) }) } }
+            std.sys.Clock.sleep(std.time.millis(60))
+        }
+        let ok = false
+        let _ = r.with_window(.Main) { mut w => ok = w.screenshot("$dir/${shot.name}.png") }
+        std.sys.Stdio.eprintln("${if ok { "saved" } else { "could not save" }} ${shot.name}.png")
+        r.close()
+    }
+}
+
+pub fn main() fails { sql.Error } {
+    provide { std.sys.Host, sql.sqlite.Memory, ui.WindowHost } {
+        let dir = std.sys.Env.arg(1) ?? std.sys.Env.arg(0) ?? "."
+        run(dir)?
+    }
+}

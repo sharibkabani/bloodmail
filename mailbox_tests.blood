@@ -1,0 +1,69 @@
+namespace bloodmail.mailbox
+
+priv fn letter(id: i64, folder: i64, thread: str, date: i64, kind: i64, seen: bool, flagged: bool) -> bloodmail.store.Message {
+    bloodmail.store.Message { id, account_id: 1, folder_id: folder, srv_folder: folder, uid: id, mid: "m$id", thread: thread.clone(), subject: "", from_name: "", from_addr: "", to_json: "[]", date, seen, flagged, state: 0, preview: "", files: "[]", kind, leave: false }
+}
+
+/// The slow, obvious way to build the same list.
+priv fn plainly(all: Vec<bloodmail.store.Message>, asleep: Map<str, i64>, f: Filter) -> Vec<(str, i64, bool, bool)> {
+    let out: Vec<(str, i64, bool, bool)> = []
+    for m in all {
+        let fits = if f.starred { m.flagged && !f.binned.contains(m.folder_id) } else { f.here.contains(m.folder_id) }
+        if !fits || (f.awake_only && asleep.contains(name(m))) { continue }
+        match out.find_index({ x => x.0 == name(m) }) {
+            .Some(i) => { let x = out[i].clone(); out[i] = (x.0, std.num.max(x.1, m.date), x.2 || !m.seen, x.3 || m.flagged) }
+            .None => out.push((name(m), m.date, !m.seen, m.flagged))
+        }
+    }
+    out.sort_by { x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) } }
+    out
+}
+
+test "the indexed mailbox always shows what a full scan would" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    provide { std.sys.Random.Fixed } {
+        let b = Mailbox.open()
+        let model: Vec<bloodmail.store.Message> = []
+        let asleep: Map<str, i64> = Map.new()
+        for _i in 0..random.draw<u8>().to_u64() % 60 {
+            let id = (random.draw<u8>() % 16).to_i64() + 1
+            match random.draw<u8>() % 8 {
+                0 | 1 => { b.drop(id); model.retain { m => m.id != id } }
+                2 => {
+                    let t = "t${random.draw<u8>() % 5}"
+                    if b.lookup(1, t) is .Some(x) { if random.bool() { b.sleep(x, 9); asleep.insert("1 $t", 9) } else { b.sleep(x, 0); let _ = asleep.remove("1 $t") } }
+                }
+                _ => {
+                    let m = letter(id, (random.draw<u8>() % 3).to_i64(), "t${random.draw<u8>() % 5}", (random.draw<u8>() % 9).to_i64(), 0, random.bool(), random.bool())
+                    model.retain { x => x.id != id }
+                    model.push(m.clone())
+                    b.put(m)
+                }
+            }
+        }
+        let f = Filter { starred: random.bool(), awake_only: random.bool() }
+        let _ = f.here.insert(0)
+        let _ = f.here.insert(1)
+        let _ = f.binned.insert(2)
+        // Snoozing is an inbox idea; the starred list ignores it only when asked to.
+        let got: Vec<(str, i64, bool, bool)> = []
+        for e in b.list(f).entries { got.push((name(b.messages[e.newest.to_u64()]), e.date, e.unread, e.starred)) }
+        got.sort_by { x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) } }
+        assert got == plainly(model, asleep, f)
+        assert b.len() == model.len()
+        for m in model { assert b.find(m.id) is .Some(x) && x.thread == m.thread && x.date == m.date }
+    }
+}
+
+test "one person in a conversation makes all of it personal" {
+    provide { std.sys.Random.Fixed } {
+        let b = Mailbox.open()
+        b.put(letter(1, 0, "a", 1, 3, false, false))
+        b.put(letter(2, 0, "b", 2, 2, false, false))
+        let f = Filter { kind: .Some(0) }
+        let _ = f.here.insert(0)
+        assert b.list(f).entries.len() == 0 && b.list(f).unread == [0, 0, 1, 1, 0]
+        b.put(letter(3, 0, "a", 0, 0, true, false))
+        assert b.list(f).entries.len() == 1 && b.list(f).unread == [1, 0, 1, 0, 0]
+    }
+}

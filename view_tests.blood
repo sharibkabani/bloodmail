@@ -1,0 +1,837 @@
+namespace bloodmail.view
+
+/// Drives the real view and update functions with no window.
+priv fn step(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+}
+
+test "a button answers a screen reader's press" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        bloodmail.store.migrate()?
+        let s = bloodmail.app.State.new()
+        s.load()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let id = ui.key("root").child("setup-lay").child("setup").child("in").child("next")
+        assert w.rect_of(id) is .Some(_)
+        w.input_with(mut s, .Activate { id }, { s, mut v => draw(s, mut v) }, { mut s, move m, move c => s.update(move m, mut c); move c })
+        let .Setup(u) = s.sheet else { assert false; return }
+        assert u.error == "That does not look like an email address."
+    }
+}
+
+/// One account with two conversations, the newer one unread.
+priv fn small_box() -> bloodmail.app.State needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    bloodmail.store.migrate()?
+    let a = bloodmail.store.save_account(bloodmail.store.Account { email: "me@x.org", name: "Me", username: "me", imap_host: "h", smtp_host: "h" })?
+    let inbox = bloodmail.store.role_folder(a, "inbox")?
+    for i in 1..3u32 {
+        let m = bloodmail.mime.Mail { message_id: "m$i@x", subject: "Letter $i", date: i.to_i64(), from: bloodmail.mime.Addr { name: "Ada Byron", addr: "ada@x.org" }, to: [bloodmail.mime.Addr { name: "Me", addr: "me@x.org" }] }
+        if bloodmail.store.add(a, inbox, bloodmail.store.Arrival { uid: i, size: 9, seen: i == 1, flagged: false, mail: m.clone() })? is .Some(x) { bloodmail.store.save_body(x.id, m, "Hello $i")? }
+    }
+    let s = bloodmail.app.State.new()
+    s.load()?
+    s
+}
+
+/// Routes one input, then runs the messages it produced and the focus changes they asked for.
+priv fn send(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, i: ui.Input) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let got: Vec<bloodmail.app.Msg> = []
+    w.input_with(mut got, i, { _, mut v => draw(s, mut v) }, { mut g, move m, move c => g.push(move m); move c })
+    act(mut s, mut w, mut sh, move got)
+}
+
+priv fn act(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, move got: Vec<bloodmail.app.Msg>) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let c = ui.Cmds.new<bloodmail.app.Msg>()
+    for m in move got { s.update(move m, mut c) }
+    w.invalidate()
+    step(mut s, mut w, mut sh)
+    let focus = ui.Id.none()
+    let later: Vec<bloodmail.app.Msg> = []
+    c.drain { move e => match move e { .Focus { key } => focus = key, .Send(m) => later.push(move m), _ => {} } }
+    for m in move later { s.update(move m, mut c) }
+    c.drain { move e => if e is .Focus { key } { focus = key } }
+    w.invalidate()
+    step(mut s, mut w, mut sh)
+    if !focus.is_none() {
+        let none: Vec<bloodmail.app.Msg> = []
+        w.input_with(mut none, .Focus { id: focus }, { _, mut v => draw(s, mut v) }, { mut g, move m, move c => g.push(move m); move c })
+        step(mut s, mut w, mut sh)
+    }
+}
+
+priv fn press(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, c: str, mods: ui.Mods) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    send(mut s, mut w, mut sh, .Key { key: .Char(c.byte(0).to_u32()), mods })
+}
+
+test "keys act on the open message, whatever the keyboard calls plus" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let cmd = ui.Mods { cmd: true }
+        press(mut s, mut w, mut sh, "=", cmd)
+        press(mut s, mut w, mut sh, "+", ui.Mods { cmd: true, shift: true })
+        assert s.zoom == 120
+        press(mut s, mut w, mut sh, "-", cmd)
+        assert s.zoom == 110
+        press(mut s, mut w, mut sh, "0", cmd)
+        assert s.zoom == 100
+        s.effects.clear()
+        press(mut s, mut w, mut sh, "f", cmd)
+        press(mut s, mut w, mut sh, "p", cmd)
+        assert s.effects.any({ e => e is .InPage { js, .. } && js == "openFind()" }) && s.effects.any({ e => e is .Print })
+        press(mut s, mut w, mut sh, ",", cmd)
+        assert s.sheet is .Palette(_) && s.commands()[0].name == "Notifications"
+    }
+}
+
+/// What the page would say after typing this into the open message.
+priv fn wrote(s: bloodmail.app.State, html: str) -> bloodmail.app.Msg {
+    .Wrote(bloodmail.app.Written { id: match s.compose { .Some(c) => c.id, .None => 0 }, html: html.clone(), touched: true, empty: html.is_empty() })
+}
+priv fn asked(s: bloodmail.app.State, what: str) -> bool { s.effects.any({ e => e is .InPage { js, .. } && js == what }) }
+
+test "every key that opens something also puts the cursor in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let cmd = ui.Mods { cmd: true }
+        press(mut s, mut w, mut sh, "k", cmd)
+        assert w.eph.focus == bloodmail.app.palette_field()
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert s.sheet is .None
+        press(mut s, mut w, mut sh, "/", ui.Mods {})
+        assert w.eph.focus == bloodmail.app.search_field()
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        press(mut s, mut w, mut sh, "c", ui.Mods {})
+        assert w.eph.focus == bloodmail.app.compose_field("to")
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert asked(s, "ask('close')")
+        act(mut s, mut w, mut sh, [.Park])
+        press(mut s, mut w, mut sh, "r", ui.Mods {})
+        assert asked(s, "typeHere()")
+        assert s.compose is .Some(c) && c.to.value == "Ada Byron <ada@x.org>" && c.subject.value == "Re: Letter 2" && c.lead.contains("Ada Byron <ada@x.org> wrote:")
+        // With the cursor in the message, no field shows one too.
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(bloodmail.reader.told("here") ?? fail std.NotFound {}, mut c)
+        let cleared = false
+        c.drain { move e => if e is .Focus { key } { cleared = key.is_none() } }
+        assert cleared
+        // Sending waits for the page to hand over the last words.
+        send(mut s, mut w, mut sh, .Key { key: .Enter, mods: cmd })
+        assert s.compose is .Some(_) && asked(s, "ask('send')")
+        act(mut s, mut w, mut sh, [wrote(s, "<div>Yes</div>"), .Post(0)])
+        assert s.compose is .None
+        s.effects.clear()
+        press(mut s, mut w, mut sh, "z", ui.Mods {})
+        assert asked(s, "typeHere()") && s.compose is .Some(c) && c.html == "<div>Yes</div>"
+    }
+}
+
+test "single keys act on mail, and only when nothing is being written" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        assert s.len() == 2 && s.shown[0].subject == "Letter 2" && s.shown[0].unread && s.shown[0].who == "Ada Byron"
+        press(mut s, mut w, mut sh, "j", ui.Mods {})
+        assert s.sel == 1
+        press(mut s, mut w, mut sh, "e", ui.Mods {})
+        assert s.len() == 1 && s.sel == 0 && s.toast is .Some(_)
+        press(mut s, mut w, mut sh, "z", ui.Mods {})
+        assert s.len() == 2
+        press(mut s, mut w, mut sh, "r", ui.Mods {})
+        let before = s.len()
+        press(mut s, mut w, mut sh, "e", ui.Mods {})
+        press(mut s, mut w, mut sh, "#", ui.Mods { shift: true })
+        assert s.len() == before && s.compose is .Some(_)
+    }
+}
+
+test "sending needs a real address, then waits where undo can reach it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Compose, mut c)
+        s.update(.Post(0), mut c)
+        assert s.compose is .Some(x) && x.error == "Add someone to send this to."
+        s.update(.Field { slot: .To, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "bob@y.org, nonsense" } }, mut c)
+        s.update(.Post(0), mut c)
+        assert s.compose is .Some(x) && x.error == "“nonsense” is not a full email address."
+        s.update(.Field { slot: .To, change: ui.FieldChange { operation: .Backspace, selection: ui.FieldSelection { anchor: 9, caret: 19 } } }, mut c)
+        s.update(.Post(0), mut c)
+        assert s.compose is .None && s.toast is .Some(t) && t.ops.len() == 1
+        s.update(.Undo, mut c)
+        assert s.compose is .Some(x) && x.to.value == "bob@y.org"
+    }
+}
+
+test "a password field shows only dots yet edits the real text" {
+    let f = ui.TextField {}
+    let type_in = ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "pä✓w" }
+    let _ = f.apply_change(bloodmail.app.unmask(f, type_in))
+    assert f.value == "pä✓w"
+    let m = bloodmail.app.mask(f)
+    assert m.value == "••••" && m.selection.caret == 12
+    // Select the two middle dots and replace them.
+    let _ = f.apply_change(bloodmail.app.unmask(f, ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 3, caret: 9 }, text: "X" }))
+    assert f.value == "pXw" && bloodmail.app.mask(f).value == "•••"
+}
+
+priv fn at(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, from: (f32, f32), to: (f32, f32)) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    send(mut s, mut w, mut sh, .Move { x: from.0, y: from.1 })
+    send(mut s, mut w, mut sh, .Down { x: from.0, y: from.1 })
+    for i in 1..5u64 { let f = i.to_f32() / 4.0; send(mut s, mut w, mut sh, .Move { x: from.0 + (to.0 - from.0) * f, y: from.1 + (to.1 - from.1) * f }) }
+}
+
+test "a conversation dragged to a place in the sidebar goes there, and dropped on nothing stays" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let row = (400.0f32, bloodmail.app.HEAD_H + bloodmail.app.TABS_H + bloodmail.app.ROW_H * 1.5)
+        // Nowhere: over the reader.
+        at(mut s, mut w, mut sh, row, (900.0, 400.0))
+        assert s.drag is .Some(d) && d.live && d.spot is .None && s.sel == 1
+        send(mut s, mut w, mut sh, .Up { x: 900.0, y: 400.0 })
+        assert s.drag is .None && s.len() == 2
+        // Every spot drawn is the spot aimed at.
+        let all = s.spots()
+        let bin = all.find_index({ x => x.label == "Bin" }) ?? fail std.NotFound {}
+        let y = bloodmail.app.SIDE_Y + all[bin].y + 14.0
+        at(mut s, mut w, mut sh, row, (60.0, y))
+        assert s.drag is .Some(d) && d.spot == .Some(bin)
+        send(mut s, mut w, mut sh, .Up { x: 60.0, y })
+        assert s.len() == 1 && s.shown[0].subject == "Letter 2" && s.toast is .Some(t) && t.ops.len() == 1
+        press(mut s, mut w, mut sh, "z", ui.Mods {})
+        assert s.len() == 2
+        // A plain click only opens.
+        at(mut s, mut w, mut sh, row, row)
+        send(mut s, mut w, mut sh, .Up { x: row.0, y: row.1 })
+        assert s.len() == 2 && s.sel == 1 && s.items.len() == 1
+    }
+}
+
+test "dropping on a tab teaches where that sender belongs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let tab = (bloodmail.app.SIDE_W + 200.0, bloodmail.app.HEAD_H + 15.0)
+        at(mut s, mut w, mut sh, (400.0, bloodmail.app.HEAD_H + bloodmail.app.TABS_H + 20.0), tab)
+        assert s.drag is .Some(d) && d.tab == .Some(2)
+        send(mut s, mut w, mut sh, .Up { x: tab.0, y: tab.1 })
+        assert s.tab == 0 && s.len() == 0 && s.waiting == 0
+        press(mut s, mut w, mut sh, "3", ui.Mods {})
+        assert s.tab == 2 && s.len() == 2
+        press(mut s, mut w, mut sh, "6", ui.Mods {})
+        assert s.tab == -1 && s.len() == 2
+        // It holds for mail that has not arrived yet.
+        let inbox = bloodmail.store.role_folder(1, "inbox")?
+        let next = bloodmail.store.add(1, inbox, bloodmail.store.Arrival { uid: 9, size: 9, seen: false, flagged: false, mail: bloodmail.mime.Mail { message_id: "n@x", subject: "New", date: 9, from: bloodmail.mime.Addr { name: "Ada Byron", addr: "ada@x.org" } } })?
+        assert next is .Some(x) && bloodmail.store.some_messages([x.id])?[0].kind == 2
+    }
+}
+
+test "several conversations are chosen, archived and undone together" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        press(mut s, mut w, mut sh, "j", ui.Mods { shift: true })
+        assert s.picked.len() == 2 && s.sel == 1
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert s.picked.len() == 0
+        press(mut s, mut w, mut sh, "a", ui.Mods { cmd: true })
+        press(mut s, mut w, mut sh, "e", ui.Mods {})
+        assert s.len() == 0 && s.picked.len() == 0
+        press(mut s, mut w, mut sh, "z", ui.Mods {})
+        assert s.len() == 2
+    }
+}
+
+priv layer AnHourOn: std.sys.Clock {
+    fn now() -> u64 { 3_600_000_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 3_600_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "snoozed mail leaves the inbox, waits in its own place and comes back unread" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Move(1), mut c)
+        let later = bloodmail.store.now_ms() + 1
+        s.update(.Snooze(later), mut c)
+        assert s.len() == 1 && s.shown[0].subject == "Letter 2"
+        s.update(.Go(.Snoozed), mut c)
+        assert s.len() == 1 && s.shown[0].subject == "Letter 1" && !s.shown[0].unread
+        // Still asleep after a restart.
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.len() == 1
+        // Filing it ends the snooze, so it cannot come back from the archive.
+        s.update(.Do(.Archive), mut c)
+        assert s.len() == 0 && bloodmail.store.snoozes()?.len() == 0
+        s.update(.Undo, mut c)
+        s.update(.Go(.Role("inbox")), mut c)
+        s.update(.Move(-1), mut c)
+        s.update(.Snooze(1), mut c)
+        s.update(.Snooze(1), mut c)
+        assert s.len() == 0
+        // A clicked notification finds its conversation from anywhere.
+        s.update(.Go(.Role("sent")), mut c)
+        s.update(.Show("1 nothing here"), mut c)
+        assert s.place == .Role("sent")
+        provide { AnHourOn } {
+            s.update(.Tick, mut c)
+            let note = ""
+            for e in s.effects { if e is .Notify { thread, .. } { note = thread.clone() } }
+            s.update(.Show(note), mut c)
+            assert s.place == .Role("inbox") && s.reading && s.items.len() == 1
+        }
+        provide { AnHourOn } {
+            // Both sleepers were due by now.
+            assert s.len() == 2 && s.shown[1].unread && s.effects.any({ e => e is .Notify { .. } })
+        }
+    }
+}
+
+test "send later waits in drafts and is not hurried out when the app closes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Compose, mut c)
+        s.update(.Field { slot: .To, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "ad" } }, mut c)
+        assert s.suggest.len() == 1 && s.suggest[0].addr == "ada@x.org"
+        s.update(.Suggest(0), mut c)
+        assert s.compose is .Some(x) && x.to.value == "Ada Byron <ada@x.org>, "
+        s.update(.Post(bloodmail.store.now_ms() + 86_400_000), mut c)
+        assert s.compose is .None
+        bloodmail.store.hurry()?
+        assert bloodmail.store.leaving()? == 0
+        s.update(.Go(.Drafts), mut c)
+        assert s.len() == 1 && s.shown[0].when.starts_with("Sends ")
+    }
+}
+
+/// Where the thing a screen reader calls `name` is.
+priv fn place_of(w: ui.Scene<bloodmail.app.Msg>, name: str) -> Option<ui.Rect> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    for n in nodes {
+        let at = n.label_at.to_u64()
+        if n.w > 0.0 && std.text.from_utf8_lossy(bytes[at..at + n.label_len.to_u64()]).trim() == name {
+            // Places are told relative to the parent, so add up the way to the window.
+            let (x, y, up) = (n.x, n.y, n.parent)
+            for _i in 0..nodes.len() { if nodes.find({ p => p.id == up }) is .Some(p) { x += p.x; y += p.y; up = p.parent } else { break } }
+            return .Some(ui.Rect { x, y, w: n.w, h: n.h })
+        }
+    }
+    .None
+}
+
+priv fn click(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, name: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    let r = place_of(w, name) ?? fail std.NotFound {}
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for i in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { send(mut s, mut w, mut sh, i) }
+}
+
+/// A box holding one list message with its own page, an embedded picture and a remote one.
+priv fn news_box() -> bloodmail.app.State needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    bloodmail.store.migrate()?
+    let a = bloodmail.store.save_account(bloodmail.store.Account { email: "me@x.org", name: "Me", provider: "google", username: "me", imap_host: "h", smtp_host: "h" })?
+    let m = bloodmail.mime.Mail { message_id: "n@x", subject: "News", date: 5, list: true, unsubscribe: "<https://x.org/leave>", unsubscribe_post: "List-Unsubscribe=One-Click"
+        from: bloodmail.mime.Addr { name: "News", addr: "news@x.org" }, html: "<p>Hi</p><img src=\"cid:in@x\"><img src=\"https://x.org/a.png\">", inlines: [bloodmail.mime.Inline { cid: "in@x", data: [1, 2] }] }
+    let _ = sql"INSERT INTO folders(account_id, path, name, role) VALUES($a, 'Old', 'Old', '')".exec()?
+    if bloodmail.store.add(a, bloodmail.store.role_folder(a, "inbox")?, bloodmail.store.Arrival { uid: 1, size: 9, seen: true, flagged: false, mail: m.clone(), category: 0 })? is .Some(x) { bloodmail.store.save_body(x.id, m, "Hi")? }
+    let s = bloodmail.app.State.new()
+    s.load()?
+    s
+}
+
+test "the page gets the whole message, and what it says back is held to a short list" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = news_box()?
+        assert s.turned && s.reader_place() is .Some(p) && p.0 == bloodmail.app.SIDE_W + bloodmail.app.LIST_W + bloodmail.app.GRIP && p.1 == bloodmail.app.HEAD_H
+        let page = bloodmail.reader.page(s)?
+        assert page.contains("https://x.org/a.png") && page.contains("\"cid\":\"in@x\"") && page.contains("AQI=") && page.contains("\"pictures\":true")
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.AskPictures, mut c)
+        assert bloodmail.reader.page(s)?.contains("\"pictures\":false")
+        s.update(bloodmail.reader.told("pictures 0") ?? fail std.NotFound {}, mut c)
+        assert bloodmail.reader.page(s)?.contains("\"pictures\":true")
+        s.update(bloodmail.reader.told("open https://x.org/read") ?? fail std.NotFound {}, mut c)
+        assert s.effects.any({ e => e is .Open(url) && url == "https://x.org/read" })
+        // What the page reports is already decoded, so an address that looks like an entity stays as it is.
+        s.update(bloodmail.reader.told("open https://x.org/?a=1&reg=2") ?? fail std.NotFound {}, mut c)
+        assert s.effects.any({ e => e is .Open(url) && url == "https://x.org/?a=1&reg=2" })
+        for bad in ["open file:///etc/passwd", "open javascript:alert(1)", "open x-apple.systempreferences:x", "dock erase", "wrote {", ""] { assert bloodmail.reader.told(bad) is .None }
+        s.update(bloodmail.reader.told("send") ?? fail std.NotFound {}, mut c)
+        assert sql"SELECT count(*) FROM ops".scalar<i64>()? == 0
+        s.update(bloodmail.reader.told("save 9 9") ?? fail std.NotFound {}, mut c)
+        // In junk, pictures wait whatever the setting says.
+        s.update(.AskPictures, mut c)
+        s.update(.Do(.Junk), mut c)
+        s.update(.Go(.Role("junk")), mut c)
+        assert s.items.len() == 1 && bloodmail.reader.page(s)?.contains("\"pictures\":false")
+    }
+}
+
+test "every button made of words can be pressed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = news_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        click(mut s, mut w, mut sh, "Unsubscribe")?
+        assert s.effects.any({ e => e is .Leave { url, .. } && url == "https://x.org/leave" })
+        press(mut s, mut w, mut sh, "e", ui.Mods {})
+        assert s.len() == 0
+        click(mut s, mut w, mut sh, "Undo")?
+        assert s.len() == 1
+        click(mut s, mut w, mut sh, "Add account")?
+        assert s.sheet is .Setup(_)
+        click(mut s, mut w, mut sh, "Gmail")?
+        assert s.sheet is .Setup(u) && u.email.value == "@gmail.com" && u.email.selection.caret == 0
+        send(mut s, mut w, mut sh, .Commit { text: "ada" })
+        assert s.sheet is .Setup(u) && u.email.value == "ada@gmail.com"
+        s.hear(.Found(bloodmail.setup.known("ada@gmail.com") ?? fail std.NotFound {}))?
+        act(mut s, mut w, mut sh, [.Begin])
+        assert w.eph.focus == bloodmail.app.setup_field("password")
+        click(mut s, mut w, mut sh, "Make one at Google ↗")?
+        assert s.effects.any({ e => e is .Open(url) && url == "https://myaccount.google.com/apppasswords" })
+        click(mut s, mut w, mut sh, "Use another address")?
+        assert s.sheet is .Setup(u) && u.step == .Email
+    }
+}
+
+/// How many things are drawn away from where they belong, or still fading after they left.
+priv fn moving(w: ui.Scene<bloodmail.app.Msg>) -> u64 {
+    let p = w.slab.shown
+    let n = p.alpha.len() - p.exiting_from.to_u64()
+    for i in 0..p.exiting_from.to_u64() { if std.f32.abs(p.presented[i].y - p.laid[i].y) > 1.0 { n += 1 } }
+    n
+}
+
+test "the list scrolls under the wheel, from any row" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = small_box()?
+        let inbox = bloodmail.store.role_folder(1, "inbox")?
+        for i in 10..60u32 {
+            let m = bloodmail.mime.Mail { message_id: "w$i@x", subject: "Row $i", date: i.to_i64(), from: bloodmail.mime.Addr { name: "Ada Byron", addr: "ada@x.org" } }
+            let _ = bloodmail.store.add(1, inbox, bloodmail.store.Arrival { uid: i, size: 9, seen: true, flagged: false, mail: m })?
+        }
+        let s = bloodmail.app.State.new()
+        s.load()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(512, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        // Archiving makes the rows below glide up; scrolling must leave nothing gliding or fading.
+        for y in [120.0f32, 400.0, 700.0] {
+            let before = s.top
+            send(mut s, mut w, mut sh, .Move { x: 400.0, y })
+            send(mut s, mut w, mut sh, .Wheel { x: 400.0, y, dy: 90.0 })
+            assert s.top == before + 90.0 && moving(w) == 0
+        }
+        send(mut s, mut w, mut sh, .Key { key: .Home })
+        send(mut s, mut w, mut sh, .Wheel { x: 400.0, y: 400.0, dy: -9_999.0 })
+        assert s.top == 0.0 && moving(w) == 0
+        press(mut s, mut w, mut sh, "e", ui.Mods {})
+        assert moving(w) > 0
+        send(mut s, mut w, mut sh, .Wheel { x: 400.0, y: 400.0, dy: 270.0 })
+        assert s.shown_from > 0
+        // What scrolled away under the header does not catch clicks meant for it.
+        click(mut s, mut w, mut sh, "All")?
+        assert s.tab == -1
+        send(mut s, mut w, mut sh, .Wheel { x: 400.0, y: 400.0, dy: 99_999.0 })
+        assert s.shown[s.shown.len() - 1].subject == "Letter 1"
+    }
+}
+
+test "scrolling to the end asks for older mail once, not once per turn of the wheel" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = small_box()?
+        let _ = sql"UPDATE folders SET low_uid = 500".exec()?
+        let s = bloodmail.app.State.new()
+        s.load()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        let older = 0u64
+        for _i in 0..200u64 { s.update(.Scroll(90.0), mut c); s.update(.Move(1), mut c) }
+        for e in s.effects { if e is .Tell { cmd: .Older(_), .. } { older += 1 } }
+        assert older == 1
+        // The answer, or a lost connection, allows the next.
+        s.effects = []
+        s.hear(.Folders)?
+        s.update(.Scroll(90.0), mut c)
+        s.update(.Scroll(90.0), mut c)
+        s.hear(.Status { account: 1, state: .Offline, text: "" })?
+        s.update(.Scroll(90.0), mut c)
+        older = 0
+        for e in s.effects { if e is .Tell { cmd: .Older(_), .. } { older += 1 } }
+        assert older == 2
+        // Text missing from what is on screen is asked for once.
+        let _ = sql"UPDATE messages SET state = 0".exec()?
+        s.hear(.Rows([1, 2]))?
+        s.effects = []
+        s.update(.Tick, mut c)
+        s.update(.Tick, mut c)
+        let asked = 0u64
+        for e in s.effects { if e is .Tell { cmd: .Bodies(ids), .. } { asked += ids.len() } }
+        assert asked == 2
+    }
+}
+
+test "both dividers can be dragged, stop where a pane would get too small, and are remembered" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let edge = bloodmail.app.SIDE_W + bloodmail.app.LIST_W
+        send(mut s, mut w, mut sh, .Move { x: edge + 1.0, y: 400.0 })
+        assert s.held() == .Some(.List)
+        at(mut s, mut w, mut sh, (edge + 1.0, 400.0), (edge + 61.0, 420.0))
+        send(mut s, mut w, mut sh, .Up { x: edge + 61.0, y: 420.0 })
+        assert s.list_w() == bloodmail.app.LIST_W + 60.0 && s.reader_place() is .Some(p) && p.0 == edge + 60.0 + bloodmail.app.GRIP
+        // Far too wide stops with room to read, and answers at once on the way back.
+        at(mut s, mut w, mut sh, (edge + 61.0, 400.0), (1170.0, 400.0))
+        assert s.w - s.side() - s.list_w() == 340.0
+        send(mut s, mut w, mut sh, .Move { x: 700.0, y: 400.0 })
+        send(mut s, mut w, mut sh, .Up { x: 700.0, y: 400.0 })
+        assert s.list_w() < 500.0
+        // The sidebar, past its smallest.
+        let side = s.side()
+        at(mut s, mut w, mut sh, (side - 1.0, 500.0), (20.0, 500.0))
+        send(mut s, mut w, mut sh, .Up { x: 20.0, y: 500.0 })
+        assert s.side() == 160.0 && s.split is .None
+        // Rows and tabs are still where they are drawn.
+        click(mut s, mut w, mut sh, "All")?
+        assert s.tab == -1
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.side() == 160.0 && std.f32.abs(again.list_w() - s.list_w()) < 1.0
+        // A small window squeezes them without forgetting what was chosen.
+        again.w = 870.0
+        assert again.side() + again.list_w() + 340.0 <= 870.0
+        again.w = 1180.0
+        assert std.f32.abs(again.list_w() - s.list_w()) < 1.0
+        s.update(.Even(.Side), mut ui.Cmds.new<bloodmail.app.Msg>())
+        assert s.side() == bloodmail.app.SIDE_W
+    }
+}
+
+test "suggested addresses float over the fields and move nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        press(mut s, mut w, mut sh, "c", ui.Mods {})
+        let subject = w.rect_of(bloodmail.app.compose_field("subject"))
+        send(mut s, mut w, mut sh, .Commit { text: "ad" })
+        assert s.suggest.len() == 1 && subject is .Some(_) && w.rect_of(bloodmail.app.compose_field("subject")) == subject
+        click(mut s, mut w, mut sh, "Ada Byron ada@x.org")?
+        assert s.compose is .Some(c) && c.to.value == "Ada Byron <ada@x.org>, " && s.suggest.len() == 0
+    }
+}
+
+/// Presses the other mouse button at a point.
+priv fn right_click(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell, x: f32, y: f32) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let got: Vec<bloodmail.app.Msg> = []
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut w, .Down { x, y }, 77, ui.engine.InputMeta { button: ui.Button.Right, time_ns: 123 })
+    let pump = first
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(s, mut w.draft); pump = drv.after_draw(mut w) }
+            .On { msg } => { got.push(move msg); let sink = ui.dispatch_prepare(mut w); ui.dispatch_commit(mut w, move sink); pump = .Draw }
+        }
+    }
+    done = true
+    let c = ui.Cmds.new<bloodmail.app.Msg>()
+    for m in move got { s.update(move m, mut c) }
+    w.invalidate()
+    step(mut s, mut w, mut sh)
+}
+
+test "labels are made, renamed and, only when told twice, deleted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = news_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let line = place_of(w, "Old") ?? fail std.NotFound {}
+        right_click(mut s, mut w, mut sh, line.x + 20.0, line.y + 8.0)
+        click(mut s, mut w, mut sh, "Rename label")?
+        assert s.context is .None && s.sheet is .Palette(p) && p.query.value == "Old"
+        send(mut s, mut w, mut sh, .Commit { text: "er ✔" })
+        assert s.sheet is .Palette(p) && p.query.value == "Older ✔"
+        send(mut s, mut w, mut sh, .Key { key: .Enter })
+        assert s.effects.any({ e => e is .Tell { cmd: .RenameFolder { name, .. }, .. } && name == "Older ✔" })
+        s.effects = []
+        right_click(mut s, mut w, mut sh, line.x + 20.0, line.y + 8.0)
+        click(mut s, mut w, mut sh, "Delete label")?
+        // Return alone keeps it.
+        send(mut s, mut w, mut sh, .Key { key: .Enter })
+        assert !s.effects.any({ e => e is .Tell { cmd: .RemoveFolder(_), .. } })
+        // Choosing it does.
+        right_click(mut s, mut w, mut sh, line.x + 20.0, line.y + 8.0)
+        click(mut s, mut w, mut sh, "Delete label")?
+        send(mut s, mut w, mut sh, .Key { key: .Down })
+        send(mut s, mut w, mut sh, .Key { key: .Enter })
+        let sent = s.effects.any({ e => e is .Tell { cmd: .RemoveFolder(_), .. } })
+        assert sent
+        // A conversation has its own menu, and the click picks that conversation.
+        right_click(mut s, mut w, mut sh, 400.0, bloodmail.app.HEAD_H + bloodmail.app.TABS_H + 20.0)
+        assert s.context is .Some(m) && m.items.any({ i => i.name == "Snooze" })
+        click(mut s, mut w, mut sh, "Archive E")?
+        assert s.len() == 0 && s.context is .None
+    }
+}
+
+test "a mail address opens a message here, whoever asks" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(bloodmail.reader.told("open mailto:bob%2Bx@y.org?subject=Hi%20there&body=One%0D%0ATwo&cc=eve@y.org") ?? fail std.NotFound {}, mut c)
+        let .Some(d) = s.compose else { assert false; return }
+        assert d.to.value == "bob+x@y.org" && d.subject.value == "Hi there" && d.start.contains("One<br>") && d.start.contains("Two") && d.cc.value == "eve@y.org"
+        assert !s.effects.any({ e => e is .Open(_) })
+        s.update(.Link("https://x.org"), mut c)
+        assert s.effects.any({ e => e is .Open(_) })
+    }
+}
+
+test "everything listed is marked read at once, and undone at once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = news_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Do(.Unread), mut c)
+        assert s.waiting == 1
+        s.update(.ReadAll, mut c)
+        assert s.waiting == 0 && !s.shown[0].unread && s.toast is .Some(t) && t.ops.len() == 1
+        s.update(.Undo, mut c)
+        assert s.waiting == 1 && s.shown[0].unread
+        // From the sidebar it goes there first, so what is marked is what is shown.
+        s.update(.Go(.Starred), mut c)
+        s.update(.ReadIn(.Role("inbox")), mut c)
+        assert s.place == .Role("inbox") && s.waiting == 0
+    }
+}
+
+test "emptying asks first, and only ever the bin or junk" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Do(.Trash), mut c)
+        let bin = (s.folders.find({ f => f.role == "trash" }) ?? fail std.NotFound {}).id
+        let inbox = (s.folders.find({ f => f.role == "inbox" }) ?? fail std.NotFound {}).id
+        s.update(.EmptyOut(inbox), mut c)
+        assert s.mail.len() == 2
+        s.update(.Choose(.Empty(bin)), mut c)
+        assert s.commands().len() == 2 && s.commands()[0].msg is .Unpop
+        s.update(.EmptyOut(bin), mut c)
+        assert s.mail.len() == 1 && s.len() == 1
+        // What had not reached the bin on the server is removed where it still is.
+        let kinds: Vec<str> = []
+        for q in sql"SELECT id, payload, run_at, attempts FROM ops ORDER BY id".query_as<bloodmail.store.Queued>()? { kinds.push((std.json.decode<bloodmail.store.Op>(q.payload.clone()) ?? bloodmail.store.Op { kind: "" }).kind.clone()) }
+        assert kinds.contains("erase")
+    }
+}
+
+test "being told notifications are off happens once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(bloodmail.reader.told("mac 010") ?? fail std.NotFound {}, mut c)
+        assert s.mail_links && !s.at_login && !s.notify && s.toast is .Some(_)
+        s.toast = .None
+        s.update(bloodmail.reader.told("mac 010") ?? fail std.NotFound {}, mut c)
+        assert s.toast is .None
+        s.update(.Choose(.Settings), mut c)
+        assert s.commands().any({ x => x.name == "Notifications" && x.hint == "Off" })
+    }
+}
+
+test "signing in again keeps the servers that worked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.accounts[0].provider = "other"
+        s.accounts[0].imap_host = "mail.typed.example"
+        let a = s.accounts[0].clone()
+        s.update(.SignInAgain(a.id), mut c)
+        let guess = a.clone()
+        guess.imap_host = "imap.guess.example"
+        s.hear(.Found(bloodmail.setup.Plan { account: guess, sure: false }))?
+        assert s.sheet is .Setup(u) && u.step == .Password && u.imap.value.starts_with("mail.typed.example:")
+    }
+}
+
+test "undo puts you back on the message it restored" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        let first = s.shown[0].subject.clone()
+        s.update(.Do(.Archive), mut c)
+        assert s.current() is .Some(r) && r.subject != first
+        s.update(.Undo, mut c)
+        assert s.current() is .Some(r) && r.subject == first
+        s.update(.Snooze(bloodmail.store.now_ms() + 1), mut c)
+        assert s.len() == 1
+        s.update(.Undo, mut c)
+        assert s.len() == 2 && bloodmail.store.snoozes()?.len() == 0 && s.current() is .Some(r) && r.subject == first
+        s.update(.Do(.Trash), mut c)
+        assert s.len() == 1 && !s.shown.any({ r => r.subject == first })
+    }
+}
+
+test "leaving search stays on the message you opened" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Search, mut c)
+        s.update(.Field { slot: .Query, change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "letter" } }, mut c)
+        s.update(.Move(1), mut c)
+        assert s.place == .Found && s.current() is .Some(r) && r.subject == "Letter 1"
+        s.update(.Back, mut c)
+        assert s.place == .Role("inbox") && s.current() is .Some(r) && r.subject == "Letter 1"
+    }
+}
+
+@derive(sql.Row) priv struct Queued { payload: str, raw: Vec<u8> }
+
+test "Bcc gets the message and nobody else can tell" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Compose, mut c)
+        for x in [(bloodmail.app.Slot.To, "bob@y.org"), (bloodmail.app.Slot.Bcc, "Eve <eve@y.org>")] { s.update(.Field { slot: x.0, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: x.1.clone() } }, mut c) }
+        // One picture is still in the text, the other was deleted again.
+        let id = (s.compose.clone() ?? fail std.NotFound {}).id
+        for cid in ["kept@x", "gone@x"] { s.update(.Picture(bloodmail.app.Pasted { id, cid: cid.clone(), mime: "image/png", data: "iVBORw0KGgo=" }), mut c) }
+        s.update(wrote(s, "<div>Some <b>bold</b> words <img src=\"cid:kept@x\"></div>"), mut c)
+        s.update(.Post(0), mut c)
+        let q = sql"SELECT payload, raw FROM ops".query_one<Queued>()?
+        let raw = std.text.from_utf8_lossy(q.raw.view_of())
+        assert (std.json.decode<bloodmail.store.Op>(q.payload.clone())?).rcpt == ["bob@y.org", "eve@y.org"]
+        assert !raw.contains("eve") && !raw.contains("Bcc") && raw.contains("Content-ID: <kept@x>") && !raw.contains("gone@x")
+        let m = bloodmail.mime.parse(q.raw.view_of())
+        assert m.text.trim() == "Some bold words" && m.html.contains("<b>bold</b>") && m.attachments.len() == 0
+        // Back in the draft, the address is where it was.
+        s.update(.Undo, mut c)
+        assert s.compose is .Some(d) && d.bcc.value == "Eve <eve@y.org>" && d.show_cc
+    }
+}
+
+test "after a choice the keyboard is back in the message" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Reply(false), mut c)
+        for out in [bloodmail.app.Msg.Close, bloodmail.app.Msg.Run] {
+            s.update(.Choose(.Later), mut c)
+            s.effects.clear()
+            s.update(out.clone(), mut c)
+            assert s.sheet is .None && asked(s, "typeHere()")
+        }
+    }
+}
+
+test "closing keeps what was written and nothing else" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        // An untouched reply leaves no draft, even though it has an address and a subject.
+        s.update(.Reply(false), mut c)
+        s.update(.Wrote(bloodmail.app.Written { id: (s.compose.clone() ?? fail std.NotFound {}).id, html: "<div>quoted</div>", empty: true }), mut c)
+        s.update(.Close, mut c)
+        assert asked(s, "ask('close')")
+        s.update(.Park, mut c)
+        assert s.compose is .None && sql"SELECT count(*) FROM drafts".scalar<i64>()? == 0
+        // A touched one stays, with words that arrive just after it closed.
+        s.update(.Reply(false), mut c)
+        let late = wrote(s, "<div>last words</div>")
+        s.update(wrote(s, "<div>last</div>"), mut c)
+        s.update(.Park, mut c)
+        s.update(move late, mut c)
+        s.update(.Go(.Drafts), mut c)
+        assert s.compose is .None && s.drafts.len() == 1
+        s.update(.Enter, mut c)
+        assert s.compose is .Some(d) && d.html == "<div>last words</div>" && d.to.value.contains("ada@x.org")
+        // Picking a message puts the draft away and shows it.
+        s.update(.Go(.Role("inbox")), mut c)
+        s.update(.Press { row: 0, x: 300.0, y: 150.0, mods: ui.Mods {} }, mut c)
+        assert s.compose is .None && s.items.len() == 1
+    }
+}
+
+test "a signature is written like a message and kept per account" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        let a = s.accounts[0].id
+        s.update(.Choose(.Settings), mut c)
+        assert s.commands().any({ x => x.name == "Signature" })
+        s.update(.Signature(a), mut c)
+        s.update(wrote(s, "<div>Ada, <i>Analyst</i></div>"), mut c)
+        s.update(.Park, mut c)
+        assert sql"SELECT count(*) FROM drafts".scalar<i64>()? == 0
+        s.update(.Compose, mut c)
+        assert bloodmail.reader.page(s)?.contains("Ada, <i>Analyst</i>")
+        s.update(.Park, mut c)
+        // Emptied, it is gone.
+        s.update(.Signature(a), mut c)
+        s.update(wrote(s, ""), mut c)
+        s.update(.Park, mut c)
+        assert bloodmail.store.setting("sign.$a")?.is_empty()
+    }
+}
+
+test "a dropped file starts a message or joins the open one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(bloodmail.reader.told("file /Users/me/a b.pdf") ?? fail std.NotFound {}, mut c)
+        let id = (s.compose.clone() ?? fail std.NotFound {}).id
+        assert s.effects.any({ e => e is .AttachFiles { draft, paths } && draft == id && paths == ["/Users/me/a b.pdf"] })
+        s.update(.Dropped("/Users/me/c.pdf"), mut c)
+        assert s.compose is .Some(d) && d.id == id
+    }
+}
+
+test "a notification says who, what about, and how it starts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let id = s.mail.messages[1].id
+        let a = s.accounts[0].id
+        s.effects.clear()
+        s.hear(.Fresh { account: a, messages: [id] })?
+        assert s.effects.any({ e => e is .Notify { title, subtitle, body, thread } && title == "Ada Byron" && subtitle == "Letter 2" && body == "Hello 2" && thread.starts_with("$a ") })
+        // Before its words are here, the subject stands alone.
+        let _ = sql"UPDATE messages SET preview = '' WHERE id = $id".exec()?
+        s.effects.clear()
+        s.hear(.Fresh { account: a, messages: [id] })?
+        assert s.effects.any({ e => e is .Notify { subtitle, body, .. } && subtitle.is_empty() && body == "Letter 2" })
+        // Coming to the window asks for new mail without going through everything again.
+        s.effects.clear()
+        s.focused = false
+        s.update(.Window(ui.WindowInfo { w: 1180.0, h: 760.0, focused: true, ..ui.WindowInfo {} }), mut ui.Cmds.new<bloodmail.app.Msg>())
+        assert s.effects.any({ e => e is .Tell { cmd, .. } && cmd is .Glance }) && !s.effects.any({ e => e is .Tell { cmd, .. } && cmd is .Refresh })
+    }
+}

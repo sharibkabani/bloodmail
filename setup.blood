@@ -1,0 +1,221 @@
+/// Works out how to reach a mailbox from its address, and signs in through the browser when asked.
+namespace bloodmail.setup
+
+pub struct Plan {
+    pub account: bloodmail.store.Account
+    /// Sign-in through the browser is possible.
+    pub oauth: bool = false
+    /// A password (often an "app password") is accepted.
+    pub password: bool = true
+    /// What to tell someone about to type a password.
+    pub hint: str = ""
+    /// Where to make that password.
+    pub link: str = ""
+    /// False when the servers are only a guess for the user to correct.
+    pub sure: bool = true
+}
+
+priv fn servers(email: str, provider: str, imap: str, imap_port: u16, smtp: str, smtp_port: u16) -> bloodmail.store.Account {
+    bloodmail.store.Account {
+        email: email.clone(), username: email.clone(), provider: provider.clone()
+        imap_host: imap.clone(), imap_port, imap_tls: if imap_port == 143 { "starttls" } else { "tls" }
+        smtp_host: smtp.clone(), smtp_port, smtp_tls: if smtp_port == 465 { "tls" } else { "starttls" }
+    }
+}
+
+priv fn google(email: str) -> Plan {
+    Plan { account: servers(email, "google", "imap.gmail.com", 993, "smtp.gmail.com", 465), oauth: true
+        hint: "Google wants an app password here, not your usual one. It takes a minute to make, and 2-Step Verification has to be on.", link: "https://myaccount.google.com/apppasswords" }
+}
+
+priv fn microsoft(email: str, personal: bool) -> Plan {
+    let smtp = if personal { "smtp-mail.outlook.com" } else { "smtp.office365.com" }
+    Plan { account: servers(email, "microsoft", "outlook.office365.com", 993, smtp, 587), oauth: true, password: false }
+}
+
+/// Providers whose settings never change, so no lookup is needed.
+pub fn known(email: str) -> Option<Plan> {
+    let domain = std.text.ascii_lower_str((email.split("@").get(1) ?? "").trim())
+    match domain {
+        "gmail.com" | "googlemail.com" => .Some(google(email))
+        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "passport.com" => .Some(microsoft(email, true))
+        "icloud.com" | "me.com" | "mac.com" => .Some(Plan { account: servers(email, "other", "imap.mail.me.com", 993, "smtp.mail.me.com", 587)
+            hint: "iCloud wants an app-specific password. You make it under Sign-In and Security.", link: "https://account.apple.com/account/manage" })
+        "yahoo.com" | "ymail.com" | "rocketmail.com" => .Some(Plan { account: servers(email, "other", "imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465)
+            hint: "Yahoo wants an app password. You make it under Security.", link: "https://login.yahoo.com/account/security" })
+        "aol.com" => .Some(Plan { account: servers(email, "other", "imap.aol.com", 993, "smtp.aol.com", 465), hint: "AOL wants an app password. You make it under Security.", link: "https://login.aol.com/account/security" })
+        "fastmail.com" | "fastmail.fm" => .Some(Plan { account: servers(email, "other", "imap.fastmail.com", 993, "smtp.fastmail.com", 465)
+            hint: "Fastmail wants an app password. You make it under Privacy and Security.", link: "https://app.fastmail.com/settings/security" })
+        "zoho.com" | "zohomail.com" => .Some(Plan { account: servers(email, "other", "imap.zoho.com", 993, "smtp.zoho.com", 465) })
+        "gmx.com" | "gmx.us" => .Some(Plan { account: servers(email, "other", "imap.gmx.com", 993, "mail.gmx.com", 465), hint: "Turn on IMAP access in GMX settings first" })
+        "gmx.de" | "gmx.net" | "gmx.at" | "gmx.ch" => .Some(Plan { account: servers(email, "other", "imap.gmx.net", 993, "mail.gmx.net", 465), hint: "Turn on IMAP access in GMX settings first" })
+        "web.de" => .Some(Plan { account: servers(email, "other", "imap.web.de", 993, "smtp.web.de", 587), hint: "Turn on IMAP access in WEB.DE settings first" })
+        _ => .None
+    }
+}
+
+priv fn fetch(url: str) -> str needs { bloodmail.net.Web } { let got = bloodmail.net.Web.ask(url, "", 4_000); if got.0 == 200 { got.1 } else { "" } }
+
+/// The text between the first `<tag>` and `</tag>` of a small, flat document.
+priv fn inner(xml: str, tag: str) -> str {
+    let from = xml.find("<$tag>") ?? return ""
+    let start = from + tag.len() + 2
+    let end = xml.find_from("</$tag>", start) ?? return ""
+    html.decode_entities(xml[start..end].clone()).trim()
+}
+
+priv fn section(xml: str, open: str, close: str) -> str {
+    let from = xml.find(open) ?? return ""
+    let end = xml.find_from(close, from) ?? return ""
+    xml[from..end].clone()
+}
+
+/// Reads the autoconfig format mail providers publish. Unencrypted servers are never accepted.
+pub fn read_autoconfig(xml: str, email: str) -> Option<Plan> {
+    let i = section(xml, "<incomingServer type=\"imap\"", "</incomingServer>")
+    let o = section(xml, "<outgoingServer type=\"smtp\"", "</outgoingServer>")
+    let (ih, oh) = (inner(i, "hostname"), inner(o, "hostname"))
+    if !is_host(ih) || !is_host(oh) { return .None }
+    let (it, ot) = (security(inner(i, "socketType")), security(inner(o, "socketType")))
+    if it.is_empty() || ot.is_empty() { return .None }
+    let local = email.split("@").get(0) ?? ""
+    let domain = email.split("@").get(1) ?? ""
+    let user = inner(i, "username").replace("%EMAILADDRESS%", email).replace("%EMAILLOCALPART%", local).replace("%EMAILDOMAIN%", domain)
+    .Some(Plan { account: bloodmail.store.Account {
+        email: email.clone(), username: if user.is_empty() { email.clone() } else { user }
+        imap_host: ih, imap_port: port(inner(i, "port"), 993), imap_tls: it
+        smtp_host: oh, smtp_port: port(inner(o, "port"), 465), smtp_tls: ot
+    } })
+}
+
+priv fn security(s: str) -> str { match s { "SSL" => "tls", "STARTTLS" => "starttls", _ => "" } }
+priv fn port(s: str, other: u16) -> u16 { let n = std.text.parse_u64(s) ?? 0; if n > 0 && n < 65536 { n.to_u16() } else { other } }
+
+pub fn is_host(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    for i in 0..s.len() { let c = std.text.ascii_lower(s.byte(i)); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') { return false } }
+    true
+}
+
+/// Finds a mailbox's servers. Only the domain is ever sent anywhere, never the full address.
+pub fn discover(email: str) -> Plan needs { bloodmail.net.Web, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    if known(email) is .Some(p) { return p }
+    let domain = std.text.ascii_lower_str((email.split("@").get(1) ?? "").trim())
+    // Company domains are usually Google Workspace or Microsoft 365, which the mail records reveal.
+    let q = ""
+    std.enc.push_percent(mut q, domain, .Component)
+    let mx = std.text.ascii_lower_str(fetch("https://cloudflare-dns.com/dns-query?name=$q&type=MX"))
+    if mx.contains("google.com") || mx.contains("googlemail.com") { return google(email) }
+    if mx.contains("protection.outlook.com") || mx.contains("mx.microsoft") { return microsoft(email, false) }
+    for url in ["https://autoconfig.thunderbird.net/v1.1/$q", "https://autoconfig.$domain/mail/config-v1.1.xml", "https://$domain/.well-known/autoconfig/mail/config-v1.1.xml"] {
+        // Past this, asking the person is quicker than asking the network.
+        if std.sys.Clock.now() - began > 6_000_000_000 { break }
+        if read_autoconfig(fetch(url), email) is .Some(p) { return p }
+    }
+    Plan { account: servers(email, "other", "imap.$domain", 993, "smtp.$domain", 465), sure: false }
+}
+
+// ---------------------------------------------------------------- browser sign-in
+
+/// The app's own registration with a provider. Neither value is a secret in a desktop app.
+@derive(Eq)
+pub struct Client { pub id: str = "", pub secret: str = "" }
+
+@derive(std.Json)
+priv struct Grant { access_token: str = "", refresh_token: str = "", expires_in: i64 = 0, error: str = "" }
+
+pub struct Tokens { pub access: str, pub refresh: str, pub seconds: i64 }
+
+priv fn endpoints(provider: str) -> (str, str, str) {
+    if provider == "google" { ("https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://mail.google.com/") }
+    else { ("https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access") }
+}
+
+priv fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if p.1.is_empty() { continue }
+        if !out.is_empty() { out.push("&") }
+        std.url.push_query(mut out, p.0, p.1)
+    }
+    out
+}
+
+priv fn exchange(url: str, body: str) -> Tokens needs { bloodmail.net.Web } fails { bloodmail.net.Error } {
+    let (status, said) = bloodmail.net.Web.ask(url, body, 20_000)
+    if status == 0 { fail bloodmail.net.offline("Could not reach the sign-in service.") }
+    let g = std.json.decode<Grant>(said) ?? Grant {}
+    if g.access_token.is_empty() {
+        if status >= 500 { fail bloodmail.net.offline("The sign-in service is having trouble. Try again shortly.") }
+        fail bloodmail.net.Error { fault: .Auth, text: if g.error == "invalid_grant" { "Your sign-in has expired. Sign in again." } else { "The sign-in service refused: ${if g.error.is_empty() { "no reason given" } else { g.error.clone() }}." } }
+    }
+    Tokens { access: g.access_token, refresh: g.refresh_token, seconds: std.num.max(g.expires_in, 60) }
+}
+
+/// Trades the long-lived token for a fresh access token.
+pub fn renew(provider: str, c: Client, refresh: str) -> Tokens needs { bloodmail.net.Web } fails { bloodmail.net.Error } {
+    let (_, token_url, _) = endpoints(provider)
+    exchange(token_url, form([("grant_type", "refresh_token"), ("client_id", c.id.clone()), ("client_secret", c.secret.clone()), ("refresh_token", refresh.clone())]))?
+}
+
+const DONE_PAGE: str = "<!doctype html><meta charset=utf-8><title>Bloodmail</title><body style=\"font:16px system-ui;background:#0b0b0c;color:#ededee;display:grid;place-items:center;height:90vh\"><p>You're signed in. You can close this tab.</p>"
+
+priv fn random_word() -> str needs { std.sys.Random } fails { bloodmail.net.Error } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail bloodmail.net.offline("No secure random numbers are available.") }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+/// Opens the provider's page (through `show`) and waits for it to send the browser back to this
+/// device (RFC 8252, with PKCE). `cancelled` is polled so the wait can be abandoned.
+pub fn sign_in(provider: str, c: Client, email: str, show: str -> (), cancelled: () -> bool) -> Tokens
+    needs { bloodmail.net.Web, std.sys.Net, std.sys.Clock, std.sys.Random } fails { bloodmail.net.Error } {
+    let (auth_url, token_url, scope) = endpoints(provider)
+    let verifier = random_word()?
+    let state = random_word()?
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier).view_of()), .UrlNoPad)
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => fail bloodmail.net.offline("Could not listen for the browser's answer.") }
+    defer std.sys.Net.close_quiet(move listener)
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => fail bloodmail.net.offline("Could not listen for the browser's answer.") }
+    let at = std.sys.Net.local_port(listener) ?? 0
+    // Microsoft registers "localhost" and ignores the port; Google wants the address itself.
+    let back = if provider == "google" { "http://127.0.0.1:$at" } else { "http://localhost:$at" }
+    show("$auth_url?${form([("response_type", "code"), ("client_id", c.id.clone()), ("redirect_uri", back.clone()), ("scope", scope.clone()), ("state", state.clone()), ("code_challenge", challenge), ("code_challenge_method", "S256"), ("login_hint", email.clone()), ("access_type", if provider == "google" { "offline" } else { "" }), ("prompt", if provider == "google" { "consent" } else { "" })])}")
+    let until = std.sys.Clock.now() + 300_000_000_000
+    loop {
+        if cancelled() { fail bloodmail.net.refused("Sign-in was cancelled.") }
+        if std.sys.Clock.now() > until { fail bloodmail.net.refused("Sign-in timed out. Try again.") }
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move got {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(120))
+            .Ok(fd) => {
+                let query = serve_once(fd)
+                std.sys.Net.close_quiet(move fd)
+                // Anything on this machine can knock here, so only our own state counts.
+                if (std.url.query_param(query, "state") ?? "") != state { continue }
+                let code = std.url.query_param(query, "code") ?? ""
+                if code.is_empty() { fail bloodmail.net.refused("The sign-in page reported: ${std.url.query_param(query, "error") ?? "no code"}.") }
+                let t = exchange(token_url, form([("grant_type", "authorization_code"), ("client_id", c.id.clone()), ("client_secret", c.secret.clone()), ("code", code), ("redirect_uri", back.clone()), ("code_verifier", verifier.clone())]))?
+                if t.refresh.is_empty() { fail bloodmail.net.refused("The provider did not grant lasting access. Try again and approve every permission.") }
+                return t
+            }
+        }
+    }
+}
+
+/// Reads one browser request, answers it, and returns the query of its first line.
+priv fn serve_once(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    for _i in 0..40u64 {
+        let _ = try std.sys.Net.recv_upto(fd, mut rx, 8192)
+        if rx.len() >= 4 && std.bytes.rfind(rx.view_of(), b"\r\n\r\n") is .Some(_) || rx.len() > 16_384 { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${DONE_PAGE.len()}\r\nConnection: close\r\n\r\n$DONE_PAGE"
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(head).view_of())
+    let line = std.text.from_utf8_lossy(rx.view_of()).split("\r\n").get(0) ?? ""
+    let target = line.split(" ").get(1) ?? ""
+    let q = target.find("?") ?? return ""
+    target[q + 1..].clone()
+}

@@ -1,0 +1,1854 @@
+/// What Bloodmail shows and how it reacts. Drawing is in `view`; the host carries out `Effect`s.
+namespace bloodmail.app
+
+@derive(Eq, Show)
+pub enum Place {
+    Role(str)
+    Folder(i64)
+    Starred
+    Drafts
+    Snoozed
+    Found
+}
+
+/// One conversation in the list, ready to draw.
+pub struct Row {
+    pub account: i64 = 0
+    pub thread: str = ""
+    /// Its index in the mailbox; meaningless for a draft.
+    pub index: u32 = 0
+    pub who: str = ""
+    pub subject: str = ""
+    pub preview: str = ""
+    pub date: i64 = 0
+    pub when: str = ""
+    pub unread: bool = false
+    pub starred: bool = false
+    pub files: bool = false
+    pub count: u64 = 1
+    /// The draft this row opens, in the drafts list.
+    pub draft: i64 = 0
+}
+
+/// One message of the open conversation.
+pub struct Item {
+    pub message: bloodmail.store.Message
+    pub to: Vec<bloodmail.store.Person>
+    pub files: Vec<bloodmail.store.FileInfo>
+    pub open: bool
+    pub body: Option<bloodmail.store.Body> = .None
+    /// Pictures that must be fetched from the sender may be.
+    pub pictures: bool = false
+}
+
+/// Something just done, and what taking it back means: queued changes, a draft, or snoozed rows.
+pub struct Toast { pub text: str, pub ops: Vec<i64> = [], pub naps: Vec<Row> = [], pub until: i64 = 0, pub bad: bool = false, pub draft: i64 = 0 }
+
+@derive(std.Json)
+/// A draft as it is stored. `html` is the message; `body` is plain text for one that starts with some.
+pub struct Saved { pub to: str = "", pub cc: str = "", pub bcc: str = "", pub subject: str = "", pub body: str = "", pub html: str = "", pub refs: Vec<str> = [], pub answers: i64 = 0 }
+
+/// What the page reports about the message being written.
+@derive(std.Json)
+pub struct Written { pub id: i64, pub html: str, pub touched: bool = false, pub empty: bool = false }
+@derive(std.Json)
+pub struct Pasted { pub id: i64, pub cid: str, pub mime: str, pub data: str }
+
+@derive(sql.Row)
+pub struct FileRow { pub id: i64, pub name: str, pub size: i64 }
+
+pub struct Compose {
+    pub id: i64
+    pub account: i64
+    pub to: ui.TextField = ui.TextField {}
+    pub cc: ui.TextField = ui.TextField {}
+    pub bcc: ui.TextField = ui.TextField {}
+    pub subject: ui.TextField = ui.TextField {}
+    /// The message. The page in `assets/reader.html` edits it and reports every change.
+    pub html: str = ""
+    /// Plain text to start from, and the message being answered. The page works them into `html`.
+    pub start: str = ""
+    pub original: i64 = 0
+    /// What to say above the original, and whether to mark it as quoted.
+    pub lead: str = ""
+    pub cite: bool = false
+    /// Nothing written yet, besides a signature or what is being answered.
+    pub empty: bool = true
+    /// Untouched since it was opened, so closing it leaves nothing behind.
+    pub fresh: bool = false
+    /// Not mail, but the signature of `account`.
+    pub signing: bool = false
+    pub show_cc: bool = false
+    pub refs: Vec<str> = []
+    pub answers: i64 = 0
+    pub files: Vec<FileRow> = []
+    /// Attachments of a forwarded message are still arriving.
+    pub waiting: bool = false
+    pub error: str = ""
+    pub dirty: bool = false
+}
+
+/// Lines above the message: who it is for, and the subject.
+pub fn Compose.lines(c: Compose) -> f32 { if c.signing { 0.0 } else if c.show_cc { 4.0 } else { 2.0 } }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Email, Looking, Password, Servers, Client, Browser, Checking }
+
+pub struct Setup {
+    pub step: Step = .Email
+    pub email: ui.TextField = ui.TextField {}
+    pub password: ui.TextField = ui.TextField {}
+    pub plan: Option<bloodmail.setup.Plan> = .None
+    pub imap: ui.TextField = ui.TextField {}
+    pub smtp: ui.TextField = ui.TextField {}
+    pub user: ui.TextField = ui.TextField {}
+    pub client: ui.TextField = ui.TextField {}
+    pub secret: ui.TextField = ui.TextField {}
+    pub error: str = ""
+}
+
+/// What the palette is choosing.
+@derive(Copy, Eq, Show)
+pub enum Menu { Commands, Snooze, Later, Move, Sort, NewLabel(i64), RenameLabel(i64), RemoveLabel(i64), Settings, Empty(i64) }
+
+pub struct Palette { pub query: ui.TextField = ui.TextField {}, pub pick: u64 = 0, pub menu: Menu = .Commands }
+
+/// A menu opened by a right click.
+pub struct Context { pub x: f32, pub y: f32, pub items: Vec<Command> }
+
+pub enum Sheet { None, Palette(Palette), Setup(Setup), Help }
+
+pub struct Health { pub account: i64, pub state: bloodmail.sync.State, pub text: str }
+
+/// Things only the host can do.
+pub enum Effect {
+    Tell { account: i64, cmd: bloodmail.sync.Cmd }
+    Discover(str)
+    /// Try these settings, then keep them.
+    Check { account: bloodmail.store.Account, password: str }
+    Browser { account: bloodmail.store.Account, client: bloodmail.setup.Client }
+    CancelBrowser
+    Keep { account: bloodmail.store.Account, key: bloodmail.sync.Key }
+    Renew { account: i64, refresh: str }
+    Forget(i64)
+    Open(str)
+    SaveAs { account: i64, message: i64, index: u64, name: str }
+    Reveal(str)
+    /// Quick Look an attachment, fetching it first if need be, or a file that has arrived.
+    LookAt { account: i64, message: i64, index: u64, name: str }, ShowFile(str)
+    Print, SetMac(str)
+    /// Call one of the page's own functions, giving the page the keyboard first if `focus` is set.
+    InPage { js: str, focus: bool }
+    /// Ask for files to attach to a draft, or attach these.
+    Attach(i64), AttachFiles { draft: i64, paths: Vec<str> }
+    Copy(str)
+    Notify { title: str, subtitle: str, body: str, thread: str }
+    NotifySettings
+    Badge(u64)
+    /// Leave a mailing list with one request.
+    Leave { url: str, who: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Slot { To, Cc, Bcc, Subject, Query, Command, Email, Imap, Smtp, User, Password, Client, Secret }
+
+pub enum Msg {
+    Bell, Tick
+    /// The window has opened.
+    Begin
+    Window(ui.WindowInfo)
+    Go(Place)
+    Pick(u64)
+    /// The pointer went down on a row, moved, and came up. Points are in window coordinates.
+    Press { row: u64, x: f32, y: f32, mods: ui.Mods }, Pull { x: f32, y: f32 }, Drop
+    SideScroll(f32)
+    /// The pointer came to a divider or left it, took hold of it, moved it, let go, or double-clicked it.
+    Near(Option<Split>), Grab { split: Split, x: f32 }, Widen(f32), LetGo, Even(Split)
+    SkipIntro
+    /// Open a conversation named by a notification: "account thread".
+    Show(str)
+    Move(i64)
+    Enter, Back
+    Do(bloodmail.store.Action)
+    Undo
+    Dismiss
+    Scroll(f32)
+    Toggle(u64), Pictures(u64)
+    /// The page lost what it was showing.
+    Redraw
+    /// Read on by a part of a page.
+    Page(f64)
+    AskPictures
+    Link(str)
+    Save { item: u64, file: u64 }, Look { item: u64, file: u64 }
+    /// Find words in the open message, print it, or change its size: 1, -1, or 0 for the usual.
+    Find, Print, Zoom(i64)
+    /// Mark every conversation listed here as read.
+    ReadAll
+    /// The same, somewhere else: goes there first, so what was marked is what you see.
+    ReadIn(Place)
+    /// Delete everything in this folder for good.
+    EmptyOut(i64)
+    OnMac { login: bool, links: bool, notify: bool }, SetMac(str), Failed(str)
+    CopyText
+    Compose, Reply(bool), Forward
+    Field { slot: Slot, change: ui.FieldChange }
+    /// The page holding the message: what it says now, a picture put in it, and moving in and out of it.
+    Wrote(Written), Picture(Pasted), ToBody, InBody, ToSubject
+    /// The page has handed over the last words, so the message can go (at a time, or 0 for now) or be put away.
+    Post(i64), Park
+    /// A file dropped on the window or pasted.
+    Dropped(str)
+    /// Edit the signature of an account.
+    Signature(i64)
+    ShowCc, Send, Close, Discard, Attach
+    Detach(i64)
+    Sender
+    Search, Command, Help, Theme, Menu, Calm, NotifySettings
+    Steer(i64), Run
+    Choose(Menu)
+    Snooze(i64), SendAt(i64), SortAs(i64)
+    Tab(i64)
+    /// Leave the mailing list the open message came from.
+    Leave
+    /// Add or remove the current row from the selection; `Stretch` also moves.
+    Mark, Stretch(i64), MarkAll
+    /// Take a suggested address.
+    Suggest(u64), SteerSuggest(i64)
+    RunAt(u64)
+    /// A right click on a conversation or a sidebar line.
+    RowMenu { row: u64, x: f32, y: f32 }, SpotMenu { spot: u64, x: f32, y: f32 }, Pop(u64), Unpop
+    MakeLabel { account: i64, name: str }, NameLabel { folder: i64, name: str }, DropLabel(i64)
+    /// Finish an address with this domain.
+    At(str)
+    AddAccount
+    SignInAgain(i64)
+    Next, UseBrowser, UsePassword, UseServers
+    /// Back to typing an address.
+    Restart
+    RemoveAccount(i64)
+    Refresh
+}
+
+pub struct State {
+    pub accounts: Vec<bloodmail.store.Account> = []
+    /// The sealed letter, once the window holds it.
+    pub letter: ui.ImageId = ui.ImageId.none()
+    pub folders: Vec<bloodmail.store.Folder> = []
+    pub mail: bloodmail.mailbox.Mailbox
+    pub health: Vec<Health> = []
+    pub place: Place = .Role("inbox")
+    /// Every conversation in the current place, newest first.
+    pub entries: Vec<bloodmail.mailbox.Entry> = []
+    pub drafts: Vec<Row> = []
+    /// The rows around what is on screen, ready to draw, starting at `shown_from`.
+    pub shown: Vec<Row> = []
+    pub shown_from: u64 = 0
+    /// Which `sort.Kind` the inbox shows; -1 for all of it.
+    pub tab: i64 = 0
+    pub tab_unread: [u64; 5] = [0; 5]
+    /// Unread conversations in Primary, the only ones worth a number.
+    pub waiting: u64 = 0
+    pub context: Option<Context> = .None
+    /// Conversations chosen for a group action.
+    pub picked: Set<u32> = Set.new()
+    /// Addresses offered while typing a recipient.
+    pub suggest: Vec<bloodmail.store.Person> = []
+    pub suggest_pick: u64 = 0
+    pub suggest_for: Slot = .To
+    priv people: Vec<Contact> = []
+    pub unread: Map<i64, u64> = Map.new()
+    pub sel: u64 = 0
+    /// How far the list is scrolled, in points.
+    pub top: f32 = 0.0
+    /// True while the reader covers the list on a narrow window.
+    pub reading: bool = false
+    pub items: Vec<Item> = []
+    pub open_thread: str = ""
+    pub query: ui.TextField = ui.TextField {}
+    pub searching: bool = false
+    priv hits: Set<i64> = Set.new()
+    pub compose: Option<Compose> = .None
+    pub sheet: Sheet = .None
+    pub toast: Option<Toast> = .None
+    pub menu: bool = false
+    pub dark: bool = true
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    /// Windows open unfocused and only report a change, so this must start false.
+    pub focused: bool = false
+    /// Room kept clear for the window's own buttons, where they sit over the content.
+    pub inset: f32 = 0.0
+    /// Seconds east of UTC.
+    pub zone: i64 = 0
+    pub now: i64 = 0
+    priv stale: bool = true
+    /// Folders already asked for older mail, and messages asked for their text, until an answer comes.
+    priv digging: Set<i64> = Set.new()
+    priv awaited: Set<i64> = Set.new()
+    /// Cleared when the next list is a different one, not the same one changed.
+    priv moved: bool = false
+    /// When to mark the open conversation read, in Unix milliseconds.
+    priv read_at: i64 = 0
+    pub effects: Vec<Effect> = []
+    /// The open conversation changed since the page was last given it.
+    pub turned: bool = false
+    /// Ask before loading pictures from senders.
+    pub ask: bool = false
+    /// How far the sidebar is scrolled, in points.
+    pub side_top: f32 = 0.0
+    /// The widths asked for; `side()` and `list_w()` say what fits.
+    pub side_w: f32 = SIDE_W
+    pub mid_w: f32 = LIST_W
+    /// The divider being dragged, and how far from it the pointer took hold.
+    pub split: Option<(Split, f32)> = .None
+    pub near: Option<Split> = .None
+    pub drag: Option<Drag> = .None
+    /// Rows slide to their new places only when the list itself changed, never while scrolling.
+    pub glide: bool = false
+    /// Seconds into the opening animation; past `INTRO` it is over.
+    pub intro: f32 = 99.0
+    pub calm: bool = false
+    /// Message text size, in percent.
+    pub zoom: i64 = 100
+    /// What this Mac allows, as last reported.
+    pub at_login: bool = false
+    pub mail_links: bool = false
+    pub notify: bool = true
+}
+
+pub const INTRO: f32 = 1.05
+
+/// A press on a row that may become a drag.
+@derive(Copy)
+pub struct Drag {
+    pub from_x: f32
+    pub from_y: f32
+    pub x: f32
+    pub y: f32
+    /// The pointer has moved far enough to mean it.
+    pub live: bool = false
+    /// The sidebar spot or the inbox tab under the pointer.
+    pub spot: Option<u64> = .None
+    pub tab: Option<i64> = .None
+}
+
+/// One line of the sidebar. Its place is computed here, so drawing and dropping always agree.
+pub struct Spot {
+    pub label: str
+    pub icon: str = ""
+    /// None for an account heading.
+    pub place: Option<Place> = .None
+    pub y: f32
+    pub h: f32
+    pub unread: u64 = 0
+    pub account: i64 = 0
+    /// The line that adds an account.
+    pub add: bool = false
+}
+
+/// How wide the sidebar and the list start out. Both can be dragged, within what leaves every pane usable.
+pub const SIDE_W: f32 = 212.0
+pub const LIST_W: f32 = 388.0
+const SIDE_MIN: f32 = 160.0
+const SIDE_MAX: f32 = 340.0
+/// The narrowest list that still fits its tabs.
+const LIST_MIN: f32 = 330.0
+const READER_MIN: f32 = 340.0
+/// Half the width of the strip that takes hold of a divider.
+pub const GRIP: f32 = 4.0
+
+/// The two dividers.
+@derive(Copy, Eq, Show)
+pub enum Split { Side, List }
+/// Where each inbox tab starts, in points from the list's edge; the first lines up with the names
+/// below it. Fixed, so a drop can be aimed without measuring text.
+pub const TAB_EDGES: [f32; 7] = [22.0, 87.0, 157.0, 242.0, 299.0, 366.0, 388.0]
+/// The tabs from left to right, as `sort.Kind` numbers. The last shows everything.
+pub const TABS: [i64; 6] = [0, 1, 2, 4, 3, -1]
+pub const SIDE_Y: f32 = 52.0
+
+
+/// Someone you exchange mail with. Those you have written to weigh more.
+priv struct Contact { name: str, addr: str, low: str, weight: u64 }
+
+pub const ROW_H: f32 = 58.0
+pub const HEAD_H: f32 = 52.0
+/// While writing: each line above the message, the row of buttons, and the rows for files and trouble.
+pub const LINE_H: f32 = 37.0
+pub const FOOT_H: f32 = 52.0
+pub const FILES_H: f32 = 40.0
+pub const ERROR_H: f32 = 28.0
+pub const TABS_H: f32 = 34.0
+/// The search field and the space under it.
+pub const SEARCH_H: f32 = 54.0
+
+pub fn State.narrow(s: State) -> bool { s.w < 860.0 }
+pub fn State.list_h(s: State) -> f32 { std.num.max(s.h - HEAD_H - (if s.searching { SEARCH_H } else { 0.0 }) - (if s.tabbed() { TABS_H } else { 0.0 }), 1.0) }
+/// Only the inbox is split by kind.
+pub fn State.tabbed(s: State) -> bool { s.at_inbox() && !s.searching }
+
+/// The shared inbox, or one account's own.
+priv fn State.at_inbox(s: State) -> bool { match s.place { .Role(r) => r == "inbox", .Folder(id) => s.role_of(id) == "inbox", _ => false } }
+pub fn State.len(s: State) -> u64 { if s.place == .Drafts { s.drafts.len() } else { s.entries.len() } }
+pub fn State.current(s: State) -> Option<Row> { s.row(s.sel) }
+pub fn State.typing(s: State) -> bool { s.compose is .Some(_) || !(s.sheet is .None) }
+
+/// The width of the list beside the reader.
+pub fn State.side(s: State) -> f32 { std.num.clamp(s.side_w, SIDE_MIN, std.num.max(std.num.min(SIDE_MAX, s.w - LIST_MIN - READER_MIN), SIDE_MIN)) }
+pub fn State.list_w(s: State) -> f32 { if s.narrow() { s.w } else { std.num.clamp(s.mid_w, LIST_MIN, std.num.max(s.w - s.side() - READER_MIN, LIST_MIN)) } }
+
+/// Where tab `i` starts. A list narrower than usual draws them closer together.
+pub fn State.tab_edge(s: State, i: u64) -> f32 {
+    let tight = std.num.min((s.list_w() - TAB_EDGES[0]) / (LIST_W - TAB_EDGES[0]), 1.0)
+    TAB_EDGES[0] + (TAB_EDGES[i] - TAB_EDGES[0]) * tight
+}
+
+/// The divider being dragged, or else the one under the pointer.
+pub fn State.held(s: State) -> Option<Split> { match s.split { .Some(x) => .Some(x.0), .None => s.near } }
+
+/// Where the open conversation goes, if one is: x, y, width, height.
+pub fn State.reader_place(s: State) -> Option<(f32, f32, f32, f32)> {
+    // It starts past the divider's strip, which has to stay in reach.
+    let x = if s.narrow() { 0.0 } else { s.side() + s.list_w() + GRIP }
+    if s.compose is .Some(c) {
+        let top = HEAD_H + c.lines() * LINE_H
+        let foot = FOOT_H + (if c.files.len() > 0 || c.waiting { FILES_H } else { 0.0 }) + (if c.error.is_empty() { 0.0 } else { ERROR_H })
+        return .Some((x, top, s.w - x, std.num.max(s.h - top - foot, 1.0)))
+    }
+    if s.items.len() == 0 || (s.narrow() && !s.reading) { return .None }
+    .Some((x, HEAD_H, s.w - x, s.h - HEAD_H))
+}
+
+pub fn State.spots(s: State) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let y: f32 = 0.0
+    for x in [("Inbox", "tray", Place.Role("inbox")), ("Starred", "star", Place.Starred), ("Snoozed", "clock", Place.Snoozed), ("Drafts", "pencil", Place.Drafts), ("Sent", "paperplane", Place.Role("sent")), ("Archive", "square.and.arrow.up", Place.Role("archive")), ("Junk", "exclamationmark.triangle", Place.Role("junk")), ("Bin", "trash", Place.Role("trash"))] {
+        out.push(Spot { label: x.0.clone(), icon: x.1.clone(), place: .Some(x.2.clone()), y, h: 28.0, unread: if x.0 == "Inbox" { s.waiting } else { 0 } })
+        y += 29.0
+    }
+    for a in s.accounts {
+        let many = s.accounts.len() > 1
+        out.push(Spot { label: a.email.clone(), y, h: 38.0, account: a.id })
+        y += 38.0
+        for f in s.folders {
+            if f.account_id != a.id || !(f.role.is_empty() || (many && f.role == "inbox")) { continue }
+            out.push(Spot { label: f.name.clone(), icon: if f.role == "inbox" { "tray" } else { "folder" }, place: .Some(.Folder(f.id)), y, h: 28.0, unread: s.unread.lookup(f.id) ?? 0, account: a.id })
+            y += 29.0
+        }
+    }
+    if s.accounts.len() > 0 { out.push(Spot { label: "Add account", icon: "plus", y: y + 10.0, h: 28.0, add: true }) }
+    out
+}
+
+/// The sidebar line under a window point, if something can be dropped there.
+priv fn State.spot_at(s: State, x: f32, y: f32) -> Option<u64> {
+    if s.narrow() || x >= s.side() || y < SIDE_Y { return .None }
+    let at = y - SIDE_Y + s.side_top
+    let all = s.spots()
+    for i in 0..all.len() {
+        if at < all[i].y || at >= all[i].y + all[i].h { continue }
+        return match all[i].place { .Some(.Drafts) | .Some(.Role("sent")) | .None => .None, .Some(p) => if p == s.place { .None } else { .Some(i) } }
+    }
+    .None
+}
+
+/// The inbox tab under a window point. The last tab is "All", which sorts nothing.
+priv fn State.tab_at(s: State, x: f32, y: f32) -> Option<i64> {
+    if !s.tabbed() || s.narrow() || y < HEAD_H || y >= HEAD_H + TABS_H || x < s.side() || x >= s.side() + s.list_w() { return .None }
+    let part = x - s.side()
+    for i in 0..5u64 { if part >= s.tab_edge(i) && part < s.tab_edge(i + 1) { return .Some(TABS[i]) } }
+    .None
+}
+
+// ---------------------------------------------------------------- loading
+
+pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.clock()
+    s.accounts = bloodmail.store.accounts()?
+    s.folders = bloodmail.store.folders()?
+    s.fill_mail()?
+    s.dark = bloodmail.store.setting("theme")? != "light"
+    s.ask = bloodmail.store.setting("pictures")? == "ask"
+    s.zoom = std.text.parse_i64(bloodmail.store.setting("zoom")?) ?? 100
+    s.side_w = (std.text.parse_u64(bloodmail.store.setting("side")?) ?? SIDE_W.to_u64()).to_f32()
+    s.mid_w = (std.text.parse_u64(bloodmail.store.setting("list")?) ?? LIST_W.to_u64()).to_f32()
+    s.tab = std.text.parse_i64(bloodmail.store.setting("inbox")?) ?? 0
+    s.stale = true
+    s.settle()?
+    if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}) }
+}
+
+priv fn State.keep_widths(s: State) needs { sql.Db } fails { sql.Error } {
+    bloodmail.store.set("side", "${s.side_w.to_u64()}")?
+    bloodmail.store.set("list", "${s.mid_w.to_u64()}")?
+}
+
+pub fn State.new() -> State needs { std.sys.Random } { State { mail: bloodmail.mailbox.Mailbox.open() } }
+
+priv fn State.clock(mut s: State) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    s.now = t.ns / 1_000_000_000
+    s.zone = std.sys.Clock.zone_offset(t) ?? 0
+}
+
+priv fn State.fill_mail(mut s: State) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    s.mail = bloodmail.mailbox.Mailbox.open()
+    for m in move bloodmail.store.messages()? { s.mail.put(move m) }
+    for z in bloodmail.store.snoozes()? { if s.mail.lookup(z.account_id, z.thread) is .Some(t) { s.mail.sleep(t, z.until) } }
+    s.people = []
+}
+
+/// Reads messages again after a worker or an action changed them.
+priv fn State.reload(mut s: State, ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let from: u64 = 0
+    while from < ids.len() {
+        let some = ids.slice(from, std.num.min(from + 500, ids.len()))
+        from += 500
+        let there: Set<i64> = Set.new()
+        for m in move bloodmail.store.some_messages(some)? { let _ = there.insert(m.id); s.mail.put(move m) }
+        for id in some { if !there.contains(id) { s.mail.drop(id) } }
+    }
+    s.stale = true
+}
+
+pub fn State.role_of(s: State, folder: i64) -> str { (s.folders.find({ f => f.id == folder }) ?? return "").role }
+
+/// Folder ids the current place covers. Empty for places that cut across folders.
+pub fn State.here(s: State) -> Vec<i64> {
+    let out: Vec<i64> = []
+    match s.place {
+        .Role(r) => for f in s.folders { if f.role == r { out.push(f.id) } }
+        .Folder(id) => out.push(id)
+        _ => {}
+    }
+    out
+}
+
+pub fn clock_label(t: i64, now: i64, zone: i64) -> str {
+    let (a, b) = (t + zone, now + zone)
+    let dt = std.time.utc(std.time.Timestamp { ns: a * 1_000_000_000 })
+    let days = b / 86400 - a / 86400
+    if days <= 0 { return std.time.format_civil(dt, "%H:%M") }
+    if days < 7 { return std.time.weekday_short(std.time.weekday(dt.date)) }
+    let day = "${dt.date.day.to_u64()} ${std.time.month_short(dt.date.month)}"
+    if days < 330 { day } else { "$day ${dt.date.year}" }
+}
+
+priv fn first_name(name: str, addr: str) -> str {
+    let n = name.trim_matches("\"' ")
+    if n.is_empty() { return addr.split("@").get(0) ?? addr.clone() }
+    if n.contains(",") || !n.contains(" ") { n } else { n.split(" ").get(0) ?? n }
+}
+
+/// Rebuilds the list for the current place, keeping the same conversation selected.
+priv fn State.arrange(mut s: State) needs { sql.Db } fails { sql.Error } {
+    let keep = s.current()
+    let f = bloodmail.mailbox.Filter { starred: s.place == .Starred, asleep: s.place == .Snoozed, awake_only: s.at_inbox(), kind: if s.tabbed() && s.tab >= 0 { .Some(s.tab) } else { .None } }
+    for x in s.folders { if x.role == "trash" || x.role == "junk" { let _ = f.binned.insert(x.id) } }
+    for id in s.here() { let _ = f.here.insert(id) }
+    if s.place == .Found { f.found = .Some(s.hits.clone()) }
+    if s.place == .Drafts { s.list_drafts()? }
+    let made = s.mail.list(f)
+    s.entries = made.entries.clone()
+    s.tab_unread = made.unread
+    s.unread = s.mail.unread()
+    // An inbox counts only what is in Primary. A conversation never spans accounts, so they add up.
+    s.waiting = 0
+    for x in s.folders {
+        if x.role != "inbox" { continue }
+        let inbox = bloodmail.mailbox.Filter { awake_only: true }
+        let _ = inbox.here.insert(x.id)
+        let n = s.mail.list(inbox).unread[0]
+        s.unread.insert(x.id, n)
+        s.waiting += n
+    }
+    s.effects.push(.Badge(s.waiting))
+    if keep is .Some(k) {
+        let at = if k.draft > 0 { s.drafts.find_index({ r => r.draft == k.draft }) } else { s.entries.find_index({ e => e.thread == k.index }) }
+        match at {
+            .Some(i) => s.sel = i
+            // It left the list: whatever slid into its place is next.
+            .None => s.sel = if s.len() == 0 { 0 } else { std.num.min(s.sel, s.len() - 1) }
+        }
+    }
+    s.top = std.num.clamp(s.top, 0.0, s.max_top())
+}
+
+/// Unsent mail, with anything scheduled at the top.
+priv fn State.list_drafts(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.drafts = []
+    let due: Map<i64, i64> = Map.new()
+    for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE length(raw) > 0 AND state = 'queued'".query_as<bloodmail.store.Queued>()? {
+        due.insert((std.json.decode<bloodmail.store.Op>(q.payload) ?? bloodmail.store.Op { kind: "" }).draft, q.run_at)
+    }
+    for d in sql"SELECT id, json AS name, updated AS size FROM drafts ORDER BY sending DESC, updated DESC".query_as<FileRow>()? {
+        let j = std.json.decode<Saved>(d.name) ?? Saved {}
+        let to = bloodmail.mime.addresses(j.to)
+        let at = due.lookup(d.id) ?? 0
+        s.drafts.push(Row { draft: d.id, date: d.size / 1000, when: if at > 0 { "Sends ${time_label(at / 1000, s.now, s.zone)}" } else { clock_label(d.size / 1000, s.now, s.zone) }
+            who: if to.len() > 0 { first_name(to[0].name, to[0].addr) } else { "No recipient" }, subject: j.subject, preview: bloodmail.store.preview(if j.html.is_empty() { j.body.clone() } else { bloodmail.page.words(bloodmail.page.parse(j.html)) }) })
+    }
+}
+
+/// A coming time: "18:00", "tomorrow 08:00", "Mon 08:00".
+pub fn time_label(t: i64, now: i64, zone: i64) -> str {
+    let clock = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: (t + zone) * 1_000_000_000 }), "%H:%M")
+    let days = (t + zone) / 86400 - (now + zone) / 86400
+    if days <= 0 { return clock }
+    if days == 1 { return "tomorrow $clock" }
+    let d = std.time.utc(std.time.Timestamp { ns: (t + zone) * 1_000_000_000 }).date
+    if days < 7 { "${std.time.weekday_short(std.time.weekday(d))} $clock" } else { "${d.day.to_u64()} ${std.time.month_short(d.month)} $clock" }
+}
+
+/// Everything row `i` shows. Reads only that conversation, so its cost does not grow with the mailbox.
+pub fn State.row(s: State, i: u64) -> Option<Row> {
+    if s.place == .Drafts { return s.drafts.get_cloned(i) }
+    if i >= s.entries.len() { return .None }
+    let e = s.entries[i]
+    let m = s.mail.messages[e.newest.to_u64()]
+    let sent = s.place == .Role("sent")
+    let seen: Vec<(i64, str, str, str)> = []
+    for x in s.mail.members(e.thread) {
+        let p = s.mail.messages[x.to_u64()]
+        if seen.any({ q => q.1 == p.mid }) || (s.hidden(p.folder_id) && p.folder_id != m.folder_id) { continue }
+        let me = s.is_me(p.from_addr)
+        let to = if sent { bloodmail.store.read_people(p.to_json) } else { [] }
+        let (short, full) = if sent { if to.len() > 0 { (first_name(to[0].name, to[0].addr), if to[0].name.is_empty() { to[0].addr.clone() } else { to[0].name.clone() }) } else { ("No recipient", "No recipient") } }
+            else if me { ("Me", "Me") } else { (first_name(p.from_name, p.from_addr), if p.from_name.is_empty() { p.from_addr.clone() } else { p.from_name.clone() }) }
+        seen.push((p.date, p.mid.clone(), short, full))
+    }
+    seen.sort_by { a, b => a.0.cmp(b.0) }
+    let names: Vec<str> = []
+    let full = ""
+    for q in seen { if !names.contains(q.2) { names.push(q.2.clone()); full = q.3.clone() } }
+    // Someone writing alone is shown by their whole name.
+    let who = if names.len() <= 1 { full } else if names.len() > 3 { "${names[0]} … ${names[names.len() - 1]}" } else { std.text.join(names, ", ") }
+    let nap = s.mail.until(e.thread)
+    .Some(Row { account: m.account_id, thread: m.thread.clone(), index: e.thread, who: if sent { "To $who" } else { who }, subject: m.subject.clone(), preview: m.preview.clone(), date: e.date
+        when: if s.place == .Snoozed && nap > 0 { time_label(nap / 1000, s.now, s.zone) } else { clock_label(e.date, s.now, s.zone) }, unread: e.unread, starred: e.starred, files: e.files, count: std.num.max(seen.len(), 1) })
+}
+
+priv fn State.is_me(s: State, addr: str) -> bool { for a in s.accounts { if std.text.eq_ignore_ascii_case(a.email, addr) { return true } }; false }
+
+/// Folders whose mail does not count as part of a conversation seen from elsewhere.
+priv fn State.hidden(s: State, folder: i64) -> bool { for f in s.folders { if f.id == folder { return f.role == "trash" || f.role == "junk" || f.role == "drafts" } }; false }
+
+/// Asks for the text of mail on screen that has none here, so its preview shows and it opens at once.
+/// Called on the tick, by when a list flying past has settled.
+priv fn State.ask_shown(mut s: State) {
+    if s.place == .Drafts { return }
+    let want: Map<i64, Vec<i64>> = Map.new()
+    for i in s.shown_from..std.num.min(s.shown_from + s.shown.len(), s.entries.len()) {
+        let m = s.mail.messages[s.entries[i].newest.to_u64()]
+        if m.state != 0 { continue }
+        let (id, account) = (m.id, m.account_id)
+        if !s.awaited.insert(id) { continue }
+        let ids = want.get_cloned(account) ?? []
+        ids.push(id)
+        want.insert(account, ids)
+    }
+    for account in want.keys() { s.effects.push(.Tell { account, cmd: .Bodies(want.get_cloned(account) ?? []) }) }
+}
+
+/// Prepares the rows on screen and a few below. None above: they would sit under the header, where a
+/// screen reader would still find them.
+priv fn State.dress(mut s: State) {
+    let first = (s.top / ROW_H).to_u64()
+    let from = first
+    let end = std.num.min(first + (s.list_h() / ROW_H).to_u64() + 5, s.len())
+    s.shown = []
+    s.shown_from = from
+    for i in from..std.num.max(end, from) { if s.row(i) is .Some(r) { s.shown.push(r.clone()) } }
+}
+
+priv fn State.max_top(s: State) -> f32 { std.num.max(s.len().to_f32() * ROW_H + 8.0 - s.list_h(), 0.0) }
+
+/// Brings everything derived up to date. Runs after every message, and does nothing if nothing changed.
+priv fn State.settle(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if s.stale {
+        s.stale = false
+        s.glide = s.moved
+        s.moved = true
+        s.arrange()?
+        s.show()?
+    }
+    s.dress()
+}
+
+/// Loads the selected conversation into the reader.
+priv fn State.show(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let row = s.current() ?? Row {}
+    let key = "${row.account} ${row.thread}"
+    if row.thread.is_empty() { s.items = []; s.open_thread = ""; return }
+    let same = key == s.open_thread
+    s.turned = true
+    let here = s.here()
+    let found: Vec<bloodmail.store.Message> = []
+    for x in s.mail.members(row.index) {
+        let m = s.mail.messages[x.to_u64()]
+        let role = s.role_of(m.folder_id)
+        let on = here.contains(m.folder_id)
+        if (role == "trash" || role == "junk" || role == "drafts") && !on { continue }
+        match found.find_index({ f => f.mid == m.mid }) { .Some(i) => if on { found[i] = m.clone() }, .None => found.push(m.clone()) }
+    }
+    found.sort_by { a, b => a.date.cmp(b.date) }
+    let items: Vec<Item> = []
+    for i in 0..found.len() {
+        let m = found[i].clone()
+        let old: Option<u64> = if same { s.items.find_index({ x => x.message.id == m.id }) } else { .None }
+        let open = match old { .Some(k) => s.items[k].open, .None => i + 1 == found.len() || !m.seen }
+        // Junk never gets to report that it was opened.
+        let pictures = match old { .Some(k) => s.items[k].pictures, .None => !s.ask && s.role_of(m.folder_id) != "junk" }
+        let body: Option<bloodmail.store.Body> = match old { .Some(k) => if s.items[k].message.state == m.state { s.items[k].body.clone() } else { .None }, .None => .None }
+        items.push(Item { to: bloodmail.store.read_people(m.to_json), files: std.json.decode<Vec<bloodmail.store.FileInfo>>(m.files) ?? [], message: m, open, body, pictures })
+    }
+    s.items = move items
+    for i in 0..s.items.len() { if s.items[i].open { s.fill(i)? } }
+    if !same {
+        s.open_thread = key
+        // A glance while moving through the list should not mark mail read.
+        s.read_at = if row.unread && !(s.narrow() && !s.reading) { bloodmail.store.now_ms() + 600 } else { 0 }
+    }
+}
+
+/// Turns the body of item `i` into blocks, or asks the server for it.
+priv fn State.fill(mut s: State, i: u64) needs { sql.Db } fails { sql.Error } {
+    if s.items[i].body is .Some(_) { return }
+    let m = s.items[i].message.clone()
+    if m.state == 1 { s.items[i].body = .Some(bloodmail.store.body(m.id)? ?? bloodmail.store.Body { text: "", html: "" }) }
+    else if m.state == 0 { s.effects.push(.Tell { account: m.account_id, cmd: .Body(m.id) }) }
+}
+
+// ---------------------------------------------------------------- events from the workers
+
+pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match move e {
+        .Rows(ids) => s.reload(ids)?
+        .Folders => { s.folders = bloodmail.store.folders()?; s.digging = Set.new(); s.stale = true }
+        .Status { account, state, text } => {
+            // A connection that dropped took its questions with it.
+            if state == .Offline { s.digging = Set.new(); s.awaited = Set.new() }
+            let h = Health { account, state, text }
+            match s.health.find_index({ x => x.account == account }) { .Some(i) => s.health[i] = h, .None => s.health.push(h) }
+        }
+        .Fresh { account, messages } => {
+            let news: Vec<bloodmail.store.Message> = []
+            for m in bloodmail.store.some_messages(messages)? {
+                // A new reply brings a snoozed conversation straight back.
+                if s.mail.lookup(account, m.thread) is .Some(t) && s.mail.until(t) > 0 { bloodmail.store.snooze(account, m.thread, 0)?; s.mail.sleep(t, 0); s.stale = true }
+                // Promotions and social noise can wait until you look.
+                if m.kind != 2 && m.kind != 4 { news.push(m.clone()) }
+            }
+            if !s.focused && news.len() > 3 { s.effects.push(.Notify { title: "${news.len()} new messages", subtitle: "", body: "From ${sender(news[0])} and others", thread: "$account ${news[0].thread}" }) }
+            else if !s.focused { for m in news { s.effects.push(announce(sender(m), m)) } }
+        }
+        .Trouble { text, draft } => { s.stale = true; s.toast = .Some(Toast { text, bad: true, draft, until: bloodmail.store.now_ms() + 12_000 }) }
+        .Done(text) => s.say(text)
+        .Sent => { s.stale = true; s.say("Sent") }
+        .Saved { path, look } => if look { s.toast = .None; s.effects.push(.ShowFile(path)) } else { s.say("Saved"); s.effects.push(.Reveal(path)) }
+        .Attached(draft) => if s.compose is .Some(c) && c.id == draft { let files = draft_files(draft)?; s.with_compose { mut c => c.files = files.clone(); c.waiting = false } }
+        .Renewed { account, refresh } => s.effects.push(.Renew { account, refresh })
+        .Found(plan) => s.found(move plan)
+        .SignedIn { account, key } => {
+            s.effects.push(.Keep { account: account.clone(), key: move key })
+            s.sheet = .None
+            s.say("${account.email} is ready")
+            // The system asks for permission on the first notification. Now is when that question makes sense.
+            s.effects.push(.Notify { title: "Bloodmail is ready", subtitle: "", body: "New mail will show up here.", thread: "ready" })
+        }
+        .SetupFailed { text, auth } => s.with_setup { mut u =>
+            u.error = text.clone()
+            u.step = if u.step == .Browser { .Client } else if auth || u.step == .Checking && (u.plan is .Some(p) && p.sure) { .Password } else { .Servers }
+            if u.step == .Client && (u.plan is .Some(p) && p.password) { u.step = .Password }
+        }
+        .OpenLink(url) => s.effects.push(.Open(url))
+    }
+    s.settle()?
+}
+
+/// A notification about one message: a heading, the subject, and how the message starts.
+priv fn announce(title: str, m: bloodmail.store.Message) -> Effect {
+    let subject = if m.subject.trim_view().is_empty() { "No subject" } else { m.subject.clone() }
+    let thread = "${m.account_id} ${m.thread}"
+    // With no words yet, or none at all, the subject takes their place.
+    if m.preview.is_empty() { .Notify { title: title.clone(), subtitle: "", body: subject, thread } } else { .Notify { title: title.clone(), subtitle: subject, body: m.preview.clone(), thread } }
+}
+
+priv fn sender(m: bloodmail.store.Message) -> str { if m.from_name.is_empty() { m.from_addr.clone() } else { m.from_name.clone() } }
+
+/// Call after accounts change outside `update`.
+pub fn State.accounts_changed(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.accounts = bloodmail.store.accounts()?
+    s.folders = bloodmail.store.folders()?
+    s.fill_mail()?
+    s.health.retain { h => s.accounts.any({ a => a.id == h.account }) }
+    s.stale = true
+    s.settle()?
+    if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}) }
+}
+
+priv fn State.say(mut s: State, text: str) needs { std.sys.Clock } { s.toast = .Some(Toast { text: text.clone(), until: bloodmail.store.now_ms() + 3_000 }) }
+
+priv fn State.with_compose(mut s: State, f: (mut Compose) -> ()) { let c = std.mem.take(mut s.compose); if move c is .Some(x) { f(mut x); s.compose = .Some(move x) } }
+priv fn State.with_setup(mut s: State, f: (mut Setup) -> ()) { let u = std.mem.replace(mut s.sheet, Sheet.None); match move u { .Setup(x) => { f(mut x); s.sheet = .Setup(move x) }, other => s.sheet = move other } }
+
+// ---------------------------------------------------------------- composing
+
+pub fn draft_files(id: i64) -> Vec<FileRow> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, length(data) AS size FROM draft_files WHERE draft_id = $id AND cid = '' ORDER BY id".query_as<FileRow>()? }
+
+priv fn field(text: str) -> ui.TextField { let f = ui.TextField {}; f.set(text); f }
+
+priv fn State.new_draft(mut s: State, account: i64, d: Saved, waiting: bool) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.park()?
+    let id = sql"INSERT INTO drafts(account_id, json, updated) VALUES($account, ${std.json.encode(d)}, ${bloodmail.store.now_ms()}) RETURNING id".returning_one<bloodmail.store.Id>()?.id
+    s.edit_draft(id, account, d, waiting)?
+    s.with_compose { mut c => c.fresh = true }
+    id
+}
+
+priv fn State.edit_draft(mut s: State, id: i64, account: i64, d: Saved, waiting: bool) needs { sql.Db } fails { sql.Error } {
+    s.compose = .Some(Compose { id, account, to: field(d.to), cc: field(d.cc), subject: field(d.subject), bcc: field(d.bcc), html: d.html.clone(), start: if d.html.is_empty() && !d.body.is_empty() { bloodmail.compose.to_html(d.body) } else { "" }, empty: d.html.is_empty() && d.body.is_empty(), show_cc: d.cc.len() + d.bcc.len() > 0, refs: d.refs.clone(), answers: d.answers, files: draft_files(id)?, waiting })
+}
+
+priv fn Compose.saved(c: Compose) -> Saved { Saved { to: c.to.value.clone(), cc: c.cc.value.clone(), bcc: c.bcc.value.clone(), subject: c.subject.value.clone(), html: c.html.clone(), refs: c.refs.clone(), answers: c.answers } }
+
+priv fn Compose.blank(c: Compose) -> bool { c.fresh || c.to.value.is_empty() && c.cc.value.is_empty() && c.bcc.value.is_empty() && c.subject.value.is_empty() && c.empty && c.files.len() == 0 }
+
+/// Writes the open draft to the store.
+pub fn State.keep_draft(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if s.compose is .Some(c) && c.dirty {
+        if c.signing {
+            bloodmail.store.set("sign.${c.account}", if c.empty { "" } else { c.html.clone() })?
+            s.with_compose { mut c => c.dirty = false }
+            return
+        }
+        let _ = sql"UPDATE drafts SET json = ${std.json.encode(c.saved())}, account_id = ${c.account}, updated = ${bloodmail.store.now_ms()} WHERE id = ${c.id}".exec()?
+        s.with_compose { mut c => c.dirty = false }
+        if s.place == .Drafts { s.stale = true }
+    }
+}
+
+/// Closes the composer. A draft with nothing in it is not worth keeping.
+priv fn State.park(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let c = s.compose.clone() ?? return
+    if !c.signing && c.blank() { drop_draft(c.id)? } else { s.keep_draft()?; s.say(if c.signing { "Signature saved" } else { "Draft kept" }) }
+    s.compose = .None
+    s.suggest = []
+    s.stale = true
+}
+
+priv fn drop_draft(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM draft_files WHERE draft_id = $id".exec()?
+    let _ = sql"DELETE FROM drafts WHERE id = $id".exec()?
+}
+
+@derive(sql.Row)
+priv struct Envelope { reply_to: str, cc_json: str, refs: str }
+
+priv fn State.answer(mut s: State, all: bool, forward: bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if s.items.len() == 0 { return }
+    let m = s.items[s.items.len() - 1].message.clone()
+    let env = sql"SELECT reply_to, cc_json, refs FROM messages WHERE id = ${m.id}".query_opt<Envelope>()? ?? return
+    let me = (s.accounts.find({ a => a.id == m.account_id }) ?? return).email
+    let at = std.time.utc(std.time.Timestamp { ns: (m.date + s.zone) * 1_000_000_000 })
+    let dt = "${at.date.day.to_u64()} ${std.time.month_short(at.date.month)} ${at.date.year} at ${std.time.format_civil(at, "%H:%M")}"
+    let from = if m.from_name.is_empty() { m.from_addr.clone() } else { "${m.from_name} <${m.from_addr}>" }
+    let bare = m.subject.trim()
+    let low = std.text.ascii_lower_str(bare)
+    if forward {
+        let lead = "---------- Forwarded message ----------\nFrom: $from\nDate: $dt\nSubject: ${m.subject}\nTo: ${bloodmail.compose.write_people(bloodmail.store.read_people(m.to_json), "")}"
+        let has = s.items[s.items.len() - 1].files.len() > 0
+        let id = s.new_draft(m.account_id, Saved { subject: if low.starts_with("fwd:") { bare } else { "Fwd: $bare" } }, has)?
+        s.about(m.id, lead, false)?
+        if has { s.effects.push(.Tell { account: m.account_id, cmd: .Attach { message: m.id, draft: id } }) }
+        return
+    }
+    let own = std.text.eq_ignore_ascii_case(m.from_addr, me)
+    let to = if own { bloodmail.compose.write_people(bloodmail.store.read_people(m.to_json), "") } else if env.reply_to.is_empty() { bloodmail.compose.write_people([bloodmail.store.Person { name: m.from_name.clone(), addr: m.from_addr.clone() }], "") } else { env.reply_to.clone() }
+    let cc = if all { let others = if own { [] } else { bloodmail.store.read_people(m.to_json) }; for p in bloodmail.store.read_people(env.cc_json) { others.push(p.clone()) }; bloodmail.compose.write_people(others, "$me $to") } else { "" }
+    let refs = std.json.decode<Vec<str>>(env.refs) ?? []
+    if !refs.contains(m.mid) && !m.mid.starts_with("none-") { refs.push(m.mid.clone()) }
+    let _ = s.new_draft(m.account_id, Saved { to, cc, subject: if low.starts_with("re:") { bare } else { "Re: $bare" }, refs, answers: m.id }, false)?
+    s.about(m.id, "On $dt, $from wrote:", true)?
+}
+
+/// Puts the message being answered or passed on under the open draft, with the pictures it shows.
+priv fn State.about(mut s: State, message: i64, lead: str, cite: bool) needs { sql.Db } fails { sql.Error } {
+    let id = (s.compose.clone() ?? return).id
+    for p in bloodmail.store.inline_parts(message)? { let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES($id, ${p.cid}, ${picture_type(p.data)}, ${p.data}, ${p.cid})".exec()? }
+    s.with_compose { mut c => c.original = message; c.lead = lead.clone(); c.cite = cite }
+}
+
+/// Pictures inside mail are stored without their type, but their first bytes give it away.
+priv fn picture_type(d: Vec<u8>) -> str {
+    if d.len() < 12 { return "application/octet-stream" }
+    match d[0] { 0x89 => "image/png", 0xFF => "image/jpeg", 'G' => "image/gif", 'R' => "image/webp", _ => "application/octet-stream" }
+}
+
+/// Queues the open draft. `at` is when it should leave, in Unix milliseconds, or 0 for now.
+priv fn State.send(mut s: State, at: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Some(c) = s.compose.clone() else { return }
+    let to = bloodmail.mime.addresses(c.to.value)
+    let cc = bloodmail.mime.addresses(c.cc.value)
+    let bcc = bloodmail.mime.addresses(c.bcc.value)
+    let trouble = if to.len() + cc.len() + bcc.len() == 0 { "Add someone to send this to." }
+        else if bad_piece(c.to.value) is .Some(x) { "“$x” is not a full email address." }
+        else if bad_piece(c.cc.value) is .Some(x) { "“$x” is not a full email address." }
+        else if bad_piece(c.bcc.value) is .Some(x) { "“$x” is not a full email address." }
+        else if c.waiting { "Attachments are still arriving. Try again in a moment." }
+        else { "" }
+    let total: i64 = 0
+    for f in c.files { total += f.size }
+    // Pictures in the text, leaving out any that were deleted again.
+    let shown: Vec<bloodmail.compose.File> = []
+    for d in sql"SELECT name, mime, data, cid FROM draft_files WHERE draft_id = ${c.id} AND cid <> ''".query_as<Stored>()? {
+        if c.html.contains("cid:${d.cid}") { total += d.data.len().to_i64(); shown.push(bloodmail.compose.File { name: d.name.clone(), mime: d.mime.clone(), data: d.data.clone(), cid: d.cid.clone() }) }
+    }
+    if total > 25_000_000 { trouble = "Attachments add up to more than 25 MB, which most mail servers refuse." }
+    if !trouble.is_empty() { s.with_compose { mut c => c.error = trouble.clone() }; return }
+    c.dirty = true
+    s.keep_draft()?
+    let a = bloodmail.store.account(c.account)? ?? return
+    let files: Vec<bloodmail.compose.File> = []
+    for f in c.files {
+        let d = sql"SELECT name, mime, data, cid FROM draft_files WHERE id = ${f.id}".query_one<Stored>()?
+        files.push(bloodmail.compose.File { name: d.name, mime: d.mime, data: d.data })
+    }
+    for p in move shown { files.push(move p) }
+    let unique = std.enc.hex_str((try { std.sys.Random.bytes(16)? } catch { _ => fail sql.Error.Connection }).view_of())
+    let raw = bloodmail.compose.build(bloodmail.compose.Outgoing {
+        from: bloodmail.mime.Addr { name: a.name.clone(), addr: a.email.clone() }, to: to.clone(), cc: cc.clone(), subject: c.subject.value.clone(), text: bloodmail.page.plain(c.html), html: c.html.clone(), refs: c.refs.clone(), files: move files
+        date: bloodmail.store.now_ms() / 1000, id: "$unique@${a.email.split("@").get(1) ?? "bloodmail"}"
+    })
+    let rcpt: Vec<str> = []
+    for p in to { if !rcpt.contains(p.addr) { rcpt.push(p.addr.clone()) } }
+    for p in cc { if !rcpt.contains(p.addr) { rcpt.push(p.addr.clone()) } }
+    // These get the message too, and nothing in it says so.
+    for p in bcc { if !rcpt.contains(p.addr) { rcpt.push(p.addr.clone()) } }
+    let op = bloodmail.store.Op { kind: "send", draft: c.id, sender: a.email.clone(), rcpt: move rcpt, answers: c.answers }
+    let now = bloodmail.store.now_ms()
+    let id = bloodmail.store.queue(c.account, op, raw.into_vec(), if at > 0 { at } else { now + bloodmail.store.UNDO_MS })?
+    let _ = sql"UPDATE drafts SET sending = 1 WHERE id = ${c.id}".exec()?
+    s.compose = .None
+    s.stale = true
+    s.effects.push(.Tell { account: c.account, cmd: .Kick })
+    s.toast = .Some(if at > 0 { Toast { text: "Sends ${time_label(at / 1000, s.now, s.zone)}, while Bloodmail is open", ops: [id], until: now + 8_000 } } else { Toast { text: "Sending", ops: [id], until: now + bloodmail.store.UNDO_MS - 700 } })
+}
+
+@derive(sql.Row)
+priv struct Stored { name: str, mime: str, data: Vec<u8>, cid: str }
+
+/// The first piece of an address field that is not an address, so a typo is never silently dropped.
+pub fn bad_piece(s: str) -> Option<str> {
+    let got = bloodmail.mime.addresses(s).len()
+    let want: u64 = 0
+    let quoted = false
+    let piece = ""
+    let bad = ""
+    for c in "$s,".chars() {
+        if c == '"' { quoted = !quoted }
+        if (c == ',' || c == ';') && !quoted {
+            let p = piece.trim()
+            if !p.is_empty() { want += 1; if bad.is_empty() && bloodmail.mime.addresses(p).len() == 0 { bad = p } }
+            piece = ""
+        } else { piece.push_scalar(c) }
+    }
+    if !bad.is_empty() { .Some(bad) } else if got < want { .Some(s.trim()) } else { .None }
+}
+
+// ---------------------------------------------------------------- setting up accounts
+
+priv fn State.found(mut s: State, move plan: bloodmail.setup.Plan) {
+    // Signing in again: servers that worked before beat anything looked up.
+    if plan.account.provider == "other" && s.accounts.find({ a => a.email == plan.account.email }) is .Some(a) {
+        plan.account = a.clone()
+        plan.sure = true
+        plan.password = true
+    }
+    s.with_setup { mut u =>
+        u.imap = field("${plan.account.imap_host}:${plan.account.imap_port}")
+        u.smtp = field("${plan.account.smtp_host}:${plan.account.smtp_port}")
+        u.user = field(plan.account.username)
+        u.step = if !plan.sure { .Servers } else if plan.password { .Password } else { .Client }
+        u.plan = .Some(plan.clone())
+    }
+}
+
+/// `host:port` as the user typed it. The usual ports decide the kind of encryption.
+priv fn read_server(s: str, port: u16) -> Option<(str, u16)> {
+    let bits = s.trim().split(":")
+    let host = std.text.ascii_lower_str(bits.get(0) ?? "")
+    let p = if bits.len() > 1 { (std.text.parse_u64(bits[1]) ?? 0).to_u16() } else { port }
+    if bloodmail.setup.is_host(host) && p > 0 { .Some((host, p)) } else { .None }
+}
+
+priv fn State.next(mut s: State) needs { sql.Db } fails { sql.Error } {
+    let .Setup(u) = s.sheet.clone() else { return }
+    match u.step {
+        .Email => {
+            let email = u.email.value.trim()
+            if !bloodmail.mime.is_address(email) { s.with_setup { mut u => u.error = "That does not look like an email address." }; return }
+            s.with_setup { mut u => u.step = .Looking; u.error = "" }
+            s.effects.push(.Discover(email))
+        }
+        .Password | .Servers => {
+            let plan = u.plan ?? return
+            let a = plan.account.clone()
+            if u.step == .Servers {
+                let .Some((ih, ip)) = read_server(u.imap.value, 993) else { s.with_setup { mut u => u.error = "Check the incoming server." }; return }
+                let .Some((oh, op)) = read_server(u.smtp.value, 465) else { s.with_setup { mut u => u.error = "Check the outgoing server." }; return }
+                let here = bloodmail.net.is_loopback(ih)
+                a.imap_host = ih
+                a.imap_port = ip
+                a.imap_tls = if ip == 993 { "tls" } else if here { "none" } else { "starttls" }
+                a.smtp_tls = if op == 465 { "tls" } else if bloodmail.net.is_loopback(oh) { "none" } else { "starttls" }
+                a.smtp_host = oh
+                a.smtp_port = op
+                a.username = u.user.value.trim()
+            }
+            if u.password.value.is_empty() { s.with_setup { mut u => u.error = "Enter the password." }; return }
+            // Google shows app passwords in groups of four; the spaces are not part of them.
+            let pw = if a.provider == "google" { u.password.value.replace(" ", "") } else { u.password.value.clone() }
+            s.with_setup { mut u => u.step = .Checking; u.error = "" }
+            s.effects.push(.Check { account: a, password: pw })
+        }
+        .Client => {
+            let id = u.client.value.trim()
+            if id.is_empty() { s.with_setup { mut u => u.error = "Paste the client ID." }; return }
+            let plan = u.plan ?? return
+            bloodmail.store.set("client.${plan.account.provider}", id)?
+            bloodmail.store.set("secret.${plan.account.provider}", u.secret.value.trim())?
+            s.browser(id, u.secret.value.trim())
+        }
+        _ => {}
+    }
+}
+
+priv fn State.browser(mut s: State, id: str, secret: str) {
+    let .Setup(u) = s.sheet.clone() else { return }
+    let plan = u.plan ?? return
+    let a = plan.account.clone()
+    a.auth = "oauth"
+    s.with_setup { mut u => u.step = .Browser; u.error = "" }
+    s.effects.push(.Browser { account: a, client: bloodmail.setup.Client { id: id.clone(), secret: secret.clone() } })
+}
+
+// ---------------------------------------------------------------- commands
+
+/// A shortcut as this platform writes it.
+pub fn chord(key: str) -> str { if std.os.target() is .MacOs { "⌘$key" } else { "Ctrl $key" } }
+
+pub struct Command { pub name: str, pub hint: str, pub msg: Msg }
+
+pub fn State.commands(s: State) -> Vec<Command> {
+    let q = match s.sheet { .Palette(p) => std.text.lower(p.query.value.trim()), _ => "" }
+    let menu = match s.sheet { .Palette(p) => p.menu, _ => Menu.Commands }
+    if menu is .NewLabel(_) || menu is .RenameLabel(_) { return s.choices(menu) }
+    if menu != .Commands { return narrowed(s.choices(menu), q) }
+    let all: Vec<Command> = [
+        Command { name: "Compose", hint: "C", msg: .Compose }
+        Command { name: "Search", hint: "/", msg: .Search }
+    ]
+    if s.items.len() > 0 {
+        for c in [
+            Command { name: "Reply", hint: "R", msg: .Reply(false) }, Command { name: "Reply all", hint: "A", msg: .Reply(true) }, Command { name: "Forward", hint: "F", msg: .Forward }
+            Command { name: "Archive", hint: "E", msg: .Do(.Archive) }, Command { name: "Move to bin", hint: "#", msg: .Do(.Trash) }, Command { name: "Mark as junk", hint: "!", msg: .Do(.Junk) }
+            Command { name: "Move to inbox", hint: "I", msg: .Do(.Inbox) }, Command { name: "Mark unread", hint: "U", msg: .Do(.Unread) }, Command { name: "Star", hint: "S", msg: .Do(.Star) }
+            Command { name: "Snooze", hint: "H", msg: .Choose(.Snooze) }, Command { name: "Move to folder", hint: "V", msg: .Choose(.Move) }, Command { name: "Always sort this sender as", hint: "", msg: .Choose(.Sort) }
+            Command { name: "Copy message text", hint: "", msg: .CopyText }, Command { name: "Select", hint: "X", msg: .Mark }, Command { name: "Select everything here", hint: "", msg: .MarkAll }
+        ] { all.push(c.clone()) }
+        if s.items.any({ x => x.message.leave }) { all.push(Command { name: "Unsubscribe", hint: "", msg: .Leave }) }
+    }
+    for p in [("Inbox", Place.Role("inbox")), ("Starred", Place.Starred), ("Snoozed", Place.Snoozed), ("Drafts", Place.Drafts), ("Sent", Place.Role("sent")), ("Archive", Place.Role("archive")), ("Junk", Place.Role("junk")), ("Bin", Place.Role("trash"))] {
+        all.push(Command { name: "Go to ${p.0}", hint: "", msg: .Go(p.1.clone()) })
+    }
+    for f in s.folders { if f.role.is_empty() { all.push(Command { name: "Go to ${f.name}", hint: "", msg: .Go(.Folder(f.id)) }) } }
+    all.push(Command { name: "Check for new mail", hint: chord("R"), msg: .Refresh })
+    all.push(Command { name: "Mark everything here as read", hint: "", msg: .ReadAll })
+    if s.items.len() > 0 { for c in [Command { name: "Find in message", hint: chord("F"), msg: .Find }, Command { name: "Print", hint: chord("P"), msg: .Print }, Command { name: "Bigger message text", hint: chord("+"), msg: .Zoom(1) }, Command { name: "Smaller message text", hint: chord("-"), msg: .Zoom(-1) }, Command { name: "Usual message text", hint: chord("0"), msg: .Zoom(0) }] { all.push(c.clone()) } }
+    for f in s.folders { if f.role == "trash" || f.role == "junk" { all.push(s.emptying(f)) } }
+    all.push(Command { name: "Settings", hint: chord(","), msg: .Choose(.Settings) })
+    for c in s.choices(.Settings) { all.push(c.clone()) }
+    for f in s.folders { if f.role.is_empty() { for c in [Command { name: "Rename ${f.name}", hint: "", msg: .Choose(.RenameLabel(f.id)) }, Command { name: "Delete ${f.name}", hint: "", msg: .Choose(.RemoveLabel(f.id)) }] { all.push(c.clone()) } } }
+    for a in s.accounts {
+        all.push(Command { name: if s.accounts.len() > 1 { "New ${s.noun(a.id)} in ${a.email}" } else { "New ${s.noun(a.id)}" }, hint: "", msg: .Choose(.NewLabel(a.id)) })
+        all.push(Command { name: "Sign in again to ${a.email}", hint: "", msg: .SignInAgain(a.id) })
+        all.push(Command { name: "Remove ${a.email}", hint: "", msg: .RemoveAccount(a.id) })
+    }
+    narrowed(all, q)
+}
+
+/// Names that start with the query come first, then those that merely contain every word.
+priv fn narrowed(all: Vec<Command>, q: str) -> Vec<Command> {
+    if q.is_empty() { return all.clone() }
+    let first = all.filter { c => std.text.lower(c.name).starts_with(q) }
+    for c in all { let n = std.text.lower(c.name); if !n.starts_with(q) && q.split_whitespace().all({ w => n.contains(w) }) { first.push(c.clone()) } }
+    first
+}
+
+/// What is typed in the palette, as typed.
+priv fn State.typed(s: State) -> str { match s.sheet { .Palette(p) => p.query.value.trim(), _ => "" } }
+
+/// What the sidebar calls it. The server's own name may be Trash, Deleted Items or anything else.
+priv fn bin_name(f: bloodmail.store.Folder) -> str { if f.role == "junk" { "junk" } else { "the bin" } }
+
+priv fn State.emptying(s: State, f: bloodmail.store.Folder) -> Command {
+    Command { name: if s.accounts.len() > 1 { "Empty ${bin_name(f)} of ${s.address(f.account_id)}" } else { "Empty ${bin_name(f)}" }, hint: "", msg: .Choose(.Empty(f.id)) }
+}
+
+priv fn State.address(s: State, account: i64) -> str { (s.accounts.find({ a => a.id == account }) ?? return "").email }
+
+pub fn State.google(s: State, account: i64) -> bool { s.accounts.any({ a => a.id == account && a.provider == "google" }) }
+
+/// "label" on Gmail, "folder" everywhere else.
+priv fn State.noun(s: State, account: i64) -> str { if s.google(account) { "label" } else { "folder" } }
+
+/// What a right click on a conversation offers. It acts on the whole selection.
+priv fn State.row_menu(s: State) -> Vec<Command> {
+    let r = s.current() ?? return []
+    if r.draft > 0 { return [Command { name: "Open draft", hint: "", msg: .Enter }, Command { name: "Discard", hint: "", msg: .Do(.Trash) }] }
+    let out: Vec<Command> = []
+    if s.picked.len() < 2 { out.push(Command { name: "Reply", hint: "R", msg: .Reply(false) }); out.push(Command { name: "Reply all", hint: "A", msg: .Reply(true) }); out.push(Command { name: "Forward", hint: "F", msg: .Forward }) }
+    for c in [
+        Command { name: "Archive", hint: "E", msg: .Do(.Archive) }, Command { name: "Snooze", hint: "H", msg: .Choose(.Snooze) }, Command { name: "Move to", hint: "V", msg: .Choose(.Move) }
+        Command { name: if r.starred { "Remove star" } else { "Star" }, hint: "S", msg: .Do(.Star) }, Command { name: "Mark unread", hint: "U", msg: .Do(.Unread) }
+        Command { name: "Always sort sender as", hint: "", msg: .Choose(.Sort) }, Command { name: "Mark as junk", hint: "!", msg: .Do(.Junk) }, Command { name: "Move to bin", hint: "#", msg: .Do(.Trash) }
+    ] { out.push(c.clone()) }
+    out
+}
+
+/// What a right click on a sidebar line offers.
+priv fn State.spot_menu(s: State, x: Spot) -> Vec<Command> {
+    if x.add { return [] }
+    let noun = s.noun(x.account)
+    match x.place {
+        .None => [Command { name: "New $noun", hint: "", msg: .Choose(.NewLabel(x.account)) }, Command { name: "Sign in again", hint: "", msg: .SignInAgain(x.account) }, Command { name: "Remove account", hint: "", msg: .RemoveAccount(x.account) }]
+        .Some(.Folder(id)) => if s.role_of(id).is_empty() {
+            [Command { name: "Rename $noun", hint: "", msg: .Choose(.RenameLabel(id)) }, Command { name: "Delete $noun", hint: "", msg: .Choose(.RemoveLabel(id)) }, Command { name: "New $noun", hint: "", msg: .Choose(.NewLabel(x.account)) }]
+        } else { [Command { name: "Check for new mail", hint: "", msg: .Refresh }] }
+        .Some(p) => {
+            let out: Vec<Command> = [Command { name: "Mark everything as read", hint: "", msg: .ReadIn(p.clone()) }]
+            if p is .Role(r) && (r == "trash" || r == "junk") { for f in s.folders { if f.role == r { out.push(s.emptying(f)) } } }
+            out.push(Command { name: "Check for new mail", hint: "", msg: .Refresh })
+            out
+        }
+    }
+}
+
+/// The answers a menu offers.
+priv fn State.choices(s: State, menu: Menu) -> Vec<Command> {
+    let out: Vec<Command> = []
+    match menu {
+        .Snooze | .Later => {
+            for t in moments(s.now, s.zone) { out.push(Command { name: t.0.clone(), hint: time_label(t.1, s.now, s.zone), msg: if menu == .Snooze { .Snooze(t.1 * 1000) } else { .SendAt(t.1 * 1000) } }) }
+            if menu == .Snooze && s.place == .Snoozed { out.push(Command { name: "Bring back now", hint: "", msg: .Snooze(0) }) }
+        }
+        .Move => {
+            let account = match s.current() { .Some(r) => r.account, .None => 0 }
+            for f in s.folders { if f.account_id == account && f.role != "drafts" && f.role != "sent" { out.push(Command { name: f.name.clone(), hint: "", msg: .Do(.Move(f.id)) }) } }
+        }
+        .Sort => for k in 0..5u64 { out.push(Command { name: bloodmail.sort.Kind.from_number(TABS[k]).label(), hint: "", msg: .SortAs(TABS[k]) }) }
+        .NewLabel(account) => if s.typed().is_empty() {} else { out.push(Command { name: "Create “${s.typed()}”", hint: "↵", msg: .MakeLabel { account, name: s.typed() } }) }
+        .RenameLabel(folder) => if s.typed().is_empty() {} else { out.push(Command { name: "Rename to “${s.typed()}”", hint: "↵", msg: .NameLabel { folder, name: s.typed() } }) }
+        .Settings => {
+            if std.os.target() is .MacOs {
+                out.push(Command { name: "Notifications", hint: if s.notify { "On" } else { "Off" }, msg: .NotifySettings })
+                out.push(Command { name: "Open at login", hint: if s.at_login { "On" } else { "Off" }, msg: .SetMac("login") })
+                out.push(Command { name: "Make Bloodmail your mail app", hint: if s.mail_links { "Done" } else { "" }, msg: .SetMac("links") })
+            }
+            out.push(Command { name: "Dark theme", hint: if s.dark { "On" } else { "Off" }, msg: .Theme })
+            out.push(Command { name: "Animation", hint: if s.calm { "Off" } else { "On" }, msg: .Calm })
+            out.push(Command { name: "Ask before showing pictures", hint: if s.ask { "On" } else { "Off" }, msg: .AskPictures })
+            for a in s.accounts { out.push(Command { name: if s.accounts.len() > 1 { "Signature for ${a.email}" } else { "Signature" }, hint: "", msg: .Signature(a.id) }) }
+            out.push(Command { name: "Keyboard shortcuts", hint: "?", msg: .Help })
+            out.push(Command { name: "Add account", hint: "", msg: .AddAccount })
+        }
+        .Empty(folder) => if s.folders.find({ f => f.id == folder }) is .Some(f) {
+            out.push(Command { name: "Keep it", hint: "", msg: .Unpop })
+            out.push(Command { name: "Delete everything in ${bin_name(f)} for good", hint: "Cannot be undone", msg: .EmptyOut(folder) })
+        }
+        .RemoveLabel(folder) => if s.folders.find({ f => f.id == folder }) is .Some(f) {
+            out.push(Command { name: "Keep “${f.name}”", hint: "", msg: .Unpop })
+            out.push(Command { name: "Delete “${f.name}”", hint: if s.google(f.account_id) { "Its mail stays in Archive" } else { "Its mail moves to the bin" }, msg: .DropLabel(folder) })
+        }
+        .Commands => {}
+    }
+    out
+}
+
+/// Useful times from now, in Unix seconds, each still ahead.
+pub fn moments(now: i64, zone: i64) -> Vec<(str, i64)> {
+    let today = (now + zone) / 86400
+    // 1970 began on a Thursday; count from Monday.
+    let weekday = (today + 3) % 7
+    let out: Vec<(str, i64)> = [("In an hour", now + 3600)]
+    if now + zone < today * 86400 + 17 * 3600 { out.push(("This evening", today * 86400 + 18 * 3600 - zone)) }
+    out.push(("Tomorrow morning", (today + 1) * 86400 + 8 * 3600 - zone))
+    if weekday < 4 { out.push(("This weekend", (today + 5 - weekday) * 86400 + 9 * 3600 - zone)) }
+    // On a Sunday, next week is tomorrow.
+    if weekday < 6 { out.push(("Next week", (today + 7 - weekday) * 86400 + 8 * 3600 - zone)) }
+    out.push(("In a month", (today + 30) * 86400 + 8 * 3600 - zone))
+    out
+}
+
+// ---------------------------------------------------------------- update
+
+pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let was = if s.compose is .Some(c) { c.id } else { 0 }
+    let busy = !(s.sheet is .None)
+    let r: Result<(), sql.Error> = try s.react(move msg, mut cmds)
+    // However a message came to be open for writing, typing goes where the writing is left to do.
+    let now = if s.compose is .Some(c) { c.id } else { 0 }
+    if now != was { s.turned = true }
+    if s.compose is .Some(c) && now != was { if c.to.value.is_empty() && !c.signing { cmds.focus(compose_field("to")) } else { s.type_here() } }
+    // A list of choices has closed, so the keyboard goes back to the message under it.
+    else if s.compose is .Some(_) && busy && s.sheet is .None { s.type_here() }
+    if r is .Err(e) { s.toast = .Some(Toast { text: "The mail store on this device failed: $e", bad: true, until: bloodmail.store.now_ms() + 12_000 }) }
+}
+
+priv fn State.go(mut s: State, place: Place) {
+    s.place = place.clone()
+    s.sel = 0
+    s.top = 0.0
+    s.reading = false
+    s.menu = false
+    s.open_thread = ""
+    s.picked = Set.new()
+    s.stale = true
+    s.moved = false
+    if place != .Found { s.searching = false; s.query = ui.TextField {} }
+    for f in s.here() { let owner = (s.folders.find({ x => x.id == f }) ?? continue).account_id; s.effects.push(.Tell { account: owner, cmd: .Open(f) }) }
+}
+
+/// Scrolls just enough to show the selected row.
+priv fn State.reveal(mut s: State) {
+    let y = s.sel.to_f32() * ROW_H
+    if y < s.top { s.top = y }
+    if y + ROW_H > s.top + s.list_h() { s.top = y + ROW_H - s.list_h() + 8.0 }
+    s.top = std.num.clamp(s.top, 0.0, s.max_top())
+}
+
+priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match move msg {
+        .Bell => {}
+        .Begin => if s.sheet is .Setup(u) { cmds.focus(first_field(u.step)) }
+        .Tick => {
+            let day = (s.now + s.zone) / 86400
+            s.clock()
+            if (s.now + s.zone) / 86400 != day { s.stale = true }
+            let now = bloodmail.store.now_ms()
+            if s.toast is .Some(t) && now >= t.until { s.toast = .None }
+            s.keep_draft()?
+            s.wake(now)?
+            s.ask_shown()
+            // A message behind the one you are writing has not been read.
+            if s.read_at > 0 && now >= s.read_at && s.compose is .None {
+                s.read_at = 0
+                if s.current() is .Some(r) && r.unread && !r.thread.is_empty() { s.apply(.Read)? }
+            }
+        }
+        .Window(i) => { s.w = i.w; s.h = i.h; if i.focused && !s.focused { for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Glance }) } }; s.focused = i.focused; s.top = std.num.clamp(s.top, 0.0, s.max_top()) }
+        .Go(p) => { s.sheet = .None; s.go(p) }
+        .Pick(i) => {
+            s.sel = std.num.min(i, std.num.max(s.len(), 1) - 1)
+            s.reading = true
+            s.open_selected()?
+        }
+        .Press { row, x, y, mods } => {
+            if row >= s.len() { return }
+            // The message you pick takes the place of the one you were writing.
+            if s.place != .Drafts { s.park()? }
+            if mods.cmd { s.sel = row; return s.react(.Mark, mut cmds)? }
+            if mods.shift && s.place != .Drafts {
+                for i in std.num.min(row, s.sel)..std.num.max(row, s.sel) + 1 { let _ = s.picked.insert(s.entries[i].thread) }
+                s.sel = row
+                s.show()?
+                return
+            }
+            // Pressing inside a selection picks all of it up; pressing outside lets it go.
+            if s.picked.len() > 0 && s.place != .Drafts && !s.picked.contains(s.entries[row].thread) { s.picked = Set.new() }
+            s.drag = .Some(Drag { from_x: x, from_y: y, x, y })
+            // Open on the press, not the release: it is the soonest we know what you want.
+            s.sel = row
+            if !s.narrow() && s.place != .Drafts { s.open_selected()? }
+        }
+        .Pull { x, y } => if s.drag is .Some(d) {
+            let live = d.live || std.num.max(std.f32.abs(x - d.from_x), std.f32.abs(y - d.from_y)) > 5.0
+            s.drag = .Some(Drag { from_x: d.from_x, from_y: d.from_y, x, y, live: live && s.place != .Drafts && !s.narrow(), spot: if live { s.spot_at(x, y) } else { .None }, tab: if live { s.tab_at(x, y) } else { .None } })
+        }
+        .Drop => if s.drag is .Some(d) {
+            s.drag = .None
+            if !d.live { if s.narrow() || s.place == .Drafts { s.reading = true; s.open_selected()? }; return }
+            if d.tab is .Some(k) { return s.react(.SortAs(k), mut cmds)? }
+            let i = d.spot ?? return
+            let all = s.spots()
+            let goal = all[i].place.clone() ?? return
+            match goal {
+                .Role(r) => s.apply(match r { "archive" => .Archive, "trash" => .Trash, "junk" => .Junk, _ => .Inbox })?
+                .Folder(id) => s.apply(.Move(id))?
+                .Starred => s.apply(.Star)?
+                .Snoozed => { s.sheet = .Palette(Palette { menu: .Snooze }); cmds.focus(palette_field()) }
+                _ => {}
+            }
+        }
+        .SideScroll(dy) => { let all = s.spots(); let end = if all.len() > 0 { all[all.len() - 1].y + 40.0 } else { 0.0 }; s.side_top = std.num.clamp(s.side_top + dy, 0.0, std.num.max(end - (s.h - SIDE_Y - 40.0), 0.0)) }
+        .Near(x) => s.near = x
+        .Grab { split, x } => s.split = .Some((split, x - (if split == .Side { s.side() } else { s.side() + s.list_w() })))
+        .Widen(x) => if s.split is .Some(g) {
+            let at = x - g.1
+            // Kept to what fits, so dragging back answers at once instead of unwinding the excess.
+            if g.0 == .Side { s.side_w = at; s.side_w = s.side() } else { s.mid_w = at - s.side(); s.mid_w = s.list_w() }
+        }
+        .LetGo => if s.split is .Some(_) { s.split = .None; s.keep_widths()? }
+        .Even(x) => { s.split = .None; if x == .Side { s.side_w = SIDE_W } else { s.mid_w = LIST_W }; s.keep_widths()? }
+        .SkipIntro => s.intro = 99.0
+        .Show(name) => {
+            let cut = name.find(" ") ?? return
+            let t = s.mail.lookup(std.text.parse_i64(name[..cut].clone()) ?? 0, name[cut + 1..].clone()) ?? return
+            s.sheet = .None
+            s.park()?
+            s.go(.Role("inbox"))
+            s.tab = -1
+            s.arrange()?
+            // Archived since it arrived, or snoozed: there is no row to open.
+            s.sel = s.entries.find_index({ e => e.thread == t }) ?? return
+            s.reveal()
+            s.reading = true
+            s.open_selected()?
+        }
+        .Move(d) => {
+            if s.len() == 0 { return }
+            let next = std.num.clamp(s.sel.to_i64() + d, 0, s.len().to_i64() - 1).to_u64()
+            if next != s.sel { s.sel = next; s.glide = false; s.reveal(); s.show()? }
+            // Reaching the end asks for older mail.
+            if s.sel + 5 >= s.len() { s.more() }
+        }
+        .Enter => { s.reading = true; s.open_selected()? }
+        .Back => {
+            if s.context is .Some(_) { s.context = .None } else if s.menu { s.menu = false } else if s.picked.len() > 0 { s.picked = Set.new() } else if s.reading && s.narrow() { s.reading = false } else if s.searching {
+                // Back to the inbox, still on the message you found if it is there.
+                let was = s.current()
+                s.go(.Role("inbox"))
+                s.arrange()?
+                s.sel = if was is .Some(r) { s.entries.find_index({ e => e.thread == r.index }) ?? 0 } else { 0 }
+                s.reveal()
+            }
+        }
+        .Do(a) => { s.sheet = .None; s.apply(a)? }
+        .Undo => if s.toast is .Some(t) {
+            let (ops, naps, draft) = (t.ops.clone(), t.naps.clone(), t.draft)
+            if draft > 0 { s.toast = .None; s.open_draft(draft)?; return }
+            if ops.len() + naps.len() == 0 { return }
+            let undone = naps.len() > 0
+            let back: Option<u32> = .None
+            for r in naps { bloodmail.store.snooze(r.account, r.thread, 0)?; s.mail.sleep(r.index, 0); back = .Some(r.index) }
+            for op in ops {
+                if bloodmail.store.undo(op)? is .Some(o) { undone = true; if o.kind == "send" { s.open_draft(o.draft)? } else { s.reload(o.ids)?; if o.kind == "move" && s.mail.find(o.ids.get(0) ?? 0) is .Some(m) { back = s.mail.lookup(m.account_id, m.thread) } } }
+            }
+            // Land on what came back, so the next key acts on it and not on its neighbour.
+            if back is .Some(t) {
+                s.arrange()?
+                if s.entries.find_index({ e => e.thread == t }) is .Some(i) { s.sel = i; s.reveal() }
+            }
+            if undone { s.toast = .None } else { s.say("Too late to undo") }
+        }
+        .Dismiss => s.toast = .None
+        .Scroll(dy) => { s.glide = false; s.top = std.num.clamp(s.top + dy, 0.0, s.max_top()); if dy > 0.0 && s.top >= s.max_top() - 400.0 { s.more() } }
+        .Toggle(i) => if i < s.items.len() { s.items[i].open = !s.items[i].open; if s.items[i].open { s.fill(i)? }; s.turned = true }
+        .Pictures(i) => if i < s.items.len() { s.items[i].pictures = true; s.turned = true }
+        .Redraw => s.turned = true
+        .Page(d) => s.effects.push(.InPage { js: "scrollBy({top: innerHeight * $d, behavior: 'smooth'})", focus: false })
+        .AskPictures => { s.ask = !s.ask; s.sheet = .None; bloodmail.store.set("pictures", if s.ask { "ask" } else { "" })?; s.open_thread = ""; s.stale = true }
+        .Link(url) => if std.text.ascii_lower_str(url).starts_with("mailto:") { s.write_to(url)? } else { s.effects.push(.Open(url)) }
+        .Look { item, file } => if item < s.items.len() && file < s.items[item].files.len() {
+            let f = s.items[item].files[file].clone()
+            s.say("Opening ${f.name}")
+            s.effects.push(.LookAt { account: s.items[item].message.account_id, message: s.items[item].message.id, index: f.index, name: f.name })
+        }
+        .Find => { s.sheet = .None; s.effects.push(.InPage { js: "openFind()", focus: true }) }
+        .Print => { s.sheet = .None; s.effects.push(.Print) }
+        .Zoom(d) => {
+            s.sheet = .None
+            s.zoom = if d == 0 { 100 } else { std.num.clamp(s.zoom + d * 10, 70, 200) }
+            bloodmail.store.set("zoom", "${s.zoom}")?
+            s.turned = true
+        }
+        .ReadAll => { s.sheet = .None; s.read_listed()? }
+        .ReadIn(p) => { if s.place != p { s.go(p); s.arrange()? }; s.read_listed()? }
+        .EmptyOut(id) => {
+            s.sheet = .None
+            let f = s.folders.find({ f => f.id == id }) ?? return
+            // Only ever these two, whatever asked.
+            if f.role != "trash" && f.role != "junk" { return }
+            s.reload(bloodmail.store.empty(f)?)?
+            s.effects.push(.Tell { account: f.account_id, cmd: .Kick })
+            s.say("Emptied ${bin_name(f)}")
+        }
+        .OnMac { login, links, notify } => {
+            s.at_login = login
+            s.mail_links = links
+            s.notify = notify
+            // Said once. After that it is your choice, and stays in Settings.
+            if !notify && s.accounts.len() > 0 && bloodmail.store.setting("told")?.is_empty() {
+                bloodmail.store.set("told", "1")?
+                s.toast = .Some(Toast { text: "Notifications are off. Press ${chord(",")} to turn them on.", until: bloodmail.store.now_ms() + 10_000 })
+            }
+        }
+        .SetMac(name) => { s.sheet = .None; s.effects.push(.SetMac(name)) }
+        .Failed(text) => s.toast = .Some(Toast { text, bad: true, until: bloodmail.store.now_ms() + 12_000 })
+        .Save { item, file } => if item < s.items.len() && file < s.items[item].files.len() {
+            let f = s.items[item].files[file].clone()
+            s.effects.push(.SaveAs { account: s.items[item].message.account_id, message: s.items[item].message.id, index: f.index, name: f.name })
+        }
+        .CopyText => if s.items.len() > 0 {
+            s.sheet = .None
+            let at = s.items.len() - 1
+            if s.items[at].body is .Some(b) { s.effects.push(.Copy(b.text.clone())); s.say("Message text copied") }
+        }
+        .Compose => { s.sheet = .None; if s.accounts.len() > 0 { let _ = s.new_draft(s.home(), Saved {}, false)? } else { s.sheet = .Setup(Setup {}) } }
+        .Reply(all) => { s.sheet = .None; s.answer(all, false)? }
+        .Forward => { s.sheet = .None; s.answer(false, true)? }
+        .Field { slot, change } => s.type_in(slot, change)?
+        .Wrote(w) => {
+            if s.compose is .Some(c) && c.id == w.id {
+                s.with_compose { mut c => c.html = w.html.clone(); c.empty = w.empty; c.dirty = true; c.original = 0; c.start = ""; if w.touched { c.fresh = false; c.error = "" } }
+            } else if w.id > 0 && sql"SELECT id, json AS name, account_id AS size FROM drafts WHERE id = ${w.id}".query_opt<FileRow>()? is .Some(row) {
+                // The last words of a draft that was closed while they were on their way.
+                let d = std.json.decode<Saved>(row.name.clone()) ?? Saved {}
+                d.html = w.html.clone()
+                let _ = sql"UPDATE drafts SET json = ${std.json.encode(d)} WHERE id = ${w.id}".exec()?
+            }
+        }
+        .Picture(p) => {
+            let data = bloodmail.mime.decode_base64(std.bytes.of_str(p.data).view_of()).into_vec()
+            let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES(${p.id}, 'picture', ${p.mime}, $data, ${p.cid})".exec()?
+        }
+        .ToBody => s.type_here()
+        // The message has the keyboard now, so no field should look as if it did.
+        .InBody => { s.suggest = []; cmds.focus(ui.Id.none()) }
+        .ToSubject => cmds.focus(compose_field("subject"))
+        .Dropped(path) => {
+            if s.accounts.len() == 0 { return }
+            if !(s.compose is .Some(c) && !c.signing) { let _ = s.new_draft(s.home(), Saved {}, false)? }
+            if s.compose is .Some(c) { s.effects.push(.AttachFiles { draft: c.id, paths: [path] }) }
+        }
+        .Signature(account) => {
+            s.sheet = .None
+            s.park()?
+            let html = bloodmail.store.setting("sign.$account")?
+            s.compose = .Some(Compose { id: 0 - account, account, empty: html.is_empty(), html, signing: true })
+        }
+        .ShowCc => { s.with_compose { mut c => c.show_cc = true }; cmds.focus(compose_field("cc")) }
+        // The page answers with the last words typed, and then `Post`.
+        .Send => if s.compose is .Some(_) { s.effects.push(.InPage { js: "ask('send')", focus: false }) }
+        .Post(at) => s.send(at)?
+        .Park => s.park()?
+        .Close => {
+            if !(s.sheet is .None) {
+                if s.sheet is .Setup(u) && u.step == .Browser { s.effects.push(.CancelBrowser) }
+                if !(s.sheet is .Setup(_)) || s.accounts.len() > 0 { s.sheet = .None }
+            } else if s.compose is .Some(_) { s.effects.push(.InPage { js: "ask('close')", focus: false }) }
+        }
+        .Discard => if s.compose is .Some(c) { drop_draft(c.id)?; s.compose = .None; s.stale = true; s.say("Draft discarded") }
+        .Attach => if s.compose is .Some(c) { s.effects.push(.Attach(c.id)) }
+        .Detach(id) => if s.compose is .Some(c) { let _ = sql"DELETE FROM draft_files WHERE id = $id".exec()?; let files = draft_files(c.id)?; s.with_compose { mut c => c.files = files.clone() } }
+        .Sender => if s.accounts.len() > 1 {
+            let ids: Vec<i64> = []
+            for a in s.accounts { ids.push(a.id) }
+            s.with_compose { mut c => let i = ids.find_index({ x => x == c.account }) ?? 0; c.account = ids[(i + 1) % ids.len()]; c.dirty = true }
+            s.turned = true
+        }
+        .Search => { s.sheet = .None; s.searching = true; s.reading = false; cmds.focus(search_field()) }
+        .Command => { s.menu = false; if s.sheet is .Palette(_) { s.sheet = .None } else { s.sheet = .Palette(Palette {}); cmds.focus(palette_field()) } }
+        .Help => s.sheet = if s.sheet is .Help { .None } else { .Help }
+        .Theme => { s.dark = !s.dark; s.sheet = .None; s.turned = true; bloodmail.store.set("theme", if s.dark { "dark" } else { "light" })? }
+        .Menu => s.menu = !s.menu
+        .NotifySettings => { s.sheet = .None; s.effects.push(.NotifySettings) }
+        .Calm => { s.calm = !s.calm; s.sheet = .None; bloodmail.store.set("motion", if s.calm { "calm" } else { "full" })? }
+        .Steer(d) => { let n = s.commands().len().to_i64(); let sh = std.mem.replace(mut s.sheet, Sheet.None); match move sh { .Palette(p) => { p.pick = std.num.clamp(p.pick.to_i64() + d, 0, std.num.max(n - 1, 0)).to_u64(); s.sheet = .Palette(move p) }, other => s.sheet = move other } }
+        .Run => if s.sheet is .Palette(p) { s.run(p.pick, mut cmds) }
+        .RunAt(i) => s.run(i, mut cmds)
+        .Choose(m) => {
+            let ready = match m { .Later => s.compose is .Some(_), .Snooze | .Move | .Sort => s.current() is .Some(_), _ => true }
+            if !ready { return }
+            // Renaming starts from the name it has.
+            let query = match m { .RenameLabel(id) => field((s.folders.find({ f => f.id == id }) ?? return).name), _ => ui.TextField {} }
+            s.sheet = .Palette(Palette { menu: m, query })
+            cmds.focus(palette_field())
+        }
+        .Snooze(until) => { s.sheet = .None; s.nap(until)? }
+        .SendAt(at) => { s.sheet = .None; s.effects.push(.InPage { js: "ask('send $at')", focus: false }) }
+        .SortAs(k) => {
+            s.sheet = .None
+            if s.items.len() == 0 { return }
+            // Your own replies say nothing about where a conversation belongs.
+            let from = (s.items.find({ x => !s.is_me(x.message.from_addr) }) ?? return).message.from_addr
+            bloodmail.store.sort_sender(from, k)?
+            for i in 0..s.mail.messages.len() { if std.text.eq_ignore_ascii_case(s.mail.messages[i].from_addr, from) { s.mail.messages[i].kind = k } }
+            s.stale = true
+            s.say("Mail from $from goes to ${bloodmail.sort.Kind.from_number(k).label()}")
+        }
+        .Tab(k) => if s.tabbed() { s.tab = k; bloodmail.store.set("inbox", "${s.tab}")?; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
+        .Leave => s.leave_list()?
+        .Mark => if s.current() is .Some(r) && r.draft == 0 { if s.picked.contains(r.index) { let _ = s.picked.remove(r.index) } else { let _ = s.picked.insert(r.index) } }
+        .Stretch(d) => if s.current() is .Some(r) && r.draft == 0 {
+            let _ = s.picked.insert(r.index)
+            s.sel = std.num.clamp(s.sel.to_i64() + d, 0, s.len().to_i64() - 1).to_u64()
+            s.reveal()
+            if s.current() is .Some(n) { let _ = s.picked.insert(n.index) }
+        }
+        .MarkAll => if s.place != .Drafts { for e in s.entries { let _ = s.picked.insert(e.thread) } }
+        .Suggest(i) => if i < s.suggest.len() {
+            let p = s.suggest[i].clone()
+            let slot = s.suggest_for
+            s.with_compose { mut c =>
+                let f = c.people(slot)
+                let next = "${f[..last_piece(f)].clone()}${if last_piece(f) > 0 { " " } else { "" }}${bloodmail.compose.write_people([p.clone()], "")}, "
+                match slot { .Cc => c.cc.set(next), .Bcc => c.bcc.set(next), _ => c.to.set(next) }
+                c.dirty = true
+                c.fresh = false
+            }
+            s.suggest = []
+        }
+        .SteerSuggest(d) => s.suggest_pick = std.num.clamp(s.suggest_pick.to_i64() + d, 0, std.num.max(s.suggest.len().to_i64() - 1, 0)).to_u64()
+        .RowMenu { row, x, y } => {
+            if row >= s.len() { return }
+            // Outside the selection, the click is about this one conversation.
+            if s.place != .Drafts && !s.picked.contains(s.entries[row].thread) { s.picked = Set.new() }
+            s.sel = row
+            s.show()?
+            s.context = .Some(Context { x, y, items: s.row_menu() })
+        }
+        .SpotMenu { spot, x, y } => { let all = s.spots(); if spot < all.len() { let items = s.spot_menu(all[spot]); if items.len() > 0 { s.context = .Some(Context { x, y, items }) } } }
+        .Pop(i) => if s.context is .Some(c) && i < c.items.len() { let next = c.items[i].msg.clone(); s.context = .None; return s.react(next, mut cmds)? }
+        .Unpop => s.context = .None
+        .MakeLabel { account, name } => { s.sheet = .None; s.effects.push(.Tell { account, cmd: .MakeFolder(name) }) }
+        .NameLabel { folder, name } => { s.sheet = .None; if s.folders.find({ f => f.id == folder }) is .Some(f) && f.name != name { s.effects.push(.Tell { account: f.account_id, cmd: .RenameFolder { folder, name } }) } }
+        .DropLabel(id) => { s.sheet = .None; if s.place == .Folder(id) { s.go(.Role("inbox")) }; if s.folders.find({ f => f.id == id }) is .Some(f) { s.effects.push(.Tell { account: f.account_id, cmd: .RemoveFolder(id) }) } }
+        .At(domain) => {
+            s.with_setup { mut u =>
+                let who = u.email.value.split("@").get(0) ?? ""
+                u.email = field("$who@$domain")
+                if who.is_empty() { u.email.selection = ui.FieldSelection {} }
+                u.error = ""
+            }
+            cmds.focus(setup_field("email"))
+        }
+        .AddAccount => { s.menu = false; s.sheet = .Setup(Setup {}); cmds.focus(setup_field("email")) }
+        .SignInAgain(id) => {
+            let a = s.accounts.find({ a => a.id == id }) ?? return
+            s.sheet = .Setup(Setup { email: field(a.email) })
+            s.next()?
+        }
+        .Next => s.next()?
+        .Restart => { s.with_setup { mut u => u.step = .Email; u.error = ""; u.password = ui.TextField {} }; cmds.focus(setup_field("email")) }
+        .UseBrowser => {
+            let .Setup(u) = s.sheet else { return }
+            let provider = (u.plan ?? return).account.provider
+            let id = bloodmail.store.setting("client.$provider")?
+            let secret = bloodmail.store.setting("secret.$provider")?
+            if id.is_empty() { s.with_setup { mut u => u.step = .Client; u.error = "" }; cmds.focus(setup_field("client")) } else { s.browser(id, secret) }
+        }
+        .UsePassword => { s.effects.push(.CancelBrowser); s.with_setup { mut u => u.step = .Password; u.error = "" }; cmds.focus(first_field(.Password)) }
+        .UseServers => { s.with_setup { mut u => u.step = .Servers; u.error = "" }; cmds.focus(first_field(.Servers)) }
+        .RemoveAccount(id) => { s.sheet = .None; if s.compose is .Some(c) && c.account == id { s.compose = .None }; s.effects.push(.Forget(id)) }
+        .Refresh => { s.sheet = .None; for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Refresh }) }; s.say("Checking for new mail") }
+    }
+    s.settle()?
+}
+
+/// Where the view puts the fields that take focus, from the window's root down.
+priv fn at(path: str) -> ui.Id { let id = ui.key("root"); for p in path.split(" ") { id = id.child(p) }; id }
+pub fn search_field() -> ui.Id { at("panes list search search-field") }
+pub fn palette_field() -> ui.Id { at("palette-lay palette palette-top palette-field") }
+pub fn compose_field(name: str) -> ui.Id { at("panes reader compose-$name-line compose-$name") }
+pub fn setup_field(name: str) -> ui.Id { at("setup-lay setup in setup-$name") }
+
+/// Where typing should go when a step of signing in appears.
+priv fn first_field(step: Step) -> ui.Id { setup_field(match step { .Email | .Looking => "email", .Servers => "imap", .Client => "client", _ => "password" }) }
+
+priv fn State.run(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) {
+    let all = s.commands()
+    s.sheet = .None
+    if i < all.len() { cmds.send(all[i].msg.clone()) }
+}
+
+priv fn State.home(s: State) -> i64 {
+    if s.current() is .Some(r) && r.account > 0 { return r.account }
+    if s.accounts.len() > 0 { s.accounts[0].id } else { 0 }
+}
+
+priv fn State.open_selected(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let r = s.current() ?? return
+    if r.draft > 0 { s.reading = false; s.open_draft(r.draft)?; return }
+    s.show()?
+    if r.unread && s.read_at == 0 { s.read_at = bloodmail.store.now_ms() }
+}
+
+priv fn State.open_draft(mut s: State, id: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if s.compose is .Some(c) && c.id == id { return }
+    s.park()?
+    let row = sql"SELECT id, json AS name, account_id AS size FROM drafts WHERE id = $id".query_opt<FileRow>()? ?? return
+    s.edit_draft(id, row.size, std.json.decode<Saved>(row.name) ?? Saved {}, false)?
+    s.stale = true
+}
+
+/// Asks for older mail in the folders on screen.
+priv fn State.more(mut s: State) {
+    for f in s.here() {
+        let x = s.folders.find({ x => x.id == f }) ?? continue
+        // One batch at a time: the wheel turns far faster than mail arrives.
+        if x.low_uid > 1 && s.digging.insert(f) { s.effects.push(.Tell { account: x.account_id, cmd: .Older(f) }) }
+    }
+}
+
+/// The conversations an action is about: the selection if there is one, else the current row.
+priv fn State.targets(s: State) -> Vec<Row> {
+    if s.picked.len() == 0 { return match s.current() { .Some(r) => [r], .None => [] } }
+    let out: Vec<Row> = []
+    for e in s.entries { if s.picked.contains(e.thread) { let m = s.mail.messages[e.newest.to_u64()]; out.push(Row { account: m.account_id, thread: m.thread.clone(), index: e.thread, unread: e.unread, starred: e.starred }) } }
+    out
+}
+
+priv fn State.apply(mut s: State, a: bloodmail.store.Action) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let all = s.targets()
+    if all.len() == 0 { return }
+    if all[0].draft > 0 { if a == .Trash { drop_draft(all[0].draft)?; s.stale = true }; return }
+    let here = s.here()
+    let act: bloodmail.store.Action = if a == .Trash && s.place == .Role("trash") { .Erase } else if a == .Star && all.all({ r => r.starred }) { .Unstar } else { a }
+    let ops: Vec<i64> = []
+    let touched: Vec<i64> = []
+    let told: Vec<i64> = []
+    for r in all {
+        let done = bloodmail.store.act(r.account, r.thread, act, here)?
+        if done.op is .Some(op) {
+            ops.push(op)
+            // Filing a snoozed conversation settles it: it must not come back later.
+            if s.mail.until(r.index) > 0 { bloodmail.store.snooze(r.account, r.thread, 0)?; s.mail.sleep(r.index, 0) }
+        }
+        for t in done.touched { touched.push(t) }
+        if done.touched.len() > 0 && !told.contains(r.account) { told.push(r.account) }
+    }
+    if act == .Unread { s.read_at = 0 }
+    if touched.len() == 0 { return }
+    s.reload(touched)?
+    // The first move to a place may have just made its folder.
+    if ops.len() > 0 { s.folders = bloodmail.store.folders()? }
+    for t in told { s.effects.push(.Tell { account: t, cmd: .Kick }) }
+    let count = if all.len() > 1 { "${all.len()} conversations " } else { "" }
+    if act != .Read && act != .Star && act != .Unstar { s.picked = Set.new() }
+    if ops.len() > 0 {
+        let text = match act { .Archive => "archived", .Trash => "moved to bin", .Junk => "marked as junk", .Inbox => "moved to inbox", _ => "moved" }
+        s.toast = .Some(Toast { text: capital("$count$text"), ops: move ops, until: bloodmail.store.now_ms() + bloodmail.store.UNDO_MS - 700 })
+        if s.narrow() { s.reading = false }
+    } else if act == .Erase { s.say(capital("${count}deleted for good")) }
+}
+
+priv fn capital(t: str) -> str { if t.is_empty() { "" } else { "${std.text.ascii_upper_str(t[..1].clone())}${t[1..].clone()}" } }
+
+/// Marks everything in the list read, one change per account.
+priv fn State.read_listed(mut s: State) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let of: Map<i64, Vec<i64>> = Map.new()
+    let n: u64 = 0
+    for e in s.entries {
+        if !e.unread { continue }
+        n += 1
+        for x in s.mail.members(e.thread) {
+            let m = s.mail.messages[x.to_u64()]
+            if m.seen { continue }
+            let ids = of.get_cloned(m.account_id) ?? []
+            ids.push(m.id)
+            of.insert(m.account_id, ids)
+        }
+    }
+    if n == 0 { s.say("Everything here is read"); return }
+    let ops: Vec<i64> = []
+    for account in of.keys() {
+        let ids = of.get_cloned(account) ?? []
+        ops.push(bloodmail.store.read_all(account, ids)?)
+        s.reload(ids)?
+        s.effects.push(.Tell { account, cmd: .Kick })
+    }
+    s.read_at = 0
+    s.toast = .Some(Toast { text: if n == 1 { "Marked as read" } else { "$n marked as read" }, ops, until: bloodmail.store.now_ms() + bloodmail.store.UNDO_MS - 700 })
+}
+
+/// Starts a message from a mailto: address, from inside a message or from another app.
+priv fn State.write_to(mut s: State, url: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.sheet = .None
+    if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}); return }
+    let rest = url[7..].clone()
+    let q = rest.find("?") ?? rest.len()
+    let to = ""
+    std.enc.push_percent_decode_lossy(mut to, rest[..q].clone())
+    let ask = if q < rest.len() { rest[q + 1..].clone() } else { "" }
+    let _ = s.new_draft(s.home(), Saved { to, cc: std.url.query_param(ask, "cc") ?? "", subject: std.url.query_param(ask, "subject") ?? "", body: (std.url.query_param(ask, "body") ?? "").replace("\r", "") }, false)?
+}
+
+/// Hides the chosen conversations until `until`, or wakes them when it is 0.
+priv fn State.nap(mut s: State, until: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let naps: Vec<Row> = []
+    for r in s.targets() { if r.draft == 0 { bloodmail.store.snooze(r.account, r.thread, until)?; s.mail.sleep(r.index, until); if until > 0 { naps.push(r.clone()) } } }
+    s.picked = Set.new()
+    s.stale = true
+    s.toast = .Some(Toast { text: if until > 0 { "Back ${time_label(until / 1000, s.now, s.zone)}" } else { "Back in the inbox" }, naps, until: bloodmail.store.now_ms() + bloodmail.store.UNDO_MS })
+}
+
+/// Brings back conversations whose time has come, unread so they are noticed.
+priv fn State.wake(mut s: State, now: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for t in s.mail.waking(now) {
+        s.mail.sleep(t, 0)
+        s.stale = true
+        if s.mail.members(t).len() == 0 { continue }
+        let m = s.mail.messages[s.mail.members(t)[0].to_u64()].clone()
+        bloodmail.store.snooze(m.account_id, m.thread, 0)?
+        s.reload(bloodmail.store.act(m.account_id, m.thread, .Unread, [])?.touched)?
+        s.effects.push(.Tell { account: m.account_id, cmd: .Kick })
+        s.effects.push(announce("Back in your inbox", m))
+    }
+}
+
+priv fn State.leave_list(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.sheet = .None
+    let it = (s.items.find({ x => x.message.leave }) ?? return).message
+    let who = if it.from_name.is_empty() { it.from_addr.clone() } else { it.from_name.clone() }
+    let w = bloodmail.store.way_out(it.id)? ?? return
+    match bloodmail.sort.exit(w.leave, w.leave_post) {
+        .Some(.Click(url)) => { s.effects.push(.Leave { url: url.clone(), who: who.clone() }); s.say("Leaving $who") }
+        .Some(.Page(url)) => { s.effects.push(.Open(url.clone())); s.say("Finish leaving $who in your browser") }
+        .Some(.Mail { to, subject }) => {
+            let a = bloodmail.store.account(it.account_id)? ?? return
+            let unique = std.enc.hex_str((try { std.sys.Random.bytes(16)? } catch { _ => fail sql.Error.Connection }).view_of())
+            let raw = bloodmail.compose.build(bloodmail.compose.Outgoing { from: bloodmail.mime.Addr { name: a.name.clone(), addr: a.email.clone() }, to: [bloodmail.mime.Addr { addr: to.clone() }], cc: [], subject: subject.clone(), text: "Please unsubscribe me.", refs: [], files: [], date: s.now, id: "$unique@${a.email.split("@").get(1) ?? "bloodmail"}" })
+            let _ = bloodmail.store.queue(a.id, bloodmail.store.Op { kind: "send", sender: a.email.clone(), rcpt: [to.clone()] }, raw.into_vec(), bloodmail.store.now_ms())?
+            s.effects.push(.Tell { account: a.id, cmd: .Kick })
+            s.say("Asked $who to stop")
+        }
+        .None => s.say("$who offers no way to unsubscribe")
+    }
+}
+
+// ---------------------------------------------------------------- address suggestions
+
+/// Where the address being typed starts, after the last separator outside quotes.
+priv fn last_piece(f: str) -> u64 {
+    let at: u64 = 0
+    let quoted = false
+    for i in 0..f.len() { let c = f.byte(i); if c == '"' { quoted = !quoted }; if (c == ',' || c == ';') && !quoted { at = i + 1 } }
+    at
+}
+
+priv fn State.gather(mut s: State) {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Contact> = []
+    for m in s.mail.messages {
+        let mine = s.is_me(m.from_addr)
+        let found = if mine { bloodmail.store.read_people(m.to_json) } else { let one: Vec<bloodmail.store.Person> = [bloodmail.store.Person { name: m.from_name.clone(), addr: m.from_addr.clone() }]; one }
+        for p in found {
+            let low = std.text.ascii_lower_str(p.addr)
+            // Nobody writes to a robot on purpose.
+            if low.is_empty() || (!mine && m.kind > 1) { continue }
+            match at.lookup(low) {
+                .Some(i) => { out[i].weight += if mine { 8 } else { 1 }; if out[i].name.is_empty() { out[i].name = p.name.clone(); out[i].low = "${std.text.lower(p.name)} $low" } }
+                .None => { at.insert(low.clone(), out.len()); out.push(Contact { name: p.name.clone(), addr: p.addr.clone(), low: "${std.text.lower(p.name)} $low", weight: if mine { 8 } else { 1 } }) }
+            }
+        }
+    }
+    out.sort_by { a, b => b.weight.cmp(a.weight) }
+    s.people = move out
+}
+
+priv fn Compose.people(c: Compose, slot: Slot) -> str { match slot { .Cc => c.cc.value.clone(), .Bcc => c.bcc.value.clone(), _ => c.to.value.clone() } }
+
+/// Gives the keyboard to the message being written.
+priv fn State.type_here(mut s: State) { s.effects.push(.InPage { js: "typeHere()", focus: true }) }
+
+/// Offers people whose name or address has a word starting with what is being typed.
+priv fn State.offer(mut s: State, slot: Slot) {
+    s.suggest = []
+    s.suggest_pick = 0
+    s.suggest_for = slot
+    let text = match s.compose { .Some(c) => c.people(slot), .None => "" }
+    let q = std.text.lower(text[last_piece(text)..].clone().trim())
+    if q.is_empty() || q.contains("<") { return }
+    if s.people.len() == 0 { s.gather() }
+    for c in s.people {
+        if s.suggest.len() == 5 { break }
+        if c.low.starts_with(q) || c.low.contains(" $q") { s.suggest.push(bloodmail.store.Person { name: c.name.clone(), addr: c.addr.clone() }) }
+    }
+}
+
+priv fn State.type_in(mut s: State, slot: Slot, change: ui.FieldChange) needs { sql.Db } fails { sql.Error } {
+    match slot {
+        .Query => {
+            let _ = s.query.apply_change(change)
+            let q = s.query.value.trim()
+            s.hits = Set.new()
+            if q.is_empty() { s.place = .Role("inbox") } else {
+                s.place = .Found
+                for id in bloodmail.store.search(q, 2000)? { let _ = s.hits.insert(id) }
+            }
+            s.sel = 0
+            s.top = 0.0
+            s.stale = true
+            s.moved = false
+        }
+        .Command => { let sh = std.mem.replace(mut s.sheet, Sheet.None); match move sh { .Palette(p) => { let _ = p.query.apply_change(change); p.pick = 0; s.sheet = .Palette(move p) }, other => s.sheet = move other } }
+        .To | .Cc | .Bcc | .Subject => {
+            s.with_compose { mut c =>
+                let _ = match slot { .To => c.to.apply_change(change), .Cc => c.cc.apply_change(change), .Bcc => c.bcc.apply_change(change), _ => c.subject.apply_change(change) }
+                c.dirty = true
+                c.fresh = false
+                c.error = ""
+            }
+            if slot != .Subject { s.offer(slot) }
+        }
+        .Email => s.with_setup { mut u => let _ = u.email.apply_change(change); u.error = "" }
+        .Imap => s.with_setup { mut u => let _ = u.imap.apply_change(change); u.error = "" }
+        .Smtp => s.with_setup { mut u => let _ = u.smtp.apply_change(change); u.error = "" }
+        .User => s.with_setup { mut u => let _ = u.user.apply_change(change); u.error = "" }
+        .Password => s.with_setup { mut u => let _ = u.password.apply_change(unmask(u.password, change)); u.error = "" }
+        .Client => s.with_setup { mut u => let _ = u.client.apply_change(change); u.error = "" }
+        .Secret => s.with_setup { mut u => let _ = u.secret.apply_change(change); u.error = "" }
+    }
+}
+
+const DOT: str = "•"
+
+priv fn chars_before(s: str, at: u64) -> u64 { let n: u64 = 0; for i in 0..std.num.min(at, s.len()) { if s.is_char_boundary(i) { n += 1 } }; n }
+
+/// What a password field shows: one dot per character, with the caret in the matching place.
+/// The password itself never reaches the screen, the clipboard or the accessibility tree.
+pub fn mask(f: ui.TextField) -> ui.TextField {
+    let w = DOT.len()
+    let sel = ui.FieldSelection { anchor: chars_before(f.value, f.selection.anchor) * w, caret: chars_before(f.value, f.selection.caret) * w }
+    ui.TextField { value: std.text.repeat(DOT, chars_before(f.value, f.value.len())), rev: f.rev, selection: sel }
+}
+
+/// Turns an edit made to the dots into the same edit of the password.
+pub fn unmask(f: ui.TextField, c: ui.FieldChange) -> ui.FieldChange {
+    ui.FieldChange { selection: ui.FieldSelection { anchor: real_offset(f.value, c.selection.anchor / DOT.len()), caret: real_offset(f.value, c.selection.caret / DOT.len()) }, ..c.clone() }
+}
+
+priv fn real_offset(s: str, chars: u64) -> u64 {
+    let left = chars
+    for i in 0..s.len() { if s.is_char_boundary(i) { if left == 0 { return i }; left -= 1 } }
+    s.len()
+}
+
+/// Reads a chosen file into the open draft.
+pub fn State.add_file(mut s: State, draft: i64, name: str, data: Vec<u8>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data) VALUES($draft, $name, ${mime_of(name)}, $data)".exec()?
+    let files = draft_files(draft)?
+    s.with_compose { mut c => if c.id == draft { c.files = files.clone(); c.error = ""; c.fresh = false } }
+}
+
+pub fn mime_of(name: str) -> str {
+    match std.text.ascii_lower_str((try name.rsplit_once(".")).ok().map({ move p => p.after.clone() }) ?? "") {
+        "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "txt" | "md" | "log" => "text/plain"
+        "csv" => "text/csv", "html" | "htm" => "text/html", "zip" => "application/zip", "mp4" => "video/mp4", "mov" => "video/quicktime", "mp3" => "audio/mpeg", "ics" => "text/calendar"
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation", _ => "application/octet-stream"
+    }
+}

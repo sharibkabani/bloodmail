@@ -1,0 +1,155 @@
+/// Submits one message (RFC 5321, 6409) with AUTH PLAIN, LOGIN or XOAUTH2.
+namespace bloodmail.smtp
+
+@derive(Eq, Show)
+pub struct Failure {
+    pub error: bloodmail.net.Error
+    /// The message had gone out when the line dropped, so the server may have accepted it.
+    /// Sending again could deliver it twice, so only a person may decide to.
+    pub unsure: bool = false
+}
+
+struct Reply { code: u32, text: str }
+
+struct Session {
+    link: bloodmail.net.Link
+    caps: Vec<str> = []
+}
+
+priv fn Session.reply(mut s: Session, mut p: bloodmail.net.Port) -> Reply needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    let text = ""
+    loop {
+        let nl = std.bytes.find_byte(s.link.rx.view_of(), 0, s.link.rx.len(), '\n')
+        if nl >= s.link.rx.len() {
+            if nl > 65_536 { fail bloodmail.net.offline("The mail server sent something unreadable.") }
+            s.link.fill(mut p, bloodmail.net.REPLY_NS)?
+            continue
+        }
+        let line = std.text.from_utf8_lossy(s.link.rx.view_of()[0..nl]).trim()
+        s.link.rx.consume(nl + 1)
+        if line.len() < 3 { fail bloodmail.net.offline("The mail server sent something unreadable.") }
+        if line.len() > 4 { if !text.is_empty() { text.push("\n") }; text.push(line[4..]) }
+        if line.len() == 3 || line.byte(3) != '-' {
+            return Reply { code: (std.text.parse_u64(line[0..3].clone()) ?? 0).to_u32(), text }
+        }
+    }
+}
+
+priv fn Session.ask(mut s: Session, mut p: bloodmail.net.Port, cmd: str) -> Reply needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    s.link.write(mut p, std.bytes.of_str("$cmd\r\n").view_of())?
+    s.reply(mut p)?
+}
+
+/// 4xx asks us to try later; 5xx is final.
+priv fn judge(r: Reply) -> bloodmail.net.Error {
+    let said = r.text.replace("\n", " ")
+    if r.code >= 400 && r.code < 500 { bloodmail.net.offline("The mail server asked to try again later: $said") } else { bloodmail.net.refused(said) }
+}
+
+priv fn Session.expect(mut s: Session, mut p: bloodmail.net.Port, cmd: str, code: u32) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    let r = s.ask(mut p, cmd)?
+    if r.code / 100 != code / 100 { fail judge(r) }
+}
+
+priv fn Session.hello(mut s: Session, mut p: bloodmail.net.Port) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    // An address literal says nothing about this machine's name.
+    let r = s.ask(mut p, "EHLO [127.0.0.1]")?
+    if r.code != 250 { fail judge(r) }
+    s.caps = std.text.ascii_upper_str(r.text).split("\n")
+}
+
+priv fn Session.sign_in(mut s: Session, mut p: bloodmail.net.Port, user: str, secret: bloodmail.imap.Secret) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    let (nul, sep) = (std.text.from_scalar(0), std.text.from_scalar(1))
+    let auth = s.caps.find({ c => c.starts_with("AUTH ") }) ?? ""
+    let r = match secret {
+        .Bearer(token) => {
+            let first = s.ask(mut p, "AUTH XOAUTH2 ${b64("user=$user${sep}auth=Bearer $token$sep$sep")}")?
+            if first.code == 334 { s.ask(mut p, "")? } else { first }
+        }
+        .Password(pw) => if auth.contains(" PLAIN") || !auth.contains(" LOGIN") { s.ask(mut p, "AUTH PLAIN ${b64("$nul$user$nul$pw")}")? } else {
+            s.expect(mut p, "AUTH LOGIN", 334)?
+            s.expect(mut p, b64(user), 334)?
+            s.ask(mut p, b64(pw))?
+        }
+    }
+    if r.code != 235 {
+        if r.code >= 400 && r.code < 500 { fail judge(r) }
+        fail bloodmail.net.Error { fault: .Auth, text: r.text.replace("\n", " ") }
+    }
+}
+
+priv fn b64(t: str) -> str { std.enc.base64_str(std.bytes.of_str(t).view_of(), .Standard) }
+
+priv fn is_ascii(s: str) -> bool { for i in 0..s.len() { if s.byte(i) > 127 { return false } }; true }
+
+/// Signs in and hangs up, to prove the settings work.
+pub fn check(mut p: bloodmail.net.Port, host: str, port: u16, security: bloodmail.net.Security, user: str, secret: bloodmail.imap.Secret) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    let s = Session { link: bloodmail.net.dial(mut p, host, port, security, .Smtp)? }
+    let done: Result<(), bloodmail.net.Error> = try s.begin(mut p, user, secret)
+    s.end(mut p)
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn Session.begin(mut s: Session, mut p: bloodmail.net.Port, user: str, secret: bloodmail.imap.Secret) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    let greeting = s.reply(mut p)?
+    if greeting.code != 220 { fail judge(greeting) }
+    s.hello(mut p)?
+    s.sign_in(mut p, user, secret)?
+}
+
+priv fn Session.end(move s: Session, mut p: bloodmail.net.Port) needs { bloodmail.imap.Wire } {
+    let _ = try s.link.write(mut p, b"QUIT\r\n")
+    let Session { link, .. } = move s
+    link.close(mut p)
+}
+
+/// Sends `raw` to every recipient or to none.
+pub fn send(mut p: bloodmail.net.Port, host: str, port: u16, security: bloodmail.net.Security, user: str, secret: bloodmail.imap.Secret,
+    from: str, rcpt: Vec<str>, raw: [u8]) needs { bloodmail.imap.Wire } fails { Failure } {
+    let s = try { Session { link: bloodmail.net.dial(mut p, host, port, security, .Smtp)? } } catch { error => fail Failure { error } }
+    let opened: Result<(), bloodmail.net.Error> = try s.envelope(mut p, user, secret, from, rcpt)
+    if opened is .Err(e) { let error = e.clone(); s.end(mut p); fail Failure { error } }
+    // From here a lost connection leaves the outcome unknown; only a reply settles it.
+    let wrote: Result<Reply, bloodmail.net.Error> = try s.body(mut p, raw)
+    s.end(mut p)
+    match wrote {
+        .Ok(r) => if r.code / 100 != 2 { fail Failure { error: judge(r) } }
+        .Err(e) => fail Failure { error: e.clone(), unsure: true }
+    }
+}
+
+priv fn Session.envelope(mut s: Session, mut p: bloodmail.net.Port, user: str, secret: bloodmail.imap.Secret, from: str, rcpt: Vec<str>) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    s.begin(mut p, user, secret)?
+    let unicode = !is_ascii(from) || rcpt.any({ r => !is_ascii(r) })
+    if unicode && !s.caps.contains("SMTPUTF8") { fail bloodmail.net.refused("Your mail server cannot send to addresses with non-English letters.") }
+    s.expect(mut p, "MAIL FROM:<$from>${if unicode { " SMTPUTF8" } else { "" }}", 250)?
+    for r in rcpt {
+        let said = s.ask(mut p, "RCPT TO:<$r>")?
+        if said.code / 100 != 2 {
+            let why = judge(said)
+            fail bloodmail.net.Error { fault: why.fault, text: "$r was not accepted: ${why.text}" }
+        }
+    }
+    s.expect(mut p, "DATA", 354)?
+}
+
+priv fn Session.body(mut s: Session, mut p: bloodmail.net.Port, raw: [u8]) -> Reply needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    s.link.write(mut p, stuffed(raw).view_of())?
+    s.reply(mut p)?
+}
+
+/// Doubles leading dots and ends with the lone dot that closes DATA.
+pub fn stuffed(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 64 + 8)
+    let i: u64 = 0
+    while i < raw.len() {
+        let nl = std.bytes.find_byte(raw, i, raw.len(), '\n')
+        let end = if nl < raw.len() { nl + 1 } else { nl }
+        if raw[i] == '.' { out.push_byte('.') }
+        out.push_bytes(raw[i..end])
+        i = end
+    }
+    if raw.len() < 2 || raw[raw.len() - 1] != '\n' { out.push_bytes(b"\r\n") }
+    out.push_bytes(b".\r\n")
+    move out
+}

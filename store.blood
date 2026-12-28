@@ -1,0 +1,671 @@
+/// The local copy of your mail, and the queue of changes the server has not heard about yet.
+/// Every action lands here first, so the interface never waits for the network.
+namespace bloodmail.store
+
+const SCHEMA: str = """
+    CREATE TABLE accounts(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, provider TEXT NOT NULL,
+      auth TEXT NOT NULL, username TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls TEXT NOT NULL,
+      smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls TEXT NOT NULL);
+    CREATE TABLE folders(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+      role TEXT NOT NULL, validity INTEGER NOT NULL DEFAULT 0, low_uid INTEGER NOT NULL DEFAULT 0,
+      remote INTEGER NOT NULL DEFAULT 1, UNIQUE(account_id, path));
+    CREATE TABLE messages(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, folder_id INTEGER NOT NULL,
+      srv_folder INTEGER NOT NULL, uid INTEGER NOT NULL, mid TEXT NOT NULL, thread TEXT NOT NULL, refs TEXT NOT NULL,
+      subject TEXT NOT NULL, from_name TEXT NOT NULL, from_addr TEXT NOT NULL, to_json TEXT NOT NULL, cc_json TEXT NOT NULL,
+      reply_to TEXT NOT NULL, date INTEGER NOT NULL, seen INTEGER NOT NULL, flagged INTEGER NOT NULL, size INTEGER NOT NULL,
+      state INTEGER NOT NULL DEFAULT 0, preview TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
+      kind INTEGER NOT NULL DEFAULT 0, leave TEXT NOT NULL DEFAULT '', leave_post TEXT NOT NULL DEFAULT '', UNIQUE(srv_folder, uid));
+    CREATE TABLE senders(addr TEXT PRIMARY KEY, kind INTEGER NOT NULL);
+    CREATE TABLE snoozes(account_id INTEGER NOT NULL, thread TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY(account_id, thread));
+    CREATE INDEX messages_mid ON messages(account_id, mid);
+    CREATE INDEX messages_thread ON messages(account_id, thread);
+    CREATE INDEX messages_state ON messages(account_id, state, date);
+    CREATE TABLE bodies(id INTEGER PRIMARY KEY, text TEXT NOT NULL, html TEXT NOT NULL);
+    CREATE TABLE inlines(message_id INTEGER NOT NULL, cid TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(message_id, cid));
+    CREATE TABLE links(account_id INTEGER NOT NULL, mid TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY(account_id, mid));
+    CREATE INDEX links_thread ON links(account_id, thread);
+    CREATE VIRTUAL TABLE search USING fts5(subject, people, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
+    CREATE TABLE ops(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, payload TEXT NOT NULL, raw BLOB,
+      run_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued');
+    CREATE TABLE drafts(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, json TEXT NOT NULL,
+      updated INTEGER NOT NULL, sending INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE draft_files(id INTEGER PRIMARY KEY AUTOINCREMENT, draft_id INTEGER NOT NULL, name TEXT NOT NULL,
+      mime TEXT NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """
+
+/// Changes whenever the sorter does, so mail already here is sorted again.
+const SORTED: str = "2"
+
+/// How long moves and sends wait before leaving this device. The undo toast is a little shorter.
+pub const UNDO_MS: i64 = 6_000
+
+/// Mail stored with no date, or one past the year 2100, takes that of the message that arrived before it.
+const REDATE: str = """
+    UPDATE messages SET date = coalesce((SELECT n.date FROM messages n WHERE n.srv_folder = messages.srv_folder AND n.uid < messages.uid
+        AND n.date > 0 AND n.date < 4102444800 ORDER BY n.uid DESC LIMIT 1), date)
+    WHERE date <= 0 OR date > 4102444800;
+    """
+
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }])?
+    if setting("sorted")? != SORTED { resort()?; set("sorted", SORTED)? }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+// ---------------------------------------------------------------- rows
+
+@derive(sql.Row, Eq, Show)
+pub struct Account {
+    pub id: i64 = 0
+    pub email: str = ""
+    pub name: str = ""
+    /// "google", "microsoft" or "other".
+    pub provider: str = "other"
+    /// "password" or "oauth".
+    pub auth: str = "password"
+    pub username: str = ""
+    pub imap_host: str = ""
+    pub imap_port: u16 = 993
+    pub imap_tls: str = "tls"
+    pub smtp_host: str = ""
+    pub smtp_port: u16 = 465
+    pub smtp_tls: str = "tls"
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Folder {
+    pub id: i64
+    pub account_id: i64
+    pub path: str
+    pub name: str
+    pub role: str
+    pub validity: i64
+    pub low_uid: i64
+    pub remote: bool
+}
+
+/// What the interface keeps in memory for every message.
+@derive(sql.Row, Eq, Show)
+pub struct Message {
+    pub id: i64
+    pub account_id: i64
+    /// Where you see it. `srv_folder` and `uid` are where the server still has it.
+    pub folder_id: i64
+    pub srv_folder: i64
+    pub uid: i64
+    pub mid: str
+    pub thread: str
+    pub subject: str
+    pub from_name: str
+    pub from_addr: str
+    pub to_json: str
+    pub date: i64
+    pub seen: bool
+    pub flagged: bool
+    /// 0: body not fetched, 1: stored, 2: the server would not give it.
+    pub state: i64
+    pub preview: str
+    pub files: str
+    /// See `sort.Kind`.
+    pub kind: i64
+    /// True when the sender offers a way to unsubscribe.
+    pub leave: bool
+}
+
+const COLS: str = "id, account_id, folder_id, srv_folder, uid, mid, thread, subject, from_name, from_addr, to_json, date, seen, flagged, state, preview, files, kind, leave <> '' AS leave"
+
+@derive(std.Json, Eq, Show)
+pub struct Person { pub name: str = "", pub addr: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct FileInfo { pub index: u64, pub name: str, pub mime: str, pub size: u64 }
+
+pub fn accounts() -> Vec<Account> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM accounts ORDER BY id".query_as<Account>()? }
+
+pub fn account(id: i64) -> Option<Account> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM accounts WHERE id = $id".query_opt<Account>()? }
+
+/// Adding an address again updates it, which is how signing in again works.
+pub fn save_account(a: Account) -> i64 needs { sql.Db } fails { sql.Error } {
+    let email = std.text.ascii_lower_str(a.email.trim())
+    let _ = sql"""
+        INSERT INTO accounts(email, name, provider, auth, username, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls)
+        VALUES($email, ${a.name}, ${a.provider}, ${a.auth}, ${a.username}, ${a.imap_host}, ${a.imap_port}, ${a.imap_tls}, ${a.smtp_host}, ${a.smtp_port}, ${a.smtp_tls})
+        ON CONFLICT(email) DO UPDATE SET name = excluded.name, provider = excluded.provider, auth = excluded.auth, username = excluded.username,
+        imap_host = excluded.imap_host, imap_port = excluded.imap_port, imap_tls = excluded.imap_tls,
+        smtp_host = excluded.smtp_host, smtp_port = excluded.smtp_port, smtp_tls = excluded.smtp_tls
+        """.exec()?
+    sql"SELECT id FROM accounts WHERE email = $email".scalar<i64>()?
+}
+
+pub fn remove_account(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"DELETE FROM search WHERE rowid IN (SELECT id FROM messages WHERE account_id = $id)".exec()?
+        let _ = sql"DELETE FROM bodies WHERE id IN (SELECT id FROM messages WHERE account_id = $id)".exec()?
+        let _ = sql"DELETE FROM inlines WHERE message_id IN (SELECT id FROM messages WHERE account_id = $id)".exec()?
+        let _ = sql"DELETE FROM draft_files WHERE draft_id IN (SELECT id FROM drafts WHERE account_id = $id)".exec()?
+        for table in ["messages", "folders", "links", "ops", "drafts", "snoozes"] { let _ = sql"DELETE FROM ${sql.ident(table)} WHERE account_id = $id".exec()? }
+        let _ = sql"DELETE FROM settings WHERE key = ${"sign.$id"}".exec()?
+        let _ = sql"DELETE FROM accounts WHERE id = $id".exec()?
+    } })?
+}
+
+pub fn folders() -> Vec<Folder> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM folders ORDER BY account_id, name COLLATE NOCASE".query_as<Folder>()? }
+
+pub fn folder(id: i64) -> Option<Folder> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM folders WHERE id = $id".query_opt<Folder>()? }
+
+/// Matches the stored folders to the server's list. Folders waiting to be created stay.
+pub fn save_folders(account: i64, list: Vec<bloodmail.imap.Folder>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let old = sql"SELECT * FROM folders WHERE account_id = $account".query_as<Folder>()?
+        let taken: Vec<str> = []
+        for f in list {
+            // One folder per role: a second "Sent" is an ordinary folder.
+            let role = if f.role.is_empty() || taken.contains(f.role) { "" } else { taken.push(f.role.clone()); f.role.clone() }
+            let _ = sql"""
+        INSERT INTO folders(account_id, path, name, role) VALUES($account, ${f.path}, ${f.name}, $role)
+        ON CONFLICT(account_id, path) DO UPDATE SET name = excluded.name, role = excluded.role, remote = 1
+        """.exec()?
+        }
+        for o in old {
+            if !o.remote {
+                // The server turned out to have its own folder for this role.
+                if taken.contains(o.role) && !list.any({ f => f.path == o.path }) { drop_folder(o.id)? }
+            } else if !list.any({ f => f.path == o.path }) { drop_folder(o.id)? }
+        }
+    } })?
+}
+
+/// The server renamed it, so the mail in it stays where it is.
+pub fn rename_folder(id: i64, path: str, name: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE folders SET path = $path, name = $name WHERE id = $id".exec()? }
+
+priv fn drop_folder(id: i64) needs { sql.Db } fails { sql.Error } {
+    forget(sql"SELECT id FROM messages WHERE srv_folder = $id".query_as<Id>()?)?
+    let _ = sql"DELETE FROM folders WHERE id = $id".exec()?
+}
+
+@derive(sql.Row, Copy) pub struct Id { pub id: i64 }
+
+priv fn forget(ids: Vec<Id>) needs { sql.Db } fails { sql.Error } {
+    for i in ids {
+        for table in ["messages", "bodies"] { let _ = sql"DELETE FROM ${sql.ident(table)} WHERE id = ${i.id}".exec()? }
+        let _ = sql"DELETE FROM search WHERE rowid = ${i.id}".exec()?
+        let _ = sql"DELETE FROM inlines WHERE message_id = ${i.id}".exec()?
+    }
+}
+
+pub fn forget_messages(ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let v: Vec<Id> = []
+    for i in ids { v.push(Id { id: i }) }
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { forget(v)? } })?
+}
+
+/// The folder for a role, invented locally when the server has none. The worker creates it on first use.
+pub fn role_folder(account: i64, role: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT id FROM folders WHERE account_id = $account AND role = $role".scalar_opt<i64>()? is .Some(id) { return id }
+    if role == "inbox" { let _ = sql"INSERT OR IGNORE INTO folders(account_id, path, name, role) VALUES($account, 'INBOX', 'Inbox', 'inbox')".exec()?; return sql"SELECT id FROM folders WHERE account_id = $account AND path = 'INBOX'".scalar<i64>()? }
+    let name = match role { "archive" => "Archive", "trash" => "Trash", "junk" => "Junk", _ => "Sent" }
+    // Servers that nest everything under INBOX refuse top-level folders.
+    let paths = sql"SELECT * FROM folders WHERE account_id = $account AND path <> 'INBOX'".query_as<Folder>()?
+    let nested = paths.len() > 0 && paths.all({ f => f.path.starts_with("INBOX.") })
+    let path = if nested { "INBOX.$name" } else { name.clone() }
+    let _ = sql"""
+        INSERT INTO folders(account_id, path, name, role, remote) VALUES($account, $path, $name, $role, 0)
+        ON CONFLICT(account_id, path) DO UPDATE SET role = excluded.role
+        """.exec()?
+    sql"SELECT id FROM folders WHERE account_id = $account AND path = $path".scalar<i64>()?
+}
+
+// ---------------------------------------------------------------- messages
+
+pub fn messages() -> Vec<Message> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(COLS)} FROM messages".query_as<Message>()? }
+
+pub fn some_messages(ids: Vec<i64>) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return [] }
+    sql"SELECT ${sql.frag(COLS)} FROM messages WHERE id IN ${sql.list(ids)}".query_as<Message>()?
+}
+
+pub fn in_folder(folder: i64) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLS)} FROM messages WHERE srv_folder = $folder ORDER BY uid".query_as<Message>()?
+}
+
+/// How many of an account's newest messages are kept whole, for instant opening and full search.
+/// Anything older is fetched when it is on screen; the server searches its text.
+pub const KEEP: i64 = 1_000
+
+/// The next messages to fetch whole, newest first.
+pub fn missing(account: i64, max_size: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for r in sql"""
+        SELECT id FROM messages WHERE account_id = $account AND state = 0 AND size < $max_size
+        AND date >= coalesce((SELECT date FROM messages WHERE account_id = $account ORDER BY date DESC LIMIT 1 OFFSET ${KEEP - 1}), 0)
+        ORDER BY date DESC LIMIT 12
+        """.query_as<Id>()? { out.push(r.id) }
+    out
+}
+
+/// Puts a message in its conversation, joining conversations it proves to be one.
+/// The answer does not depend on the order messages arrive in.
+priv fn thread_for(account: i64, mid: str, refs: Vec<str>, mut moved: Vec<i64>) -> str needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = refs.clone()
+    if !ids.contains(mid) { ids.push(mid.clone()) }
+    let found: Vec<str> = []
+    for id in ids {
+        if sql"SELECT thread FROM links WHERE account_id = $account AND mid = $id".scalar_opt<str>()? is .Some(t) { if !found.contains(t) { found.push(t.clone()) } }
+    }
+    let thread = if found.len() > 0 { found[0].clone() } else { ids[0].clone() }
+    for i in 1..std.num.max(found.len(), 1) {
+        for r in sql"SELECT id FROM messages WHERE account_id = $account AND thread = ${found[i]}".query_as<Id>()? { moved.push(r.id) }
+        let _ = sql"UPDATE messages SET thread = $thread WHERE account_id = $account AND thread = ${found[i]}".exec()?
+        let _ = sql"UPDATE links SET thread = $thread WHERE account_id = $account AND thread = ${found[i]}".exec()?
+    }
+    for id in ids { let _ = sql"INSERT OR IGNORE INTO links(account_id, mid, thread) VALUES($account, $id, $thread)".exec()? }
+    thread
+}
+
+pub struct Arrival {
+    pub uid: u32
+    pub size: u64
+    pub seen: bool
+    pub flagged: bool
+    pub mail: bloodmail.mime.Mail
+    /// Google's own category, as a `sort.Kind` number, or -1.
+    pub category: i64 = -1
+}
+
+pub struct Stored {
+    pub id: i64
+    /// Messages whose conversation changed because this one arrived, itself included.
+    pub touched: Vec<i64>
+    /// False when it was already somewhere you could have seen it. Your own copy in Sent does not count,
+    /// or mail you send yourself would never be news; nor does Gmail's All Mail, which holds everything.
+    pub first: bool
+}
+
+pub fn people(v: Vec<bloodmail.mime.Addr>) -> str {
+    let out: Vec<Person> = []
+    for a in v { out.push(Person { name: a.name.clone(), addr: a.addr.clone() }) }
+    std.json.encode(out)
+}
+
+pub fn read_people(s: str) -> Vec<Person> { std.json.decode<Vec<Person>>(s) ?? [] }
+
+/// Stores a message known only by its headers. None if it is already here.
+pub fn add(account: i64, folder: i64, a: Arrival) -> Option<Stored> needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT id FROM messages WHERE srv_folder = $folder AND uid = ${a.uid}".scalar_opt<i64>()? is .Some(_) { return .None }
+    let m = a.mail
+    // Mail without a Message-ID still needs a stable identity, so copies of it can be matched.
+    let mid = if m.message_id.is_empty() {
+        "none-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${m.date} ${m.from.addr} ${m.subject}").view_of())[0..16])}"
+    } else { m.message_id.clone() }
+    let touched: Vec<i64> = []
+    let thread = thread_for(account, mid, m.refs, mut touched)?
+    let sender = std.text.ascii_lower_str(m.from.addr)
+    let kind = sql"SELECT kind FROM senders WHERE addr = $sender".scalar_opt<i64>()? ?? (if a.category >= 0 { bloodmail.sort.from_google(a.category, m.from.addr, m.subject) } else { bloodmail.sort.classify(bloodmail.sort.Clues { from: m.from.addr.clone(), subject: m.subject.clone(), list: m.list, auto: m.auto }) }).number()
+    let elsewhere = sql"SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.account_id = $account AND m.mid = $mid AND f.role NOT IN ('sent', 'archive')".scalar<i64>()?
+    let twin = sql"SELECT id FROM messages WHERE account_id = $account AND mid = $mid ORDER BY state = 1 DESC LIMIT 1".scalar_opt<i64>()?
+    let _ = sql"""
+        INSERT INTO messages(account_id, folder_id, srv_folder, uid, mid, thread, refs, subject, from_name, from_addr, to_json, cc_json, reply_to, date, seen, flagged, size, kind, leave, leave_post)
+        VALUES($account, $folder, $folder, ${a.uid}, $mid, $thread, ${std.json.encode(m.refs)}, ${m.subject}, ${m.from.name}, ${m.from.addr},
+        ${people(m.to)}, ${people(m.cc)}, ${m.reply_to}, ${m.date}, ${a.seen}, ${a.flagged}, ${a.size}, $kind, ${m.unsubscribe}, ${m.unsubscribe_post})
+        """.exec()?
+    let id = sql"SELECT id FROM messages WHERE srv_folder = $folder AND uid = ${a.uid}".scalar<i64>()?
+    let text = ""
+    if twin is .Some(t) {
+        if body(t)? is .Some(b) {
+            let _ = sql"INSERT INTO bodies(id, text, html) VALUES($id, ${b.text}, ${b.html})".exec()?
+            let _ = sql"UPDATE messages SET state = 1, preview = (SELECT preview FROM messages WHERE id = $t), files = (SELECT files FROM messages WHERE id = $t) WHERE id = $id".exec()?
+            let _ = sql"INSERT INTO inlines(message_id, cid, data) SELECT $id, cid, data FROM inlines WHERE message_id = $t".exec()?
+            text = b.text.clone()
+        }
+    }
+    index(id, m.subject, "${m.from.name} ${m.from.addr} ${people(m.to)}", text)?
+    touched.push(id)
+    .Some(Stored { id, touched: move touched, first: elsewhere == 0 })
+}
+
+/// Stores a batch in one transaction. Returns every message that changed; `fresh` gets the unread ones never seen before.
+pub fn add_all(account: i64, folder: i64, batch: Vec<Arrival>, mut fresh: Vec<i64>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let touched: Vec<i64> = []
+        for a in batch {
+            if add(account, folder, a)? is .Some(s) {
+                if s.first && !a.seen { fresh.push(s.id) }
+                for t in s.touched { if !touched.contains(t) { touched.push(t) } }
+            }
+        }
+        touched
+    } })?
+}
+
+/// After the server moved these messages, adopts their new places. The rows keep their ids, so
+/// anything queued behind the move, and whatever is on screen, still refers to the same message.
+pub fn settle(ids: Vec<i64>, dest: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let touched = ids.clone()
+        for id in ids {
+            let rows = some_messages([id])?
+            if rows.len() == 0 || rows[0].srv_folder == dest { continue }
+            let twin = sql"SELECT ${sql.frag(COLS)} FROM messages WHERE srv_folder = $dest AND mid = ${rows[0].mid} AND id <> $id ORDER BY uid DESC LIMIT 1".query_opt<Message>()?
+            match twin {
+                .None => forget([Id { id }])?
+                .Some(t) => {
+                    forget([Id { id: t.id }])?
+                    touched.push(t.id)
+                    let _ = sql"UPDATE messages SET srv_folder = $dest, uid = ${t.uid} WHERE id = $id".exec()?
+                }
+            }
+        }
+        touched
+    } })?
+}
+
+/// Messages whose flags were changed here and not yet on the server; a sync must not undo those.
+pub fn pending_flags(account: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE account_id = $account".query_as<Queued>()? {
+        let op = std.json.decode<Op>(q.payload) ?? Op { kind: "" }
+        if op.kind == "flag" { for i in op.ids { out.push(i) } }
+    }
+    out
+}
+
+priv fn index(id: i64, subject: str, people: str, text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM search WHERE rowid = $id".exec()?
+    // Long newsletters add nothing to search past this point.
+    let head = text[0..text.floor_char_boundary(std.num.min(text.len(), 20_000))].clone()
+    let _ = sql"INSERT INTO search(rowid, subject, people, body) VALUES($id, $subject, $people, $head)".exec()?
+}
+
+@derive(sql.Row) pub struct Body { pub text: str, pub html: str }
+
+pub fn body(id: i64) -> Option<Body> needs { sql.Db } fails { sql.Error } { sql"SELECT text, html FROM bodies WHERE id = $id".query_opt<Body>()? }
+
+/// `text` is what search and previews read; for HTML-only mail it is the page's words.
+pub fn save_body(id: i64, m: bloodmail.mime.Mail, text: str) needs { sql.Db } fails { sql.Error } {
+    let files: Vec<FileInfo> = []
+    for a in m.attachments { files.push(FileInfo { index: a.index, name: a.name.clone(), mime: a.mime.clone(), size: a.size }) }
+    let n = sql"UPDATE messages SET state = 1, preview = ${preview(text)}, files = ${std.json.encode(files)} WHERE id = $id".exec()?
+    if n == 0 { return }
+    let _ = sql"DELETE FROM bodies WHERE id = $id".exec()?
+    let _ = sql"INSERT INTO bodies(id, text, html) VALUES($id, $text, ${m.html})".exec()?
+    let _ = sql"DELETE FROM inlines WHERE message_id = $id".exec()?
+    for p in m.inlines { let _ = sql"INSERT OR IGNORE INTO inlines(message_id, cid, data) VALUES($id, ${p.cid}, ${p.data})".exec()? }
+    index(id, m.subject, "${m.from.name} ${m.from.addr} ${people(m.to)}", text)?
+}
+
+@derive(sql.Row) pub struct Part { pub cid: str, pub data: Vec<u8> }
+
+/// The pictures that came with a message, for its page to show.
+pub fn inline_parts(id: i64) -> Vec<Part> needs { sql.Db } fails { sql.Error } { sql"SELECT cid, data FROM inlines WHERE message_id = $id".query_as<Part>()? }
+
+/// The first words worth showing: no quotes, links or runs of blanks.
+pub fn preview(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        if out.len() > 180 { break }
+        if line.starts_with(">") || line.starts_with("--") { continue }
+        for w in line.split_whitespace() {
+            if out.len() > 180 { break }
+            if w.starts_with("http://") || w.starts_with("https://") || w.starts_with("(http") || w.len() > 60 { continue }
+            if !out.is_empty() { out.push(" ") }
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// Every word becomes a quoted prefix, so nothing typed can act as query syntax.
+pub fn search(q: str, limit: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let terms = ""
+    let word = ""
+    for c in "$q ".chars() {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 127 { word.push_scalar(c); continue }
+        if !word.is_empty() { if !terms.is_empty() { terms.push(" ") }; terms.push("\"$word\"*"); word = "" }
+    }
+    if terms.is_empty() { return [] }
+    let out: Vec<i64> = []
+    for r in sql"SELECT rowid AS id FROM search WHERE search MATCH $terms LIMIT $limit".query_as<Id>()? { out.push(r.id) }
+    out
+}
+
+// ---------------------------------------------------------------- queued changes
+
+@derive(std.Json, Eq, Show)
+pub struct Op {
+    /// "flag", "move", "erase", "empty" or "send".
+    pub kind: str
+    pub ids: Vec<i64> = []
+    /// For a move, where each message was; for an erase, the server folder of each UID in `ids`.
+    pub from: Vec<i64> = []
+    pub to: i64 = 0
+    pub flag: str = ""
+    pub add: bool = false
+    pub draft: i64 = 0
+    pub sender: str = ""
+    pub rcpt: Vec<str> = []
+    /// The message a send replies to.
+    pub answers: i64 = 0
+}
+
+@derive(sql.Row)
+pub struct Queued { pub id: i64, pub payload: str, pub run_at: i64, pub attempts: i64 }
+
+pub fn queue(account: i64, op: Op, raw: Vec<u8>, run_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO ops(account_id, payload, raw, run_at) VALUES($account, ${std.json.encode(op)}, $raw, $run_at) RETURNING id".returning_one<Id>()?.id
+}
+
+pub fn next_op(account: i64) -> Option<Queued> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, payload, run_at, attempts FROM ops WHERE account_id = $account AND state = 'queued' ORDER BY run_at, id LIMIT 1".query_opt<Queued>()?
+}
+
+/// Takes the operation so it can no longer be undone. False if undo got there first.
+pub fn claim(id: i64) -> bool needs { sql.Db } fails { sql.Error } { sql"UPDATE ops SET state = 'running' WHERE id = $id AND state = 'queued'".exec()? == 1 }
+
+pub fn finish(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM ops WHERE id = $id".exec()? }
+
+pub fn retry(id: i64, run_at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE ops SET state = 'queued', attempts = attempts + 1, run_at = $run_at WHERE id = $id".exec()?
+}
+
+/// Lets everything waiting out its undo window go now, because the app is closing. Mail scheduled
+/// for later keeps its time.
+pub fn hurry() needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = sql"UPDATE ops SET run_at = 0 WHERE state = 'queued' AND attempts = 0 AND run_at <= ${now_ms() + UNDO_MS}".exec()? }
+
+/// Messages about to leave, which closing should wait for.
+pub fn leaving() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } { sql"SELECT count(*) FROM ops WHERE length(raw) > 0 AND attempts = 0 AND run_at <= ${now_ms()}".scalar<i64>()? }
+
+/// Undo. Returns the operation if it had not started.
+pub fn undo(id: i64) -> Option<Op> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let row = sql"SELECT id, payload, run_at, attempts FROM ops WHERE id = $id AND state = 'queued'".query_opt<Queued>()?
+        match row {
+            .None => Option<Op>.None
+            .Some(q) => {
+                finish(id)?
+                let op = std.json.decode<Op>(q.payload) ?? Op { kind: "" }
+                put_back(op)?
+                .Some(op)
+            }
+        }
+    } })?
+}
+
+/// Returns messages to where they were and drafts to the drafts list.
+pub fn put_back(op: Op) needs { sql.Db } fails { sql.Error } {
+    if op.kind == "move" { for i in 0..op.ids.len() { let _ = sql"UPDATE messages SET folder_id = ${op.from[i]} WHERE id = ${op.ids[i]}".exec()? } }
+    if op.kind == "flag" { for i in op.ids { let _ = sql"UPDATE messages SET ${sql.ident(if op.flag == "\\Seen" { "seen" } else { "flagged" })} = ${!op.add} WHERE id = $i".exec()? } }
+    if op.kind == "send" { let _ = sql"UPDATE drafts SET sending = 0 WHERE id = ${op.draft}".exec()? }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Read, Unread, Star, Unstar, Archive, Trash, Junk, Inbox, Erase, Move(i64) }
+
+pub struct Done {
+    pub touched: Vec<i64> = []
+    /// Set when the change can be undone.
+    pub op: Option<i64> = .None
+}
+
+/// Applies an action to a conversation here and queues it for the server.
+/// `here` lists the folders on screen; empty means a view across folders, such as search.
+pub fn act(account: i64, thread: str, action: Action, here: Vec<i64>) -> Done needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let all = sql"SELECT ${sql.frag(COLS)} FROM messages WHERE account_id = $account AND thread = $thread ORDER BY date DESC, id DESC".query_as<Message>()?
+        let roles: Map<i64, str> = Map.new()
+        for f in sql"SELECT * FROM folders WHERE account_id = $account".query_as<Folder>()? { roles.insert(f.id, f.role.clone()) }
+        match action {
+            .Read => mark(account, all.filter { m => !m.seen }, "\\Seen", true, now)?
+            .Unstar => mark(account, all.filter { m => m.flagged }, "\\Flagged", false, now)?
+            // These two speak about the newest message, in every folder that holds a copy.
+            .Unread | .Star => {
+                let newest = (all.find({ m => here.contains(m.folder_id) }) ?? all.get(0) ?? fail sql.Error.NotFound).mid
+                let copies = all.filter { m => m.mid == newest }
+                if action == .Star { mark(account, copies, "\\Flagged", true, now)? } else { mark(account, copies, "\\Seen", false, now)? }
+            }
+            .Erase => {
+                let gone = all.filter { m => let r = roles.lookup(m.folder_id) ?? ""; r == "trash" || r == "junk" }
+                if gone.len() == 0 { Done {} } else {
+                    let op = Op { kind: "erase" }
+                    let ids: Vec<Id> = []
+                    for m in gone { op.ids.push(m.uid); op.from.push(m.srv_folder); ids.push(Id { id: m.id }) }
+                    forget(ids)?
+                    let _ = queue(account, op, [], now)?
+                    let touched: Vec<i64> = []
+                    for m in gone { touched.push(m.id) }
+                    Done { touched: move touched }
+                }
+            }
+            _ => {
+                let dest = match action {
+                    .Archive => role_folder(account, "archive")?, .Trash => role_folder(account, "trash")?
+                    .Junk => role_folder(account, "junk")?, .Inbox => role_folder(account, "inbox")?
+                    .Move(to) => to, _ => 0
+                }
+                let picked = all.filter { m =>
+                    let r = roles.lookup(m.folder_id) ?? ""
+                    let mine = r == "sent" || r == "drafts"
+                    m.folder_id != dest && (here.contains(m.folder_id) || match action {
+                        // Binning a conversation takes all of it except what you wrote.
+                        .Trash | .Junk => !mine && r != "trash" && r != "junk"
+                        .Archive => here.len() == 0 && r == "inbox"
+                        _ => here.len() == 0 && !mine
+                    })
+                }
+                if picked.len() == 0 { Done {} } else {
+                    let op = Op { kind: "move", to: dest }
+                    for m in picked {
+                        op.ids.push(m.id)
+                        op.from.push(m.folder_id)
+                        let _ = sql"UPDATE messages SET folder_id = $dest WHERE id = ${m.id}".exec()?
+                    }
+                    let touched = op.ids.clone()
+                    Done { op: .Some(queue(account, op, [], now + UNDO_MS)?), touched: move touched }
+                }
+            }
+        }
+    } })?
+}
+
+/// Marks these messages of one account read, in one change that can be undone.
+pub fn read_all(account: i64, ids: Vec<i64>) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        for i in ids { let _ = sql"UPDATE messages SET seen = 1 WHERE id = $i".exec()? }
+        queue(account, Op { kind: "flag", ids: ids.clone(), flag: "\\Seen", add: true }, [], now_ms() + UNDO_MS)?
+    } })?
+}
+
+/// Deletes everything in a folder for good, here and on the server, including mail too old to be
+/// stored here. Returns what left this device.
+pub fn empty(f: Folder) -> Vec<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let gone: Vec<Id> = []
+        // Mail binned a moment ago may still be elsewhere on the server.
+        let stray = Op { kind: "erase" }
+        for m in sql"SELECT ${sql.frag(COLS)} FROM messages WHERE folder_id = ${f.id}".query_as<Message>()? {
+            gone.push(Id { id: m.id })
+            if m.srv_folder != f.id { stray.ids.push(m.uid); stray.from.push(m.srv_folder) }
+        }
+        forget(gone)?
+        if stray.ids.len() > 0 { let _ = queue(f.account_id, stray, [], now_ms())? }
+        if f.remote { let _ = queue(f.account_id, Op { kind: "empty", to: f.id }, [], now_ms())? }
+        let out: Vec<i64> = []
+        for g in gone { out.push(g.id) }
+        out
+    } })?
+}
+
+priv fn mark(account: i64, ms: Vec<Message>, flag: str, on: bool, now: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    if ms.len() == 0 { return Done {} }
+    let ids: Vec<i64> = []
+    for m in ms { ids.push(m.id) }
+    let col = if flag == "\\Seen" { "seen" } else { "flagged" }
+    let _ = sql"UPDATE messages SET ${sql.ident(col)} = $on WHERE id IN ${sql.list(ids)}".exec()?
+    let _ = queue(account, Op { kind: "flag", ids: ids.clone(), flag: flag.clone(), add: on }, [], now)?
+    Done { touched: move ids }
+}
+
+// ---------------------------------------------------------------- sorting and snoozing
+
+/// Remembers that a sender belongs in `kind`, and moves everything already here from them.
+pub fn sort_sender(addr: str, kind: i64) needs { sql.Db } fails { sql.Error } {
+    let who = std.text.ascii_lower_str(addr)
+    let _ = sql"INSERT INTO senders(addr, kind) VALUES($who, $kind) ON CONFLICT(addr) DO UPDATE SET kind = excluded.kind".exec()?
+    let _ = sql"UPDATE messages SET kind = $kind WHERE from_addr = $addr COLLATE NOCASE".exec()?
+}
+
+/// Senders you placed yourself.
+priv fn placed() -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out: Set<str> = Set.new()
+    for r in sql"SELECT addr AS cid, x'' AS data FROM senders".query_as<Part>()? { let _ = out.insert(r.cid.clone()) }
+    out
+}
+
+/// Sorts everything here again after the sorter changed.
+priv fn resort() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let mine = placed()?
+        for m in messages()? {
+            if mine.contains(std.text.ascii_lower_str(m.from_addr)) { continue }
+            let kind = bloodmail.sort.classify(bloodmail.sort.Clues { from: m.from_addr.clone(), subject: m.subject.clone(), list: m.leave || m.kind == 2, auto: m.kind == 3 }).number()
+            if kind != m.kind { let _ = sql"UPDATE messages SET kind = $kind WHERE id = ${m.id}".exec()? }
+        }
+    } })?
+}
+
+/// Brings a Gmail inbox in line with Google's categories, by UID. Returns what changed.
+pub fn recategorize(folder: i64, of: Map<i64, i64>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let mine = placed()?
+        let changed: Vec<i64> = []
+        for m in in_folder(folder)? {
+            if mine.contains(std.text.ascii_lower_str(m.from_addr)) { continue }
+            let kind = bloodmail.sort.from_google(of.lookup(m.uid) ?? 0, m.from_addr, m.subject).number()
+            if kind != m.kind { let _ = sql"UPDATE messages SET kind = $kind WHERE id = ${m.id}".exec()?; changed.push(m.id) }
+        }
+        changed
+    } })?
+}
+
+@derive(sql.Row) pub struct Snooze { pub account_id: i64, pub thread: str, pub until: i64 }
+
+pub fn snoozes() -> Vec<Snooze> needs { sql.Db } fails { sql.Error } { sql"SELECT account_id, thread, until FROM snoozes".query_as<Snooze>()? }
+
+/// `until` is in Unix milliseconds; 0 wakes the conversation now.
+pub fn snooze(account: i64, thread: str, until: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM snoozes WHERE account_id = $account AND thread = $thread".exec()?
+    if until > 0 { let _ = sql"INSERT INTO snoozes(account_id, thread, until) VALUES($account, $thread, $until)".exec()? }
+}
+
+@derive(sql.Row) pub struct Leave { pub leave: str, pub leave_post: str }
+pub fn way_out(id: i64) -> Option<Leave> needs { sql.Db } fails { sql.Error } { sql"SELECT leave, leave_post FROM messages WHERE id = $id AND leave <> ''".query_opt<Leave>()? }
+
+// ---------------------------------------------------------------- settings
+
+pub fn setting(key: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()? ?? "" }
+
+pub fn set(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO settings(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}

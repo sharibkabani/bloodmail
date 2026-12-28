@@ -1,0 +1,549 @@
+/// IMAP4rev1 (RFC 3501) with IDLE, MOVE, UIDPLUS, SPECIAL-USE, ID and XOAUTH2.
+/// The reader is separate from the socket so it can be tested on bytes alone.
+namespace bloodmail.imap
+
+/// A parsed value. Strings are ranges into the receive buffer, so message bodies are never copied here.
+pub enum Item {
+    Nil
+    Atom(str)
+    Text { from: u64, to: u64 }
+    List(Vec<Item>)
+}
+
+const MAX_NEST: u64 = 24
+/// One response may not exceed this; past it the server is broken or hostile.
+const MAX_RESPONSE: u64 = 96_000_000
+
+/// Where the first complete response in `buf[from..]` ends, following literals, or None if more must arrive.
+pub fn response_end(buf: [u8], from: u64) -> Option<u64> {
+    let i = from
+    loop {
+        let nl = std.bytes.find_byte(buf, i, buf.len(), '\n')
+        if nl >= buf.len() { return .None }
+        match literal(buf, i, nl) {
+            .Some(n) => {
+                if n > MAX_RESPONSE || buf.len() - nl - 1 < n { return .None }
+                i = nl + 1 + n
+            }
+            .None => return .Some(nl + 1)
+        }
+    }
+}
+
+/// The size in a trailing `{123}` or `{123+}` on the line `buf[from..nl]`.
+priv fn literal(buf: [u8], from: u64, nl: u64) -> Option<u64> {
+    let e = if nl > from && buf[nl - 1] == '\r' { nl - 1 } else { nl }
+    if e < from + 3 || buf[e - 1] != '}' { return .None }
+    let i = e - 1
+    if buf[i - 1] == '+' { i -= 1 }
+    let stop = i
+    while i > from && buf[i - 1] >= '0' && buf[i - 1] <= '9' { i -= 1 }
+    if i == stop || i == from || buf[i - 1] != '{' || stop - i > 10 { return .None }
+    let n: u64 = 0
+    for k in i..stop { n = n * 10 + (buf[k] - '0').to_u64() }
+    .Some(n)
+}
+
+/// Parses one response, `buf[from..end]`, into its items.
+pub fn items(buf: [u8], from: u64, end: u64) -> Vec<Item> {
+    let at = from
+    read_list(buf, mut at, end, 0)
+}
+
+priv fn read_list(buf: [u8], mut at: u64, end: u64, depth: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    while at < end {
+        let c = buf[at]
+        if c == ' ' || c == '\r' || c == '\n' { at += 1; continue }
+        if c == ')' { at += 1; if depth > 0 { return out }; continue }
+        if c == '(' {
+            at += 1
+            if depth >= MAX_NEST { at = end; return out }
+            out.push(.List(read_list(buf, mut at, end, depth + 1)))
+            continue
+        }
+        if c == '"' {
+            at += 1
+            let start = at
+            while at < end && buf[at] != '"' { at += if buf[at] == '\\' && at + 1 < end { 2 } else { 1 } }
+            out.push(.Text { from: start, to: std.num.min(at, end) })
+            at += 1
+            continue
+        }
+        if c == '{' {
+            let nl = std.bytes.find_byte(buf, at, end, '\n')
+            if literal(buf, at, nl) is .Some(n) && nl < end && end - nl - 1 >= n {
+                out.push(.Text { from: nl + 1, to: nl + 1 + n })
+                at = nl + 1 + n
+                continue
+            }
+        }
+        // An atom. Brackets nest inside it: BODY[HEADER.FIELDS (SUBJECT)] is one atom.
+        let start = at
+        let brackets: u64 = 0
+        while at < end {
+            let b = buf[at]
+            if b == '[' { brackets += 1 } else if b == ']' && brackets > 0 { brackets -= 1 }
+            else if b == '\r' || b == '\n' || (brackets == 0 && (b == ' ' || b == '(' || b == ')')) { break }
+            at += 1
+        }
+        if at == start { at += 1; continue }
+        let word = std.text.from_utf8_lossy(buf[start..at])
+        out.push(if std.text.eq_ignore_ascii_case(word, "nil") { Item.Nil } else { Item.Atom(word) })
+    }
+    out
+}
+
+pub fn Item.atom(i: Item) -> str { match i { .Atom(s) => s.clone(), _ => "" } }
+
+/// The text of an atom or string, with quoted escapes removed.
+pub fn Item.text(i: Item, buf: [u8]) -> str {
+    match i {
+        .Atom(s) => s.clone()
+        .Text { from, to } => {
+            let out = std.bytes.Bytes.new()
+            let k = from
+            let quoted = from > 0 && buf[from - 1] == '"'
+            while k < to {
+                if quoted && buf[k] == '\\' && k + 1 < to { k += 1 }
+                out.push_byte(buf[k])
+                k += 1
+            }
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        _ => ""
+    }
+}
+
+pub fn Item.number(i: Item) -> u64 { match i { .Atom(s) => std.text.parse_u64(s) ?? 0, _ => 0 } }
+
+// ---------------------------------------------------------------- names and sets
+
+/// The other way: a name typed here as the server wants it.
+pub fn encode_name(s: str) -> str {
+    let out = ""
+    let wide: Vec<u8> = []
+    for c in "$s\0".chars() {
+        let plain = c >= 0x20 && c <= 0x7E
+        if !plain && c != 0 {
+            let n: u32 = c
+            let units: [u32; 2] = if n >= 0x10000 { [0xD800 + ((n - 0x10000) >> 10), 0xDC00 + ((n - 0x10000) & 0x3FF)] } else { [n, 0] }
+            for u in units { if u > 0 { wide.push((u >> 8).to_u8()); wide.push((u & 0xFF).to_u8()) } }
+            continue
+        }
+        if wide.len() > 0 {
+            out.push("&${std.enc.base64_str(wide.view_of(), .StandardNoPad).replace("/", ",")}-")
+            wide = []
+        }
+        if c == '&' { out.push("&-") } else if c != 0 { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Decodes modified UTF-7 (RFC 3501 5.1.3), how IMAP writes folder names.
+pub fn decode_name(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let amp = s.find_from("&", i) ?? s.len()
+        out.push(s[i..amp])
+        if amp >= s.len() { break }
+        let dash = s.find_from("-", amp) ?? return s.clone()
+        if dash == amp + 1 { out.push("&") } else {
+            let packed = std.bytes.of_str(s[amp + 1..dash].clone().replace(",", "/"))
+            let bytes = bloodmail.mime.decode_base64(packed.view_of())
+            let k: u64 = 0
+            while k + 1 < bytes.len() {
+                let unit = bytes.byte(k).to_u32() * 256 + bytes.byte(k + 1).to_u32()
+                k += 2
+                if unit >= 0xD800 && unit < 0xDC00 && k + 1 < bytes.len() {
+                    let low = bytes.byte(k).to_u32() * 256 + bytes.byte(k + 1).to_u32()
+                    if low >= 0xDC00 && low < 0xE000 { unit = 0x10000 + (unit - 0xD800) * 1024 + (low - 0xDC00); k += 2 }
+                }
+                out.push_scalar(if unit >= 0xD800 && unit < 0xE000 { 0xFFFD } else { unit })
+            }
+        }
+        i = dash + 1
+    }
+    out
+}
+
+/// Quotes a string for a command. Line breaks cannot be quoted, so they are refused.
+pub fn quote(s: str) -> str fails { bloodmail.net.Error } {
+    let out = "\""
+    for i in 0..s.len() { if s.byte(i) == '\r' || s.byte(i) == '\n' || s.byte(i) == 0 { fail bloodmail.net.refused("That contains a character mail servers do not allow.") } }
+    out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"")
+    out
+}
+
+/// `[1,2,3,7]` as `1:3,7`. Input need not be sorted.
+pub fn uid_set(uids: Vec<u32>) -> str {
+    let v = uids.clone()
+    v.sort()
+    let out = ""
+    let i: u64 = 0
+    while i < v.len() {
+        let j = i
+        while j + 1 < v.len() && v[j + 1] - v[j] <= 1 { j += 1 }
+        if !out.is_empty() { out.push(",") }
+        out.push("${v[i]}")
+        if v[j] != v[i] { out.push(":${v[j]}") }
+        i = j + 1
+    }
+    out
+}
+
+/// What a folder is for: from SPECIAL-USE flags, else from the names servers commonly use.
+pub fn role(flags: Vec<str>, path: str, delim: str) -> str {
+    if std.text.eq_ignore_ascii_case(path, "inbox") { return "inbox" }
+    for f in flags {
+        match std.text.ascii_lower_str(f) {
+            "\\sent" => return "sent", "\\drafts" => return "drafts", "\\trash" => return "trash",
+            "\\junk" => return "junk", "\\archive" | "\\all" => return "archive",
+            // Gmail's Starred and Important are views of mail that already lives elsewhere.
+            "\\flagged" | "\\important" => return "hidden", _ => {}
+        }
+    }
+    let parts: Vec<str> = if delim.is_empty() { [path.clone()] } else { path.split(delim) }
+    if parts.len() > 2 { return "" }
+    match std.text.ascii_lower_str(decode_name(parts[parts.len() - 1])) {
+        "sent" | "sent items" | "sent messages" | "sent mail" => "sent"
+        "drafts" | "draft" => "drafts"
+        "trash" | "deleted items" | "deleted messages" | "bin" => "trash"
+        "junk" | "spam" | "junk email" | "junk e-mail" | "bulk mail" => "junk"
+        "archive" | "archives" => "archive"
+        _ => ""
+    }
+}
+
+// ---------------------------------------------------------------- session
+
+/// How to prove who we are. A bearer token is an OAuth access token.
+pub enum Secret { Password(str), Bearer(str) }
+
+pub struct Session {
+    priv link: bloodmail.net.Link
+    priv tag: u64 = 0
+    priv caps: Vec<str> = []
+    /// How long to wait for an answer before calling the connection dead.
+    pub patience: u64 = bloodmail.net.REPLY_NS
+}
+
+pub struct Folder {
+    pub path: str
+    pub name: str
+    pub role: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mailbox {
+    pub exists: u64 = 0
+    pub validity: u32 = 0
+    pub next: u32 = 0
+}
+
+/// One message from a FETCH. `body` is a range into the buffer passed alongside.
+pub struct Fetched {
+    pub uid: u32 = 0
+    pub seen: bool = false
+    pub flagged: bool = false
+    pub deleted: bool = false
+    pub size: u64 = 0
+    /// When the server got it, for mail that does not say when it was sent.
+    pub arrived: i64 = 0
+    pub has_flags: bool = false
+    pub body: Option<(u64, u64)> = .None
+}
+
+/// Every service a connection touches, spelled once.
+pub bundle Wire = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, bloodmail.mac.Net }
+
+pub fn Session.has(s: Session, cap: str) -> bool { s.caps.contains(cap) }
+
+pub fn Session.close(move s: Session, mut p: bloodmail.net.Port) needs { std.sys.Net, std.sys.Poll } {
+    let Session { link, .. } = move s
+    link.close(mut p)
+}
+
+/// Connects and signs in.
+pub fn open(mut p: bloodmail.net.Port, host: str, port: u16, security: bloodmail.net.Security, user: str, secret: Secret) -> Session
+    needs { Wire } fails { bloodmail.net.Error } {
+    let s = Session { link: bloodmail.net.dial(mut p, host, port, security, .Imap)? }
+    let ready: Result<(), bloodmail.net.Error> = try s.sign_in(mut p, user, secret)
+    if ready is .Err(e) { let why = e.clone(); s.close(mut p); fail why }
+    move s
+}
+
+priv fn Session.sign_in(mut s: Session, mut p: bloodmail.net.Port, user: str, secret: Secret)
+    needs { Wire } fails { bloodmail.net.Error } {
+    let _ = s.next(mut p)? // greeting
+    s.pop()
+    s.learn(mut p)?
+    let nul = std.text.from_scalar(0)
+    let tried: Result<(), bloodmail.net.Error> = match secret {
+        .Bearer(token) => { let sep = std.text.from_scalar(1); try s.authenticate(mut p, "XOAUTH2", "user=$user${sep}auth=Bearer $token$sep$sep") }
+        .Password(pw) => if s.has("AUTH=PLAIN") { try s.authenticate(mut p, "PLAIN", "$nul$user$nul$pw") }
+            else { try s.run(mut p, "LOGIN ${quote(user)?} ${quote(pw)?}", { _, _ => () }) }
+    }
+    if tried is .Err(e) {
+        if e.fault == .Refused { fail bloodmail.net.Error { fault: .Auth, text: e.text.clone() } }
+        fail e.clone()
+    }
+    s.learn(mut p)?
+    // Some providers refuse to open folders until the client names itself.
+    if s.has("ID") { let _ = try s.run(mut p, "ID (\"name\" \"Bloodmail\")", { _, _ => () }) }
+}
+
+priv fn Session.learn(mut s: Session, mut p: bloodmail.net.Port) needs { Wire } fails { bloodmail.net.Error } {
+    let caps: Vec<str> = []
+    s.run(mut p, "CAPABILITY", { _, v =>
+        if v.len() > 1 && v[1].atom() == "CAPABILITY" { for i in 2..v.len() { caps.push(std.text.ascii_upper_str(v[i].atom())) } }
+    })?
+    s.caps = move caps
+}
+
+/// Waits until `rx` starts with a whole response. Returns its length.
+priv fn Session.next(mut s: Session, mut p: bloodmail.net.Port) -> u64 needs { Wire } fails { bloodmail.net.Error } {
+    loop {
+        if response_end(s.link.rx.view_of(), 0) is .Some(end) { return end }
+        if s.link.rx.len() > MAX_RESPONSE { fail bloodmail.net.offline("The server sent a response that was too large.") }
+        s.link.fill(mut p, s.patience)?
+    }
+}
+
+/// Drops the first response from the buffer.
+priv fn Session.pop(mut s: Session) {
+    if response_end(s.link.rx.view_of(), 0) is .Some(end) { s.link.rx.consume(end) }
+}
+
+priv fn Session.send(mut s: Session, mut p: bloodmail.net.Port, cmd: str) -> str needs { Wire } fails { bloodmail.net.Error } {
+    s.tag += 1
+    let tag = "B${s.tag}"
+    s.link.write(mut p, std.bytes.of_str("$tag $cmd\r\n").view_of())?
+    tag
+}
+
+/// Runs a command to completion, handing each untagged response to `on`.
+pub fn Session.run(mut s: Session, mut p: bloodmail.net.Port, cmd: str, on: ([u8], Vec<Item>) -> ()) needs { Wire } fails { bloodmail.net.Error } {
+    let tag = s.send(mut p, cmd)?
+    s.finish(mut p, tag, on)?
+}
+
+priv fn Session.finish(mut s: Session, mut p: bloodmail.net.Port, tag: str, on: ([u8], Vec<Item>) -> ()) needs { Wire } fails { bloodmail.net.Error } {
+    loop {
+        let end = s.next(mut p)?
+        let v = items(s.link.rx.view_of(), 0, end)
+        let first = if v.len() > 0 { v[0].atom() } else { "" }
+        if first == tag {
+            let status = if v.len() > 1 { std.text.ascii_upper_str(v[1].atom()) } else { "" }
+            let said = std.text.from_utf8_lossy(s.link.rx.view_of()[0..end]).trim()
+            s.link.rx.consume(end)
+            if status == "OK" { return }
+            fail bloodmail.net.refused(plain_reason(said))
+        }
+        if first == "*" { on(s.link.rx.view_of(), v) }
+        s.link.rx.consume(end)
+    }
+}
+
+/// `B3 NO [CODE] Sentence.` without the machine parts.
+priv fn plain_reason(line: str) -> str {
+    let words = std.text.splitn(line, " ", 3)
+    let rest = if words.len() == 3 { words[2].trim() } else { "The server refused without saying why." }
+    if rest.starts_with("[") { let close = rest.find("]") ?? return rest; rest[close + 1..].trim() } else { rest }
+}
+
+/// Waits for `+`, the server's go-ahead. False means the command already ended.
+priv fn Session.go_ahead(mut s: Session, mut p: bloodmail.net.Port, tag: str) -> bool needs { Wire } fails { bloodmail.net.Error } {
+    loop {
+        let end = s.next(mut p)?
+        let v = items(s.link.rx.view_of(), 0, end)
+        let first = if v.len() > 0 { v[0].atom() } else { "" }
+        if first == tag { return false }
+        s.link.rx.consume(end)
+        if first.starts_with("+") { return true }
+    }
+}
+
+priv fn Session.authenticate(mut s: Session, mut p: bloodmail.net.Port, mech: str, payload: str) needs { Wire } fails { bloodmail.net.Error } {
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .Standard)
+    let tag = if s.has("SASL-IR") { s.send(mut p, "AUTHENTICATE $mech $b64")? } else {
+        let t = s.send(mut p, "AUTHENTICATE $mech")?
+        if s.go_ahead(mut p, t)? { s.link.write(mut p, std.bytes.of_str("$b64\r\n").view_of())? }
+        t
+    }
+    // XOAUTH2 reports failure as a challenge that wants an empty answer before the real NO.
+    if s.go_ahead(mut p, tag)? { s.link.write(mut p, b"\r\n")? }
+    s.finish(mut p, tag, { _, _ => () })?
+}
+
+pub fn Session.folders(mut s: Session, mut p: bloodmail.net.Port) -> Vec<Folder> needs { Wire } fails { bloodmail.net.Error } {
+    let out: Vec<Folder> = []
+    s.run(mut p, "LIST \"\" \"*\"", { buf, v =>
+        if v.len() > 4 && v[1].atom() == "LIST" {
+            let flags: Vec<str> = []
+            if v[2] is .List(fs) { for f in fs { flags.push(f.atom()) } }
+            let selectable = !flags.any({ f => std.text.eq_ignore_ascii_case(f, "\\noselect") || std.text.eq_ignore_ascii_case(f, "\\nonexistent") })
+            let delim = v[3].text(buf)
+            let path = v[4].text(buf)
+            let kind = role(flags, path, delim)
+            if selectable && kind != "hidden" && !path.is_empty() {
+                let shown = decode_name(path)
+                if delim.len() > 0 && shown.starts_with("INBOX$delim") { shown = shown[6..].clone() }
+                if shown.starts_with("[Gmail]/") { shown = shown[8..].clone() }
+                out.push(Folder { path, name: if kind == "inbox" { "Inbox" } else { shown }, role: kind })
+            }
+        }
+    })?
+    out
+}
+
+pub fn Session.select(mut s: Session, mut p: bloodmail.net.Port, path: str) -> Mailbox needs { Wire } fails { bloodmail.net.Error } {
+    let m = Mailbox {}
+    s.run(mut p, "SELECT ${quote(path)?}", { buf, v =>
+        if v.len() > 2 && v[2].atom() == "EXISTS" { m.exists = v[1].number() }
+        // `* OK [UIDVALIDITY 5] text` reads as one bracketed atom.
+        if v.len() > 2 {
+            let code = v[2].atom()
+            if code.starts_with("[UIDVALIDITY ") { m.validity = code_number(code) }
+            if code.starts_with("[UIDNEXT ") { m.next = code_number(code) }
+        }
+        let _ = buf
+    })?
+    m
+}
+
+priv fn code_number(code: str) -> u32 {
+    let words = code.replace("]", "").split(" ")
+    (std.text.parse_u64(words.get(1) ?? "") ?? 0).to_u32()
+}
+
+pub fn Session.search(mut s: Session, mut p: bloodmail.net.Port, query: str) -> Vec<u32> needs { Wire } fails { bloodmail.net.Error } {
+    let out: Vec<u32> = []
+    s.run(mut p, "UID SEARCH $query", { _, v =>
+        if v.len() > 1 && v[1].atom() == "SEARCH" { for i in 2..v.len() { let n = v[i].number(); if n > 0 { out.push(n.to_u32()) } } }
+    })?
+    out.sort()
+    out
+}
+
+/// Reads "27-Dec-2026 20:31:00 +0100", whose zone may hold a dash that has to stay.
+priv fn arrival(s: str) -> i64 {
+    let words = s.split_whitespace()
+    bloodmail.mime.date("${(words.get(0) ?? "").replace("-", " ")} ${words.get(1) ?? ""} ${words.get(2) ?? ""}")
+}
+
+test "an arrival time keeps its zone" { assert arrival(" 7-Dec-2026 20:31:00 -0500") == bloodmail.mime.date("Mon, 7 Dec 2026 20:31:00 -0500") && arrival("") == 0 }
+
+/// Several searches at once. All are asked before the first answer is read, which saves the trips between.
+pub fn Session.searches(mut s: Session, mut p: bloodmail.net.Port, queries: Vec<str>) -> Vec<Vec<u32>> needs { Wire } fails { bloodmail.net.Error } {
+    let tags: Vec<str> = []
+    for q in queries { tags.push(s.send(mut p, "UID SEARCH $q")?) }
+    let out: Vec<Vec<u32>> = []
+    let refused: Option<bloodmail.net.Error> = .None
+    for t in tags {
+        let hits: Vec<u32> = []
+        let r: Result<(), bloodmail.net.Error> = try s.finish(mut p, t, { _, v =>
+            if v.len() > 1 && v[1].atom() == "SEARCH" { for i in 2..v.len() { let n = v[i].number(); if n > 0 { hits.push(n.to_u32()) } } }
+        })
+        // The other answers are already on their way, so read them all before giving up.
+        if r is .Err(e) { if e.fault == .Refused { refused = .Some(e.clone()) } else { fail e.clone() } }
+        out.push(hits)
+    }
+    if refused is .Some(e) { fail e.clone() }
+    out
+}
+
+/// Fetches `what` for a UID set. `on` gets each message and the buffer its body range points into.
+pub fn Session.fetch(mut s: Session, mut p: bloodmail.net.Port, set: str, what: str, on: (Fetched, [u8]) -> ()) needs { Wire } fails { bloodmail.net.Error } {
+    if set.is_empty() { return }
+    s.run(mut p, "UID FETCH $set $what", { buf, v =>
+        if v.len() > 3 && v[2].atom() == "FETCH" && v[3] is .List(f) {
+            let m = Fetched {}
+            let i: u64 = 0
+            while i + 1 < f.len() {
+                let key = std.text.ascii_upper_str(f[i].atom())
+                if key == "UID" { m.uid = f[i + 1].number().to_u32() }
+                else if key == "RFC822.SIZE" { m.size = f[i + 1].number() }
+                else if key == "INTERNALDATE" { m.arrived = arrival(f[i + 1].text(buf)) }
+                else if key == "FLAGS" {
+                    m.has_flags = true
+                    if f[i + 1] is .List(fs) { for x in fs { match std.text.ascii_lower_str(x.atom()) { "\\seen" => m.seen = true, "\\flagged" => m.flagged = true, "\\deleted" => m.deleted = true, _ => {} } } }
+                }
+                else if key.starts_with("BODY[") { if f[i + 1] is .Text { from, to } { m.body = .Some((from, to)) } }
+                i += 2
+            }
+            // Servers may volunteer flag changes for other messages mid-fetch; those carry no UID.
+            if m.uid > 0 { on(m, buf) }
+        }
+    })?
+}
+
+pub fn Session.flag(mut s: Session, mut p: bloodmail.net.Port, set: str, flag: str, add: bool) needs { Wire } fails { bloodmail.net.Error } {
+    let sign = if add { "+" } else { "-" }
+    s.run(mut p, "UID STORE $set ${sign}FLAGS.SILENT ($flag)", { _, _ => () })?
+}
+
+pub fn Session.duplicate(mut s: Session, mut p: bloodmail.net.Port, set: str, to: str) needs { Wire } fails { bloodmail.net.Error } {
+    s.run(mut p, "UID COPY $set ${quote(to)?}", { _, _ => () })?
+}
+
+/// Moves messages out of the selected folder.
+pub fn Session.shift(mut s: Session, mut p: bloodmail.net.Port, set: str, to: str) needs { Wire } fails { bloodmail.net.Error } {
+    if s.has("MOVE") { s.run(mut p, "UID MOVE $set ${quote(to)?}", { _, _ => () })?; return }
+    s.duplicate(mut p, set, to)?
+    s.erase(mut p, set)?
+}
+
+/// Deletes for good. Without UIDPLUS a plain EXPUNGE could also remove messages another client
+/// marked, so they are only marked here and stay hidden.
+pub fn Session.erase(mut s: Session, mut p: bloodmail.net.Port, set: str) needs { Wire } fails { bloodmail.net.Error } {
+    s.flag(mut p, set, "\\Deleted", true)?
+    if s.has("UIDPLUS") { s.run(mut p, "UID EXPUNGE $set", { _, _ => () })? }
+}
+
+pub fn Session.create(mut s: Session, mut p: bloodmail.net.Port, path: str) needs { Wire } fails { bloodmail.net.Error } {
+    s.run(mut p, "CREATE ${quote(path)?}", { _, _ => () })?
+}
+
+pub fn Session.rename(mut s: Session, mut p: bloodmail.net.Port, from: str, to: str) needs { Wire } fails { bloodmail.net.Error } {
+    s.run(mut p, "RENAME ${quote(from)?} ${quote(to)?}", { _, _ => () })?
+}
+
+/// Removes a folder. On Gmail that is only a label; anywhere else the mail in it goes too.
+pub fn Session.remove(mut s: Session, mut p: bloodmail.net.Port, path: str) needs { Wire } fails { bloodmail.net.Error } {
+    s.run(mut p, "DELETE ${quote(path)?}", { _, _ => () })?
+}
+
+pub fn Session.append(mut s: Session, mut p: bloodmail.net.Port, path: str, raw: [u8]) needs { Wire } fails { bloodmail.net.Error } {
+    let tag = s.send(mut p, "APPEND ${quote(path)?} (\\Seen) {${raw.len()}}")?
+    if s.go_ahead(mut p, tag)? {
+        s.link.write(mut p, raw)?
+        s.link.write(mut p, b"\r\n")?
+    }
+    s.finish(mut p, tag, { _, _ => () })?
+}
+
+/// Waits for news in the selected folder. True when the server reported a change.
+pub fn Session.idle(mut s: Session, mut p: bloodmail.net.Port, timeout_ns: u64) -> bool needs { Wire } fails { bloodmail.net.Error } {
+    if !s.has("IDLE") { p.rest(timeout_ns); return false }
+    let tag = s.send(mut p, "IDLE")?
+    if !s.go_ahead(mut p, tag)? { s.finish(mut p, tag, { _, _ => () })?; return false }
+    let changed = false
+    while !changed {
+        while response_end(s.link.rx.view_of(), 0) is .Some(end) {
+            let v = items(s.link.rx.view_of(), 0, end)
+            // `* OK still here` is a keepalive, not news.
+            if v.len() > 2 && (v[2].atom() == "EXISTS" || v[2].atom() == "EXPUNGE" || v[2].atom() == "FETCH") { changed = true }
+            s.link.rx.consume(end)
+        }
+        if changed { break }
+        if s.link.idle(mut p, timeout_ns)? != .Data { break }
+    }
+    s.link.write(mut p, b"DONE\r\n")?
+    s.finish(mut p, tag, { _, v =>
+        if v.len() > 2 && (v[2].atom() == "EXISTS" || v[2].atom() == "EXPUNGE") { changed = true }
+    })?
+    changed
+}

@@ -1,0 +1,128 @@
+namespace bloodmail.mime
+
+priv fn raw(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.replace("\n", "\r\n"))
+    move b
+}
+
+test "headers unfold and lower-case their names" {
+    let b = raw("Subject: one\n two\nX-A:b\n\nbody")
+    let (hs, at) = headers(b.view_of(), 0, b.len())
+    assert header(hs, "subject") == "one two"
+    assert header(hs, "x-a") == "b"
+    assert std.text.from_utf8_lossy(b.view_of()[at..]) == "body"
+}
+
+test "encoded words decode, join across a split character, and leave lookalikes alone" {
+    assert decode_words("=?UTF-8?Q?Caf=C3=A9_au_lait?=") == "Café au lait"
+    assert decode_words("=?utf-8?B?4pi6?= hi") == "☺ hi"
+    assert decode_words("=?utf-8?B?4pg=?= =?utf-8?B?ug==?=") == "☺"
+    assert decode_words("=?iso-8859-1?Q?=E9t=E9?=") == "été"
+    assert decode_words("a =?b?c d =?utf-8?X?zz?=") == "a =?b?c d =?utf-8?X?zz?="
+}
+
+test "address lists handle quotes, commas, comments and groups" {
+    let a = addresses("\"Doe, Jane\" <jane@x.org>, bob@y.org (Bob), Team: c@z.org, <d@z.org>;")
+    assert a.len() == 4
+    assert a[0] == Addr { name: "Doe, Jane", addr: "jane@x.org" }
+    assert a[1] == Addr { name: "Bob", addr: "bob@y.org" }
+    assert a[2].addr == "c@z.org" && a[3].addr == "d@z.org"
+    assert addresses("undisclosed-recipients:;").len() == 0
+    assert addresses("\"unterminated <a@b.c>").len() == 0
+}
+
+test "dates honour offsets, short years and a missing weekday" {
+    assert date("Sat, 20 Nov 2021 14:22:01 -0800") == 1637446921
+    assert date("20 Nov 21 22:22:01 GMT") == 1637446921
+    assert date("Sat, 20 Nov 2021 17:22:01 EST (New York)") == 1637446921
+    assert date("yesterday") == 0
+    assert date("99 Foo 2021 1:2:3 +0000") == 0
+}
+
+test "parameters decode RFC 2231 and refuse path tricks" {
+    assert param("attachment; filename=\"a b.pdf\"; size=3", "filename") == "a b.pdf"
+    assert param("attachment; filename*=UTF-8''%e2%98%95.txt", "filename") == "☕.txt"
+    assert param("attachment; filename*0=\"long \"; filename*1=\"name.txt\"", "filename") == "long name.txt"
+    assert clean_name("../../etc/passwd") == ".._.._etc_passwd"
+    assert clean_name("..") == ""
+}
+
+test "nested multiparts yield text, html and attachments in order" {
+    let m = parse(raw("""
+        From: A <a@x.org>
+        Message-ID: <1@x>
+        References: <0@x> <0b@x>
+        In-Reply-To: <0b@x>
+        Content-Type: multipart/mixed; boundary="out"
+
+        preamble
+        --out
+        Content-Type: multipart/alternative; boundary=out2
+
+        --out2
+        Content-Type: text/plain; charset=utf-8
+        Content-Transfer-Encoding: quoted-printable
+
+        caf=C3=A9 =
+        ok
+        --out2
+        Content-Type: text/html
+
+        <p>hi</p>
+        --out2--
+        --out
+        Content-Type: application/pdf; name="r.pdf"
+        Content-Transfer-Encoding: base64
+        Content-Disposition: attachment
+
+        aGVsbG8=
+        --out--
+        """).view_of())
+    assert m.text == "café ok"
+    assert m.html == "<p>hi</p>"
+    assert m.refs == ["0@x", "0b@x"]
+    assert m.attachments.len() == 1 && m.attachments[0].name == "r.pdf"
+}
+
+test "attachment bytes come back by the index parse reported" {
+    let b = raw("Content-Type: multipart/mixed; boundary=b\n\n--b\n\ntext\n--b\nContent-Type: image/png\nContent-Transfer-Encoding: base64\n\naGk=\n--b\nContent-Disposition: attachment; filename=n.txt\n\nplain\n--b--\n")
+    let m = parse(b.view_of())
+    assert m.text == "text" && m.attachments.len() == 2
+    let .Some(one) = attachment(b.view_of(), 0) else { assert false; return }
+    let .Some(two) = attachment(b.view_of(), 1) else { assert false; return }
+    assert std.text.from_utf8_lossy(one.view_of()) == "hi"
+    assert std.text.from_utf8_lossy(two.view_of()) == "plain"
+    assert attachment(b.view_of(), 2) is .None
+}
+
+test "a truncated multipart keeps its last part" {
+    assert parse(raw("Content-Type: multipart/mixed; boundary=b\n\n--b\n\ncut of").view_of()).text == "cut of"
+}
+
+test "endless nesting is bounded" {
+    let s = ""
+    for i in 0..200u64 { s.push("Content-Type: multipart/mixed; boundary=b${i}\n\n--b${i}\n") }
+    let m = parse(raw(s).view_of())
+    assert m.text.is_empty()
+}
+
+test "no byte sequence traps the parser" (seed: u64, mut random: std.Tape) {
+    let menu = ["=?", "?=", "utf-8", "?B?", "?Q?", "\"", "<", ">", "(", ";", "=", "%4", "\r\n", "\n ", "--b", "--", ":", "Content-Type: multipart/mixed; boundary=b\r\n\r\n", "Subject: ", "From: ", "Date: 1 Jan 1 1:1:1 +", "é", "\\"]
+    let s = ""
+    for _i in 0..random.pick(40) { s.push(menu[random.pick(menu.len())]) }
+    let b = std.bytes.of_str(s)
+    let m = parse(b.view_of())
+    assert m.attachments.len() <= 500
+    let _ = attachment(b.view_of(), 0)
+}
+
+test "a picture used by the page is part of it; the rest are files, and still save by number" {
+    let part = "Content-Transfer-Encoding: base64\r\n"
+    let raw = "Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: image/png; name=logo.png\r\nContent-ID: <logo@x>\r\n$part\r\nQUJD\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@x\">\r\n--b\r\nContent-Type: image/png; name=photo.png\r\nContent-ID: <photo@x>\r\n$part\r\nREVG\r\n--b--\r\n"
+    let m = parse(std.bytes.of_str(raw).view_of())
+    assert m.inlines.len() == 1 && m.inlines[0].cid == "logo@x" && m.inlines[0].data == std.bytes.of_str("ABC")
+    assert m.attachments.len() == 1 && m.attachments[0].name == "photo.png"
+    let file = attachment(std.bytes.of_str(raw).view_of(), m.attachments[0].index) ?? fail std.NotFound {}
+    assert std.text.from_utf8_lossy(file.view_of()) == "DEF"
+}

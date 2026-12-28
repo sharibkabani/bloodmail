@@ -1,0 +1,49 @@
+namespace bloodmail.sort
+
+priv fn of(from: str, subject: str, list: bool) -> Kind { classify(Clues { from: from.clone(), subject: subject.clone(), list }) }
+
+test "what a person writes to you is primary, whatever it is about" {
+    assert of("mara@northlight.studio", "Cover options for the spring issue", false) == .Primary
+    assert of("dad@gmail.com", "Dinner on Saturday?", false) == .Primary
+    assert of("hello@studiokiln.example", "Your bowls are ready", false) == .Primary
+    assert of("jane@agency.example", "Invoice 0418", false) == .Primary
+}
+
+test "what you owe, bought or booked is business" {
+    assert of("billing@water.example", "Your bill is ready", false) == .Business
+    assert of("auto-confirm@amazon.com", "Your order of coffee filters", true) == .Business
+    assert of("noreply@airline.example", "Your booking confirmation K7PQ2", false) == .Business
+    assert of("rechnung@strom.example", "Ihre Rechnung für Dezember", false) == .Business
+}
+
+test "newsletters and offers are promotions" {
+    assert of("newsletter@paper.example", "This week in paper", true) == .Promotions
+    assert of("deals@shop.example", "Up to 40% off boots", true) == .Promotions
+    assert of("writer@substack.com", "On walking", true) == .Promotions
+    assert of("notx.com@evil-x.com", "hello", true) == .Promotions
+}
+
+test "networks are social, codes and tools are updates" {
+    assert of("messages-noreply@linkedin.com", "Ana viewed your profile", true) == .Social
+    assert of("notification@facebookmail.com", "Tobias posted a photo", false) == .Social
+    assert of("security-noreply@linkedin.com", "Your verification code is 1", false) == .Updates
+    assert of("noreply@bank.example", "Your verification code is 481920", false) == .Updates
+    assert of("notifications@github.com", "[repo] Pull request #12: Fix the parser", true) == .Updates
+}
+
+test "Google's own answer stands, but paperwork among updates is business" {
+    assert from_google(0, "deals@shop.example", "40% off") == .Primary
+    assert from_google(2, "mara@northlight.studio", "Invoice") == .Promotions
+    assert from_google(4, "x@y.z", "Your order") == .Social
+    assert from_google(3, "ship@shop.example", "Your order has shipped") == .Business
+    assert from_google(3, "noreply@bank.example", "New login to your account") == .Updates
+}
+
+test "leaving a list prefers one click, then mail, then a page" {
+    assert exit("<mailto:u@l.org?subject=stop%20it>, <https://l.org/u?id=1>", "List-Unsubscribe=One-Click") is .Some(.Click("https://l.org/u?id=1"))
+    let .Some(.Mail { to, subject }) = exit("<https://l.org/u>, <mailto:u@l.org?subject=stop%20it>", "") else { assert false; return }
+    assert to == "u@l.org" && subject == "stop it"
+    assert exit("<https://l.org/u>", "") is .Some(.Page("https://l.org/u"))
+    assert exit("<http://l.org/u>", "List-Unsubscribe=One-Click") is .None
+    assert exit("<javascript:alert(1)>", "") is .None && exit("", "") is .None
+}

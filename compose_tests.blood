@@ -1,0 +1,65 @@
+namespace bloodmail.compose
+
+priv fn sample(text: str, move files: Vec<File>) -> Outgoing {
+    Outgoing {
+        from: bloodmail.mime.Addr { name: "Zoë \"Z\"", addr: "zoe@x.org" }
+        to: [bloodmail.mime.Addr { name: "Doe, Jane", addr: "jane@x.org" }, bloodmail.mime.Addr { name: "", addr: "b@y.org" }]
+        cc: []
+        subject: "Déjà vu — a subject long enough that it must be folded into several encoded words ☕"
+        text: text.clone(), refs: ["r1@x", "r2@x"], files: move files, date: 1637446921, id: "abc@x.org"
+    }
+}
+
+test "what we build, our own parser reads back" {
+    let data: Vec<u8> = []
+    for i in 0..3000u64 { data.push((i % 256).to_u8()) }
+    let body = "Hello = wörld \n.\n..two dots\ntrailing space \n> quoted\n>> deeper\nhttps://x.org/?a=1&b=2"
+    let raw = build(sample(body, [File { name: "naïve \"plan\".bin", mime: "application/x-test", data: data.clone() }]))
+    let m = bloodmail.mime.parse(raw.view_of())
+    assert m.from == bloodmail.mime.Addr { name: "Zoë \"Z\"", addr: "zoe@x.org" }
+    assert m.to.len() == 2 && m.to[0].name == "Doe, Jane"
+    assert m.subject.starts_with("Déjà vu — a subject") && m.subject.ends_with("words ☕")
+    assert m.date == 1637446921 && m.message_id == "abc@x.org" && m.refs == ["r1@x", "r2@x"]
+    assert m.text.replace("\r", "") == "$body"
+    assert m.html.contains("<a href=\"https://x.org/?a=1&amp;b=2\">")
+    assert m.attachments.len() == 1 && m.attachments[0].name == "naïve 'plan'.bin"
+    let .Some(back) = bloodmail.mime.attachment(raw.view_of(), 0) else { assert false; return }
+    assert back.into_vec() == data
+}
+
+test "no header line exceeds the limit and a subject cannot inject one" {
+    let m = sample("x", [])
+    m.subject = "hi\r\nBcc: evil@x.org"
+    let raw = std.text.from_utf8_lossy(build(m).view_of())
+    assert !raw.contains("\r\nBcc:")
+    for line in raw.split("\r\n") { assert line.len() <= 998 }
+}
+
+test "dots are stuffed and the end is marked once" {
+    let out = std.text.from_utf8_lossy(bloodmail.smtp.stuffed(b"a\r\n.b\r\n..\r\n").view_of())
+    assert out == "a\r\n..b\r\n...\r\n.\r\n"
+    assert std.text.from_utf8_lossy(bloodmail.smtp.stuffed(b"a").view_of()) == "a\r\n.\r\n"
+}
+
+test "any text survives the round trip" (seed: u64, mut random: std.Tape) {
+    let menu = ["a", " ", "\n", ".", "=", "é", "☕", "--bm-", "\t", ">", "From ", "1234567890123456789012345678901234567890"]
+    let s = "x"
+    for _i in 0..random.pick(80) { s.push(menu[random.pick(menu.len())]) }
+    s.push("x")
+    let wire = std.bytes.of_str(quoted_printable(s))
+    for line in std.text.from_utf8_lossy(wire.view_of()).split("\r\n") { assert line.len() <= 76 }
+    let back = bloodmail.mime.decode_quoted(wire.view_of(), false)
+    assert std.text.from_utf8_lossy(back.view_of()).replace("\r", "") == s
+}
+
+test "formatting, pictures and files each travel in their own part" {
+    let m = sample("Hi *you*", [File { name: "p", mime: "image/png", data: [1, 2, 3], cid: "pic@x" }, File { name: "a.txt", mime: "text/plain", data: [65] }])
+    m.html = "<style>.x{color:red}</style><style>p{margin:0}</style><div>Hi <b>you</b><img src=\"cid:pic@x\"></div>"
+    let raw = build(m)
+    let back = bloodmail.mime.parse(raw.view_of())
+    assert back.text.trim() == "Hi *you*" && back.attachments.len() == 1 && back.attachments[0].name == "a.txt"
+    // Styles go in the head, where every mail reader looks.
+    assert back.html.contains("<style>p{margin:0}</style></head><body><div>Hi <b>you</b>")
+    let wire = std.text.from_utf8_lossy(raw.view_of())
+    assert wire.contains("Content-Disposition: inline") && wire.contains("Content-ID: <pic@x>")
+}

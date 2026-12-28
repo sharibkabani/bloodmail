@@ -1,0 +1,22 @@
+Package {
+    name: "bloodmail"
+    version: "0.1.0"
+    entry: "bloodmail.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: ["bloodmail_mac_*", "bloodmail_net_*"]
+        macos: Link { c_sources: ["mac/bloodmail.m", "mac/net.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "Quartz", "ServiceManagement", "UserNotifications", "WebKit"] }
+    }
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

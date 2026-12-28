@@ -1,0 +1,114 @@
+# Bloodmail
+
+A fast, quiet mail app for the Mac, written in [Blood](https://github.com/anomalyco/blood). Black, white, and one red.
+
+![The inbox](assets/screenshot.png)
+
+9.1 MB. With 20,000 messages on an M-series Mac the mailbox loads in about 23 ms, a search key takes 1 ms, and archiving takes 6 ms (`bench.blood`). Mail itself is drawn by WebKit, the engine in Safari, which macOS already has.
+
+## Build
+
+You need Blood 0.0.25 and Xcode's command line tools.
+
+```bash
+sh scripts/package-mac.sh
+```
+
+This makes `dist/Bloodmail.app`. Drag it to Applications. Unless you set `SIGN_ID` to one of your signing identities, every build looks like a new app to macOS, which will ask again before letting it read your saved passwords.
+
+## Sign in
+
+Type your address and Bloodmail finds the servers. What it asks for next depends on the provider.
+
+| Provider | What you need |
+|---|---|
+| Gmail | An [app password](https://myaccount.google.com/apppasswords) (needs 2-Step Verification), or a client ID, below |
+| Outlook, Hotmail, Microsoft 365 | A client ID, below. Microsoft no longer accepts passwords |
+| iCloud, Yahoo, AOL, Fastmail | An app password from your account's security page |
+| GMX, WEB.DE | Your password, after turning on IMAP in their settings |
+| Anything else with IMAP and SMTP | Your password. If the servers can't be found, you type them in |
+
+Every connection is encrypted by macOS itself, the same way Safari's are, and a server without a certificate macOS trusts is refused. Passwords and tokens are kept in the Mac keychain.
+
+### Client ID for Microsoft
+
+1. In the [Entra admin center](https://entra.microsoft.com), open App registrations and choose New registration.
+2. Allow accounts in any organizational directory and personal Microsoft accounts.
+3. Under Redirect URI choose "Public client/native" and enter `http://localhost`.
+4. Under Authentication, allow public client flows.
+5. Copy the Application (client) ID into Bloodmail. There is no secret.
+
+### Client ID for Google
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), create a project and set up the consent screen. Add your address as a test user.
+2. Create an OAuth client ID of type "Desktop app".
+3. Paste the client ID and secret into Bloodmail.
+
+While the project is in testing, Google signs you out every 7 days. An app password avoids that.
+
+## Keys
+
+Press `?` for the list and `⌘K` for every command.
+
+| | |
+|---|---|
+| `J` `K` | Next, previous |
+| `E` `#` `!` | Archive, bin, junk |
+| `Z` | Undo. Works for sent mail too, for 6 seconds |
+| `H` | Snooze |
+| `V` | Move to a folder |
+| `X`, `⇧J` `⇧K`, `⌘A` | Select several |
+| `Space` | Read on |
+| `C` `R` `A` `F` | Write, reply, reply all, forward |
+| `1`–`6` | Primary, Business, Promotions, Social, Updates, All |
+| `/` | Search |
+| `⌘F` `⌘P` | Find in the message, print it |
+| `⌘+` `⌘-` `⌘0` | Message text size |
+| `⌘,` | Settings: notifications, open at login, make Bloodmail your mail app, theme |
+
+Right-click mail, a label, an account, or the Dock icon for what you can do with it. Drag mail onto a label to move it, or onto a tab to teach Bloodmail where that sender belongs.
+
+Write with bold, lists, links and quotes; `⌘B`, `⌘I`, `⌘U` and `⌘K` do what you expect, and misspelled words are underlined. Paste a screenshot into the text, or drop a file anywhere on the message to attach it. Replies and forwards keep the original's design. Your signature, one per account, is under `⌘,`.
+
+Click an attachment to look at it, or the arrow beside it to save it. To mark a whole mailbox read, or empty the bin or junk, right-click it in the sidebar.
+
+The red button only hides the window: mail keeps arriving, and the Dock icon brings it back. `⌘Q` quits.
+
+Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back.
+
+## The inbox
+
+The inbox opens on Primary, and only Primary counts towards the number in the sidebar and on the Dock icon. For Gmail, the tabs follow Google's own categories, so Primary here is Primary there; receipts and bills among its updates go to Business. For everyone else, Bloodmail sorts by sender and subject on this Mac.
+
+Add as many accounts as you like, up to 12 syncing at once. Each gets its own inbox and labels under its address, and the inbox at the top holds them all.
+
+Deleting a label in Gmail leaves its mail in Archive. On other servers, deleting a folder would destroy the mail in it, so Bloodmail moves that to the bin first.
+
+## Privacy
+
+- Sorting happens on this Mac, or by Google if it is a Gmail account. Nothing about your mail goes to anyone but your own provider.
+- Scripts in mail never run, and nothing it loads can store cookies.
+- Pictures load by themselves, and a sender can tell from that when you opened something. One-pixel trackers are always removed, and pictures in Junk always wait. To be asked first everywhere, press `⌘K` and choose "Ask before showing pictures".
+- To find an unknown provider's servers, the part of your address after the @ is looked up with public services.
+
+## Limits
+
+- After `⌘Q`, no mail is fetched, no notification appears, and nothing snoozed or scheduled happens until you open it again.
+- Emptying the bin deletes everything in it on the server too, including mail too old to be shown here.
+- Gmail is asked for new mail every 3 seconds, because it announces it 20 to 45 seconds late on its own. Other servers announce it themselves and are asked every 30 seconds in case.
+- Promotions and social mail don't notify, and a Focus mode on your Mac silences Bloodmail like any other app unless you allow it there.
+- Drafts and signatures stay on this Mac.
+- The copy in Sent does not say who was in Bcc.
+- The newest 1,000 messages of each account are kept whole on this Mac. Older ones load as you scroll and their text arrives when they are on screen.
+- Mail in old non-Western character sets can show wrong characters.
+- Proton Mail Bridge isn't supported: Bloodmail refuses its self-made certificate.
+
+## Working on it
+
+```bash
+blood test *_tests.blood
+```
+
+Before every install, go through [test/DAILY.md](test/DAILY.md) by hand.
+
+`sh test/mac/run.sh` clicks every kind of link in the message view, searches it, writes a message with real keys and pastes, and connects to a dozen real mail servers without signing in. `test/server/run.sh` starts a throwaway mail server in Docker, and `blood run bloodmail.live.main` then plays two people writing to each other through it. `blood run bloodmail.demo.main -- OUT_DIR` draws every screen to a file, except the message itself, which only WebKit can draw.

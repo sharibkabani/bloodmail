@@ -1,0 +1,90 @@
+/// Times the paths a person waits on, over a mailbox of invented mail:
+/// `blood run --release bloodmail.bench.main -- MESSAGES`.
+namespace bloodmail.bench
+
+const WORDS: str = "the quarterly invoice workshop landlord harbour ticket photograph receipt schedule printer meeting garden library contract proposal engine village window market station bridge letter paper morning evening account payment delivery order travel hotel flight dinner music studio chapter project release design review budget keys storage coffee winter summer river mountain signal copper violet amber stone thread needle ribbon canvas lantern"
+
+fn text(words: Vec<str>, mut n: u64, count: u64) -> str {
+    let out = ""
+    for _i in 0..count {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(words[(n >> 33) % words.len()])
+        out.push(" ")
+    }
+    out
+}
+
+fn took(what: str, runs: u64, f: () -> () fails E) needs { std.sys.Clock, std.sys.Stdio } fails E {
+    let t = std.sys.Clock.now()
+    for _i in 0..runs { f()? }
+    let us = (std.sys.Clock.now() - t) / 1000 / runs
+    std.sys.Stdio.eprintln("${us / 1000}.${us % 1000 / 100} ms  $what")
+}
+
+pub fn main() fails { std.sys.IoError, sql.Error } {
+    provide { std.sys.Host } {
+        let count = std.text.parse_u64(std.sys.Env.arg(1) ?? std.sys.Env.arg(0) ?? "20000") ?? 20_000
+        let dir = std.r#test.TempDir.with_prefix("bloodmail-bench")?
+        defer dir.close_quiet()
+        let path = dir.path()
+        provide { sql.sqlite.Open("$path/mail.db", .{ readers: 2 }) } {
+            let r: Result<(), sql.Error> = try go(count)
+            if r is .Err(e) { std.sys.Stdio.eprintln("failed: $e") }
+        }
+    }
+}
+
+fn go(count: u64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    bloodmail.store.migrate()?
+    let a = bloodmail.store.save_account(bloodmail.store.Account { email: "me@x.org", name: "Me", username: "me", imap_host: "h", smtp_host: "h" })?
+    let inbox = bloodmail.store.role_folder(a, "inbox")?
+    let words = WORDS.split(" ")
+    let n: u64 = 42
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let t = std.sys.Clock.now()
+    let last: i64 = 0
+    let i: u64 = 0
+    while i < count {
+        sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+            for j in i..std.num.min(i + 200, count) {
+                let who = words[j % 47]
+                let m = bloodmail.mime.Mail { message_id: "m$j@x", refs: if j % 4 == 3 { ["m${j - 1}@x"] } else { [] }, subject: text(words, mut n, 5), date: now - (count - j).to_i64() * 700
+                    from: bloodmail.mime.Addr { name: "$who person", addr: "$who@x.org" }, to: [bloodmail.mime.Addr { name: "Me", addr: "me@x.org" }] }
+                if bloodmail.store.add(a, inbox, bloodmail.store.Arrival { uid: j.to_u32() + 1, size: 900, seen: j % 9 != 0, flagged: j % 50 == 0, mail: m.clone() })? is .Some(x) { last = x.id; bloodmail.store.save_body(x.id, m, text(words, mut n, 120))? }
+            }
+        } })?
+        i += 200
+    }
+    std.sys.Stdio.eprintln("$count messages stored in ${(std.sys.Clock.now() - t) / 1_000_000} ms")
+    let s = bloodmail.app.State.new()
+    took("open the app (load everything, build the list)", 3) { s = bloodmail.app.State.new(); s.load()? }?
+    std.sys.Stdio.eprintln("       ${s.mail.len()} messages, ${s.len()} conversations")
+    let c = ui.Cmds.new<bloodmail.app.Msg>()
+    took("search the store, one word", 10) { let _ = bloodmail.store.search("lantern", 2000)? }?
+    took("search the store, two words", 10) { let _ = bloodmail.store.search("lantern viol", 2000)? }?
+    took("search the store, one letter", 10) { let _ = bloodmail.store.search("l", 2000)? }?
+    took("a key pressed in the search field", 10) {
+        s.query = ui.TextField {}
+        s.update(.Field { slot: .Query, change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "lant" } }, mut c)
+    }
+    s.update(.Go(.Role("inbox")), mut c)
+    took("next conversation (J)", 200) { s.update(.Move(1), mut c) }
+    // The whole path from a key or the pointer to a laid-out frame, short of the GPU.
+    let w = ui.Scene.open<bloodmail.app.Msg>(1024, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    s.w = 1180.0
+    s.h = 760.0
+    took("open a conversation, to a drawn frame", 200) { s.update(.Move(1), mut c); w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => bloodmail.view.draw(s, mut v) }) }
+    s.update(.Press { row: s.sel, x: 400.0, y: 300.0, mods: ui.Mods {} }, mut c)
+    let x: f32 = 400.0
+    took("one frame of a drag", 200) { x = if x > 60.0 { x - 5.0 } else { 400.0 }; s.update(.Pull { x, y: 300.0 }, mut c); w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => bloodmail.view.draw(s, mut v) }) }
+    s.update(.Pull { x: 900.0, y: 300.0 }, mut c)
+    s.update(.Drop, mut c)
+    let page = "<html><head><style>${".a{color:red}".repeat(2000)}</style></head><body><table>"
+    for i in 0..400u64 { page.push("<tr><td style=\"padding:4px\"><a href=\"https://x.org/$i\">Item $i</a></td><td><p>${text(words, mut n, 30)}</p></td></tr>") }
+    page.push("</table></body></html>")
+    took("read a ${page.len() / 1000} KB newsletter", 10) { let _ = bloodmail.page.parse(page) }
+    took("read a stored body", 200) { let _ = bloodmail.store.body(last)? }?
+    took("archive a conversation (E)", 20) { s.update(.Do(.Archive), mut c) }
+    took("a tick with nothing to do", 100) { s.update(.Tick, mut c) }
+}

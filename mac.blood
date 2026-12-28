@@ -1,0 +1,63 @@
+/// What only macOS can do: show mail in WebKit, and answer a right click on the Dock icon.
+/// All of it must be called from the thread that runs the window.
+namespace bloodmail.mac
+
+@target(os: "macos")
+pub extern service Sys {
+    /// `bell` is rung whenever `news` has something.
+    fn start(bell: i32) = "bloodmail_mac_start"
+    /// Lines of "title<tab>name<tab>1 to stay in the background"; an empty line is a divider.
+    fn dock(lines: [u8]) = "bloodmail_mac_dock"
+    fn place(x: f64, y: f64, w: f64, h: f64, shown: i32) = "bloodmail_mac_place"
+    /// Shows a conversation, as `bloodmail.reader.page` describes it.
+    fn show(json: [u8]) = "bloodmail_mac_show"
+    /// Calls one of the page's own functions, giving it the keyboard first if `focus` is not 0.
+    fn run(js: [u8], focus: i32) = "bloodmail_mac_run"
+    fn print() = "bloodmail_mac_print"
+    /// Quick Look: shows a file without running it.
+    fn look(path: [u8]) = "bloodmail_mac_look"
+    /// "login" flips opening at login, "links" makes this the mail app, "" only asks how things stand.
+    fn set(name: [u8]) = "bloodmail_mac_set"
+    fn news(mut out: [u8]) -> u64 = "bloodmail_mac_news"
+    /// The pixels of `assets/letter.png`, or 0 bytes.
+    fn letter(mut out: [u8]) -> u64 = "bloodmail_mac_letter"
+}
+
+/// Encrypted connections and web requests. Each call stands alone, so workers may share it.
+@target(os: "macos")
+pub shareable extern service Net {
+    /// Returns a socket to a secure connection, or -1 and `why`. `start`: 0 secure at once, 1 IMAP STARTTLS, 2 SMTP STARTTLS.
+    fn dial(host: [u8], port: u32, start: i32, mut why: i32) -> i32 = "bloodmail_net_dial"
+    /// Returns the HTTP status, or 0. Posts `form` when it is not empty.
+    fn fetch(url: [u8], form: [u8], ms: u32, mut out: [u8], mut n: u64) -> i32 = "bloodmail_net_fetch"
+}
+
+/// Everything the page or the Dock reported since last time.
+pub fn heard() -> Vec<bloodmail.app.Msg> needs { Sys } {
+    let out: Vec<bloodmail.app.Msg> = []
+    provide { std.mem.Arena } {
+        let room: [u8] = std.slice.new<u8>(32768, 0u8)
+        loop {
+            let n = Sys.news(mut room)
+            if n == 0 { break }
+            // A long message, or a picture in one, needs more room.
+            if n > room.len() { room = std.slice.new<u8>(n, 0u8); continue }
+            if bloodmail.reader.told(std.text.from_utf8_lossy(room[0..n])) is .Some(m) { out.push(m) }
+        }
+    }
+    out
+}
+
+/// The sealed letter, ready to draw in this window.
+pub fn letter(mut w: ui.Window) -> ui.ImageId needs { Sys, ui.WindowHost } {
+    provide { std.mem.Arena } {
+        let room: [u8] = std.slice.new<u8>(212 * 182 * 4, 0u8)
+        if Sys.letter(mut room) == 0 { return ui.ImageId.none() }
+        w.upload_image(room, 212, 182)
+    }
+}
+
+pub fn dock_menu(unread: u64) -> str {
+    let inbox = if unread > 0 { "Inbox ($unread)" } else { "Inbox" }
+    "New Message\tcompose\t0\nSearch Mail\tsearch\t0\nCheck for New Mail\tcheck\t1\n\n$inbox\tinbox\t0\nStarred\tstarred\t0\nDrafts\tdrafts\t0\n\nAdd Account…\taccount\t0"
+}

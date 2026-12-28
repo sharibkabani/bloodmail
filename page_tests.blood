@@ -1,0 +1,51 @@
+namespace bloodmail.page
+
+test "blocks, emphasis, links and lists" {
+    let p = parse("<html><head><title>x</title><style>p{color:red}</style></head><body><h1>Hello &amp; hi</h1><p>One <b>bold</b>\n  word <a href='https://x.org/?a=1&amp;b=2'>link</a>.</p><ol><li>a<li>b</ol><ul><li>c</li></ul><hr></body></html>")
+    assert words(p) == "Hello & hi\nOne bold word link.\na\nb\nc\n\n"
+    assert p.blocks[0].kind == .Heading
+    assert p.blocks[1].spans[1] == Span { text: " bold", bold: true }
+    assert p.blocks[1].spans[3].link == "https://x.org/?a=1&b=2"
+    assert p.blocks[2].mark == "1." && p.blocks[3].mark == "2." && p.blocks[4].mark == "•"
+    assert p.blocks[5].kind == .Rule
+}
+
+test "hidden preview text, scripts and tracking pixels leave no trace" {
+    let p = parse("<div style=\"display: none\">secret <b>x</b></div><script>if (a</b>) alert('<p>no</p>')</script><p>seen&#8203;&zwnj;</p><img src=https://t.co/p.gif width=1 height=1><img src=a.png>")
+    assert words(p) == "seen\n"
+    assert p.blocks.len() == 1
+}
+
+test "only web and mail links survive" {
+    assert safe_link("javascript:alert(1)") == "" && safe_link(" JaVaScRiPt:x") == "" && safe_link("data:text/html,x") == "" && safe_link("file:///etc/passwd") == ""
+    assert safe_link("&#104;ttps://x.org") == "https://x.org" && safe_link("mailto:a@b.c") == "mailto:a@b.c"
+    assert safe_link("https://x.org/\nHost: y") == ""
+}
+
+test "short table cells share a line and quotes keep their depth" {
+    let p = parse("<table><tr><td>Total</td><td>$$5</td></tr><tr><td>Tax</td><td>$$1</td></tr></table><blockquote>a<blockquote>b</blockquote></blockquote>c")
+    assert words(p) == "Total   $$5\nTax   $$1\n> a\n> > b\nc\n"
+}
+
+test "plain text finds quotes and links" {
+    let p = from_text("hi (https://x.org/a).\n>> old\n")
+    assert p.blocks[0].spans[1].link == "https://x.org/a"
+    assert p.blocks[1].quote == 2
+}
+
+test "broken markup never traps" (seed: u64, mut random: std.Tape) {
+    let menu = ["<", ">", "</", "<p", "<a href=", "\"", "'", "=", " ", "<!--", "-->", "<style>", "</style", "&amp", "&#", "é", "<li>", "<td>", "</td>", "<br/>", "<ol start=9>", "</ol>", "<blockquote>", "x", "\n", "/", "<b>", "</b>", "<pre>"]
+    let s = ""
+    for _i in 0..random.pick(60) { s.push(menu[random.pick(menu.len())]) }
+    let p = parse(s)
+    assert p.blocks.len() <= MAX_BLOCKS + 1
+    let _ = from_text(s)
+}
+
+test "words inside a zero-size layout wrapper are kept" {
+    assert words(parse("<td style=\"font-size:0px;padding:4px\"><div style=\"font-size:18px\">You can enjoy it</div></td>")) == "You can enjoy it\n"
+}
+
+test "plain text keeps list marks and empty lines" {
+    assert plain("<div>Hi <b>you</b></div><div><br></div><ul><li>one</li><li>two</li></ul><ol><li>first</li></ol><blockquote>old<br>words</blockquote>") == "Hi you\n\n• one\n• two\n1. first\n> old\n> words\n"
+}

@@ -1,0 +1,885 @@
+/// Draws the app. Black and white do the work; blood red marks only what is live:
+/// unread mail, the selected row, and the one button that commits.
+namespace bloodmail.view
+
+@derive(Copy)
+struct Ink {
+    bg: ui.Color, side: ui.Color, raised: ui.Color, line: ui.Color
+    text: ui.Color, muted: ui.Color, faint: ui.Color
+    hover: ui.Color, sel: ui.Color
+    /// The fill, deep enough for white text.
+    blood: ui.Color
+    /// The same red lifted until it reads as text on this background.
+    vein: ui.Color
+    white: ui.Color
+}
+
+priv fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+priv fn ink(dark: bool) -> Ink {
+    if dark {
+        Ink { bg: rgb(0x0B0B0C), side: rgb(0x070708), raised: rgb(0x141416), line: rgb(0x1F1F22), text: rgb(0xECECEE), muted: rgb(0x8C8C94), faint: rgb(0x606068)
+            hover: rgb(0x121214), sel: rgb(0x1D1D21), blood: rgb(0x9B111E), vein: rgb(0xE0404C), white: rgb(0xFFFFFF) }
+    } else {
+        Ink { bg: rgb(0xFFFFFF), side: rgb(0xFAFAFA), raised: rgb(0xFFFFFF), line: rgb(0xE9E9EB), text: rgb(0x111113), muted: rgb(0x6A6A72), faint: rgb(0x9A9AA2)
+            hover: rgb(0xF7F7F8), sel: rgb(0xF1F1F3), blood: rgb(0x9B111E), vein: rgb(0xA8141F), white: rgb(0xFFFFFF) }
+    }
+}
+
+priv fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+priv fn type_style(c: ui.Color, size: f32, face: u8) -> ui.Style { ui.Style { color: .Some(c), font: font(size, face) } }
+
+/// Cuts text to `width` with an ellipsis. Measuring is cached by the view, so this is cheap per frame.
+priv fn fit(mut v: ui.View<bloodmail.app.Msg>, text: str, f: ui.Font, width: f32) -> str {
+    let one = text.replace("\n", " ")
+    // Nothing on a line is ever this long, and measuring a novel would be.
+    if one.len() > 400 { one = one[..one.floor_char_boundary(400)].clone() }
+    if width <= 0.0 { return "" }
+    if v.measure_text(one, f) <= width { return one }
+    let room = width - v.measure_text("…", f)
+    let (lo, hi) = (0u64, one.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if v.measure_text(one[..one.floor_char_boundary(mid)].clone(), f) <= room { lo = mid } else { hi = mid }
+    }
+    "${one[..one.floor_char_boundary(lo)].clone().trim_end()}…"
+}
+
+/// The unread mark: a small drop, round except for the one corner it falls from.
+priv fn drop(mut v: ui.View<bloodmail.app.Msg>, key: str, k: Ink, on: bool) {
+    let st = v.style(ui.Style { bg: if on { .Some(k.vein) } else { .None }, radii: .Some(ui.CornerRadii { tl: 3.5, tr: 0.5, br: 3.5, bl: 3.5 }) })
+    v.rect(key, ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: st })
+}
+
+pub fn draw(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>) {
+    let k = ink(s.dark)
+    let bg = v.style(ui.Style { bg: .Some(k.bg), color: .Some(k.text), clip_children: true })
+    v.stack("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.row("panes", ui.Box { h: .Fill }) { mut v =>
+            if s.narrow() {
+                if s.reading || s.compose is .Some(_) { reader(s, mut v, k, s.w) } else { list(s, mut v, k, s.w) }
+            } else {
+                sidebar(s, mut v, k)
+                let lw = s.list_w()
+                list(s, mut v, k, lw)
+                reader(s, mut v, k, s.w - s.side() - lw)
+            }
+        }
+        if !s.narrow() { dividers(s, mut v, k) }
+        if s.narrow() && s.menu { drawer(s, mut v, k) }
+        if s.compose is .Some(_) && s.suggest.len() > 0 && s.sheet is .None { offers(s, mut v, k) }
+        match s.sheet { .Palette(p) => palette(s, p, mut v, k), .Setup(u) => setup(s, u, mut v, k), .Help => help(s, mut v, k), .None => {} }
+        if s.context is .Some(c) { popup(s, c, mut v, k) }
+        if s.toast is .Some(t) { toast(t, mut v, k, if s.compose is .Some(_) { bloodmail.app.FOOT_H + 30.0 } else { 0.0 }) }
+        if s.drag is .Some(d) && d.live { ghost(s, d, mut v, k) }
+        if s.intro < bloodmail.app.INTRO { bloodmail.intro.draw(s, mut v, k.bg, k.vein) }
+    }
+    if s.sheet is .None { keys(s, mut v) }
+}
+
+/// Apple systems have a few symbols the fallback set lacks.
+priv fn apple() -> bool { std.os.target() is .MacOs }
+
+/// Shortcuts belong to the topmost layer, because a layer hides the ones declared behind it.
+/// Single keys act on mail only while nothing is being written.
+priv fn keys(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char('k'), cmd, .Command)
+    v.key(.Escape, ui.Mods {}, if s.typing() { .Close } else { .Back })
+    if s.compose is .Some(_) && s.sheet is .None { v.key(.Enter, cmd, .Send) }
+    if s.typing() { return }
+    v.key(.Char('n'), cmd, .Compose)
+    v.key(.Char('f'), cmd, .Find)
+    v.key(.Char('p'), cmd, .Print)
+    for shift in [false, true] {
+        v.key(.Char('='), ui.Mods { cmd: true, shift }, .Zoom(1))
+        v.key(.Char('+'), ui.Mods { cmd: true, shift }, .Zoom(1))
+    }
+    v.key(.Char('-'), cmd, .Zoom(-1))
+    v.key(.Char('0'), cmd, .Zoom(0))
+    v.key(.Char(','), cmd, .Choose(.Settings))
+    v.key(.Char('r'), cmd, .Refresh)
+    v.key(.Char('c'), cmd, .CopyText)
+    v.key(.Down, ui.Mods {}, .Move(1))
+    v.key(.Up, ui.Mods {}, .Move(-1))
+    v.key(.PageDown, ui.Mods {}, .Move(10))
+    v.key(.PageUp, ui.Mods {}, .Move(-10))
+    v.key(.Home, ui.Mods {}, .Move(-1_000_000))
+    v.key(.Enter, ui.Mods {}, .Enter)
+    v.key(.Space, ui.Mods {}, .Page(0.85))
+    v.key(.Space, ui.Mods { shift: true }, .Page(-0.85))
+    v.key(.Backspace, ui.Mods {}, .Do(.Trash))
+    v.key(.Delete, ui.Mods {}, .Do(.Trash))
+    v.key(.Char('j'), ui.Mods {}, .Move(1))
+    v.key(.Char('k'), ui.Mods {}, .Move(-1))
+    v.key(.Char('e'), ui.Mods {}, .Do(.Archive))
+    v.key(.Char('s'), ui.Mods {}, .Do(.Star))
+    v.key(.Char('u'), ui.Mods {}, .Do(.Unread))
+    v.key(.Char('i'), ui.Mods {}, .Do(.Inbox))
+    v.key(.Char('c'), ui.Mods {}, .Compose)
+    v.key(.Char('r'), ui.Mods {}, .Reply(false))
+    v.key(.Char('a'), ui.Mods {}, .Reply(true))
+    v.key(.Char('f'), ui.Mods {}, .Forward)
+    v.key(.Char('z'), ui.Mods {}, .Undo)
+    v.key(.Char('z'), cmd, .Undo)
+    v.key(.Char('/'), ui.Mods {}, .Search)
+    v.key(.Char('h'), ui.Mods {}, .Choose(.Snooze))
+    v.key(.Char('v'), ui.Mods {}, .Choose(.Move))
+    v.key(.Char('x'), ui.Mods {}, .Mark)
+    v.key(.Char('a'), cmd, .MarkAll)
+    for shift in [ui.Mods { shift: true }] {
+        v.key(.Char('j'), shift, .Stretch(1))
+        v.key(.Char('J'), shift, .Stretch(1))
+        v.key(.Char('k'), shift, .Stretch(-1))
+        v.key(.Char('K'), shift, .Stretch(-1))
+        v.key(.Down, shift, .Stretch(1))
+        v.key(.Up, shift, .Stretch(-1))
+    }
+    for i in 0..6u32 { v.key(.Char('1' + i), ui.Mods {}, .Tab(bloodmail.app.TABS[i.to_u64()])) }
+    for shift in [false, true] {
+        v.key(.Char('#'), ui.Mods { shift }, .Do(.Trash))
+        v.key(.Char('!'), ui.Mods { shift }, .Do(.Junk))
+        v.key(.Char('?'), ui.Mods { shift }, .Help)
+    }
+}
+
+/// Strips over the lines between the panes. They show nothing until the pointer comes near.
+priv fn dividers(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let g = bloodmail.app.GRIP
+    v.row("dividers", ui.Box { h: .Fill }) { mut v =>
+        // Nothing to read here, and it lies over everything that is.
+        v.decorative()
+        v.spacer("a", .Fixed(s.side() - g), .Fill)
+        divider(s, .Side, "side", mut v, k)
+        v.spacer("b", .Fixed(s.list_w() - g * 2.0), .Fill)
+        divider(s, .List, "list", mut v, k)
+    }
+}
+
+priv fn divider(s: bloodmail.app.State, which: bloodmail.app.Split, key: str, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let g = bloodmail.app.GRIP
+    let on = s.held() == .Some(which)
+    v.row(key, ui.Box { w: .Fixed(g * 2.0), h: .Fill }) { mut v =>
+        // The sidebar's line is the last point of its pane; the list's is the first after it.
+        v.spacer("l", .Fixed(if which == .Side { g - 1.0 } else { g }), .Fill)
+        let line = v.style(ui.Style { bg: .Some(if on { k.vein } else { k.line }) })
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, clicks } => .Send(if clicks == 2 { .Even(which) } else { .Grab { split: which, x: e.rect.x + e.x } })
+        .Move => if s.split is .Some(_) { .Send(.Widen(e.rect.x + e.x)) } else if s.near == .Some(which) { .Take } else { .Send(.Near(.Some(which))) }
+        .Up { button: .Left } => .Send(.LetGo)
+        .Cancel => .Send(.LetGo)
+        .Leave => if s.split is .None { .Send(.Near(.None)) } else { .Take }
+        _ => .Pass
+    } }
+}
+
+/// A window that holds one message and nothing else.
+pub fn notice<Msg>(why: str, mut v: ui.View<Msg>) {
+    let k = ink(true)
+    let st = v.style(ui.Style { bg: .Some(k.bg), pad: ui.Insets.xy(28.0, 24.0) })
+    v.col("notice", ui.Box { h: .Fill, justify: .Center, style: st }) { mut v =>
+        let t = v.style(type_style(k.text, 13.5, ui.FACE_REGULAR))
+        v.text_box("why", why, .Fixed(420.0), .Hug, t)
+    }
+}
+
+// ---------------------------------------------------------------- sidebar
+
+/// The spring for things that change places: quick to leave, soft to land.
+priv fn slide() -> ui.Transition { .Curve(motion.SETTLE.enter) }
+
+priv fn sidebar(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let w = s.side() - 1.0
+    let st = v.style(ui.Style { bg: .Some(k.side), clip_children: true })
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fill, style: st }) { mut v => places(s, mut v, k, w) }
+    let line = v.style(ui.Style { bg: .Some(k.line) })
+    v.rect("side-line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+}
+
+priv fn drawer(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let veil = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.45)), overlay: true })
+    v.row("veil", ui.Box { h: .Fill, style: veil }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(k.side), clip_children: true })
+        v.col("drawer", ui.Box { w: .Fixed(264.0), h: .Fill, style: st }) { mut v => places(s, mut v, k, 264.0) }
+        let rest = v.style(ui.Style {})
+        v.rect("away", ui.Box { h: .Fill, style: rest })
+        v.on_click(.Menu)
+    }
+}
+
+/// Lines sit exactly where `State.spots` says, because drops are aimed with the same numbers.
+priv fn places(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    let all = s.spots()
+    let clip = v.style(ui.Style { clip_children: true })
+    v.spacer("side-head", .Fill, .Fixed(bloodmail.app.SIDE_Y))
+    v.col("places", ui.Box { h: .Fill, style: clip }) { mut v =>
+        let at = ui.ListAt { first: 0, end: all.len(), anchor: 0, top: 0.0 - s.side_top, sticky: .None, count: all.len() }
+        v.list("spots", ui.Box { h: .Fixed(std.num.max(s.h - bloodmail.app.SIDE_Y - 36.0, 1.0)) }, at) { mut v =>
+            for i in 0..all.len() { spot(s, all[i], i, mut v, k, w) }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.SideScroll(dy)), _ => .Pass } }
+    let foot = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("side-foot", ui.Box { h: .Fixed(36.0), align: .Center, style: foot }) { mut v => health(s, mut v, k) }
+}
+
+priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    match x.place {
+        .None if x.add => {
+            let pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 10.0, top: 10.0 } })
+            v.col_ix(i, ui.Box { h: .Fixed(38.0), style: pad }) { mut v =>
+                let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, hover_bg: .Some(k.hover) })
+                v.row("b", ui.Box { h: .Fixed(28.0), align: .Center, gap: 9.0, style: st }) { mut v =>
+                    v.on_click(.AddAccount)
+                    v.system_symbol("i", x.icon, 16.0, 11.5, 5, .Color { color: k.faint })
+                    v.decorative()
+                    let t = v.style(ui.Style { hover_color: .Some(k.text), inherit_hover: true, ..type_style(k.faint, 13.0, ui.FACE_REGULAR) })
+                    v.text("n", x.label, t)
+                }
+            }
+        }
+        .None => {
+            let hs = v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 10.0 } })
+            v.row_ix(i, ui.Box { h: .Fixed(x.h), align: .End, style: hs }) { mut v =>
+                let low = v.style(ui.Style { pad: ui.Insets { bottom: 6.0 } })
+                v.row("t", ui.Box { style: low }) { mut v => let st = v.style(type_style(k.faint, 11.0, ui.FACE_MEDIUM)); v.text("h", fit(mut v, x.label, font(11.0, ui.FACE_MEDIUM), w - 66.0), st) }
+                icon_button(mut v, k, "new", "plus", if s.google(x.account) { "New label" } else { "New folder" }, .Choose(.NewLabel(x.account)), false)
+            }
+        }
+        .Some(p) => {
+            let on = s.place == p
+            // While something is held over it, a line lights up red and leans in a little.
+            let aimed = s.drag is .Some(d) && d.live && d.spot == .Some(i)
+            let pad = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+            v.col_ix(i, ui.Box { h: .Fixed(29.0), style: pad }) { mut v =>
+                let fill = if aimed { k.blood } else if on { k.sel } else { ui.Color.with_alpha(k.side, 0.0) }
+                let st = v.style(ui.Style { pad: ui.Insets { left: if aimed { 13.0 } else { 8.0 }, right: 8.0 }, radius: 6.0, bg: .Some(fill), hover_bg: .Some(if aimed { k.blood } else if on { k.sel } else { k.hover }), animate: true })
+                v.row("b", ui.Box { h: .Fixed(28.0), align: .Center, gap: 9.0, style: st }) { mut v =>
+                    v.on_click(.Go(p.clone()))
+                    let c = if aimed { k.white } else if on { k.text } else { k.muted }
+                    v.system_symbol("i", glyph(x.icon), 16.0, 12.5, 5, .Color { color: if on && !aimed { k.vein } else { c } })
+                    v.decorative()
+                    let t = v.style(type_style(c, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+                    v.text("n", fit(mut v, x.label, font(13.0, ui.FACE_MEDIUM), w - 92.0), t)
+                    v.space()
+                    if x.unread > 0 { let cs = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..font(11.5, ui.FACE_MEDIUM) }, color: .Some(if aimed { k.white } else { k.vein }) }); v.text("c", "${x.unread}", cs) }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(.SpotMenu { spot: i, x: e.rect.x + e.x, y: e.rect.y + e.y })
+        .Wheel { dy, .. } => .Send(.SideScroll(dy))
+        _ => .Pass
+    } }
+}
+
+/// Apple has a better picture for a few of these; elsewhere the common set stands in.
+priv fn glyph(name: str) -> str { if apple() && name == "square.and.arrow.up" { "archivebox" } else if apple() && name == "exclamationmark.triangle" { "xmark.bin" } else { name.clone() } }
+
+/// One quiet line about syncing. It speaks up only when something needs you.
+priv fn health(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let (text, bad, id) = ("Up to date", false, 0i64)
+    for h in s.health {
+        match h.state {
+            .SignIn => { text = "Sign in again"; bad = true; id = h.account; break }
+            .Offline => { text = "Offline" ; bad = false }
+            .Connecting | .Syncing => if text != "Offline" { text = "Syncing" }
+            .Idle => {}
+        }
+    }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, hover_bg: if bad { .Some(k.hover) } else { .None } })
+    v.row("health", ui.Box { h: .Fixed(26.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+        if bad { v.on_click(.SignInAgain(id)) }
+        let t = v.style(type_style(if bad { k.vein } else { k.faint }, 11.5, ui.FACE_REGULAR))
+        v.text("t", text, t)
+        v.describe_live_polite()
+    }
+}
+
+// ---------------------------------------------------------------- list
+
+/// An icon has no words, so a labelled button sits under it to carry the name.
+priv fn icon_button(mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, symbol: str, label: str, move msg: bloodmail.app.Msg, on: bool) {
+    let tint = if on { k.vein } else { k.muted }
+    v.stack(key, ui.Box { w: .Fixed(30.0), h: .Fixed(28.0) }) { mut v =>
+        let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.sel), pressed_bg: .Some(k.line), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() })
+        v.button_box("b", label, .Fill, .Fill, st, move msg)
+        v.row("o", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.system_symbol("i", symbol, 18.0, 13.0, 5, .Color { color: tint })
+        }
+    }
+}
+
+priv fn title_of(s: bloodmail.app.State) -> str {
+    if s.picked.len() > 0 { return "${s.picked.len()} selected" }
+    match s.place {
+        .Role(r) => match r { "inbox" => "Inbox", "sent" => "Sent", "archive" => "Archive", "junk" => "Junk", "trash" => "Bin", _ => "Mail" }
+        .Folder(id) => (s.folders.find({ f => f.id == id }) ?? return "Folder").name
+        .Starred => "Starred", .Snoozed => "Snoozed", .Drafts => "Drafts", .Found => "Search"
+    }
+}
+
+priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    v.col("list", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets { left: if s.narrow() { 10.0 + s.inset } else { 18.0 }, right: 10.0 } })
+        v.row("head", ui.Box { h: .Fixed(bloodmail.app.HEAD_H), align: .Center, gap: 2.0, style: head }) { mut v =>
+            if s.narrow() { icon_button(mut v, k, "menu", "sidebar.left", "Folders", .Menu, false) }
+            let t = v.style(type_style(k.text, 14.0, ui.FACE_SEMIBOLD))
+            v.text("title", fit(mut v, title_of(s), font(14.0, ui.FACE_SEMIBOLD), w - 120.0), t)
+            v.describe_heading()
+            v.space()
+            icon_button(mut v, k, "find", "magnifyingglass", "Search", .Search, s.searching)
+            icon_button(mut v, k, "new", "square.and.pencil", "Compose", .Compose, false)
+        }
+        if s.searching {
+            let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, bottom: 10.0 } })
+            v.col("search", ui.Box { h: .Fixed(bloodmail.app.SEARCH_H), style: pad }) { mut v => input(mut v, k, "search-field", "Search mail", s.query, .Query) }
+        }
+        if s.tabbed() { tabs(s, mut v, k, w) }
+        rows(s, mut v, k, w)
+    }
+    if !s.narrow() { let line = v.style(ui.Style { bg: .Some(k.line) }); v.rect("list-line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line }) }
+}
+
+/// The inbox by kind.
+priv fn tabs(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    let line = v.style(ui.Style { border_w: 0.0 })
+    v.row("tabs", ui.Box { h: .Fixed(bloodmail.app.TABS_H), style: line }) { mut v =>
+        v.spacer("in", .Fixed(bloodmail.app.TAB_EDGES[0]), .Fill)
+        for i in 0..6u64 {
+            let each = s.tab_edge(i + 1) - s.tab_edge(i)
+            let kind = bloodmail.app.TABS[i]
+            let on = s.tab == kind
+            let aimed = s.drag is .Some(d) && d.live && d.tab == .Some(kind)
+            let name = if kind < 0 { "All" } else { bloodmail.sort.Kind.from_number(kind).label() }
+            let st = v.style(ui.Style { bg: if aimed { .Some(k.blood) } else { .None }, radius: if aimed { 6.0 } else { 0.0 } })
+            v.col_ix(i, ui.Box { w: .Fixed(each), h: .Fill, style: st }) { mut v =>
+                v.on_click(.Tab(kind))
+                v.row("l", ui.Box { w: .Hug, h: .Fixed(bloodmail.app.TABS_H - 2.0), align: .Center, gap: 3.0 }) { mut v =>
+                    let t = v.style(ui.Style { hover_color: .Some(k.text), inherit_hover: true, ..type_style(if aimed { k.white } else if on { k.text } else { k.faint }, 12.0, ui.FACE_MEDIUM) })
+                    v.text("t", name, t)
+                    if kind >= 0 && s.tab_unread[kind.to_u64()] > 0 { let dot = v.style(ui.Style { bg: .Some(if aimed { k.white } else { k.vein }), radius: 2.0 }); v.rect("u", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: dot }) }
+                }
+                // One underline moves between the tabs instead of five switching on and off.
+                if on { let u = v.style(ui.Style { bg: .Some(k.vein), radius: 1.0, transition: slide() }); v.rect("bar", ui.Box { w: .Fixed(v.measure_text(name, font(12.0, ui.FACE_MEDIUM))), h: .Fixed(2.0), style: u }); v.shared("tab-bar") }
+            }
+        }
+    }
+}
+
+priv fn rows(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    if s.len() == 0 { empty_list(s, mut v, k); return }
+    let h = s.list_h()
+    let first = s.shown_from
+    let end = first + s.shown.len()
+    let clip = v.style(ui.Style { clip_children: true })
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * bloodmail.app.ROW_H - s.top, sticky: .None, count: s.len() }
+    v.col("rows", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
+        // Rows slide when the list itself changes. Scrolling moves them at once.
+        let still = v.style(ui.Style { snap_children: !s.glide })
+        v.list("l", ui.Box { h: .Fixed(h), style: still }, at) { mut v => for r in s.shown { row(s, mut v, k, w, first, r); first += 1 } }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll(dy)), _ => .Pass } }
+}
+
+priv fn row(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32, i: u64, r: bloodmail.app.Row) {
+    let on = i == s.sel && !s.narrow()
+    let chosen = r.draft == 0 && s.picked.contains(r.index)
+    let held = s.drag is .Some(d) && d.live && (on || chosen)
+    let fill: Option<ui.Color> = if chosen { .Some(ui.Color.over_srgb(k.bg, k.blood, 0.22)) } else if on { .Some(k.sel) } else { .None }
+    // Named by conversation, not by position: that is what lets a row slide when the list changes.
+    let name = if r.draft > 0 { r.draft.to_u64() } else { r.index.to_u64() + 1_000_000_000 }
+    let st = v.style(ui.Style { bg: fill, hover_bg: .Some(if fill is .Some(c) { c } else { k.hover }), pad: ui.Insets { right: 16.0 }, clip_children: true, opacity: if held { 0.4 } else { 1.0 }, transition: slide() })
+    v.row_ix(name, ui.Box { h: .Fixed(bloodmail.app.ROW_H), align: .Center, style: st }) { mut v =>
+        v.on_click(.Pick(i))
+        if r.unread { v.describe(0, "Unread") }
+        // The edge of the selected row is the one line of red in the list.
+        let edge = v.style(ui.Style { bg: if on || chosen { .Some(k.blood) } else { .None } })
+        v.rect("edge", ui.Box { w: .Fixed(2.0), h: .Fill, style: edge })
+        let gutter = v.style(ui.Style { pad: ui.Insets { top: 16.0 } })
+        v.col("mark", ui.Box { w: .Fixed(20.0), h: .Fill, align: .Center, style: gutter }) { mut v => drop(mut v, "d", k, r.unread) }
+        let inner = w - 2.0 - 20.0 - 16.0
+        v.col("body", ui.Box { gap: 4.0 }) { mut v =>
+            let ww = v.measure_text(r.when, font(11.5, ui.FACE_REGULAR))
+            let extra = if r.count > 1 { "${r.count}" } else { "" }
+            let ew = if extra.is_empty() { 0.0 } else { v.measure_text(extra, font(11.0, ui.FACE_REGULAR)) + 6.0 }
+            let marks = (if r.starred { 16.0 } else { 0.0 }) + (if r.files { 16.0 } else { 0.0 })
+            v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let face = if r.unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                let who = v.style(type_style(if r.unread { k.text } else { k.muted }, 13.0, face))
+                v.text("who", fit(mut v, r.who, font(13.0, face), inner - ww - ew - marks - 22.0), who)
+                if !extra.is_empty() { let c = v.style(type_style(k.faint, 11.0, ui.FACE_REGULAR)); v.text("n", extra, c) }
+                v.space()
+                if r.files { v.system_symbol("clip", if apple() { "paperclip" } else { "doc" }, 12.0, 10.0, 5, .Color { color: k.faint }); v.decorative() }
+                if r.starred { v.system_symbol("star", "star.fill", 12.0, 10.0, 5, .Color { color: k.vein }); v.decorative() }
+                let when = v.style(ui.Style { color: .Some(k.faint), font: ui.Font { tabular_digits: true, ..font(11.5, ui.FACE_REGULAR) } })
+                v.text("when", r.when, when)
+            }
+            v.row("bottom", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let sf = font(12.5, ui.FACE_REGULAR)
+                let subject = fit(mut v, if r.subject.is_empty() { "No subject" } else { r.subject.clone() }, sf, inner)
+                let sw = v.measure_text(subject, sf)
+                let st = v.style(type_style(if r.unread { k.text } else { k.muted }, 12.5, ui.FACE_REGULAR))
+                v.text("s", subject, st)
+                if inner - sw > 60.0 && !r.preview.is_empty() {
+                    let pt = v.style(type_style(k.faint, 12.5, ui.FACE_REGULAR))
+                    v.text("p", fit(mut v, r.preview, sf, inner - sw - 8.0), pt)
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Right, .. } => .Send(.RowMenu { row: i, x: e.rect.x + e.x, y: e.rect.y + e.y })
+        .Down { button: .Left, .. } => .Send(.Press { row: i, x: e.rect.x + e.x, y: e.rect.y + e.y, mods: e.mods })
+        .Move => if s.drag is .Some(_) { .Send(.Pull { x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Pass }
+        .Up { button: .Left } => .Send(.Drop)
+        .Cancel => .Send(.Drop)
+        // The wheel goes only to the innermost thing under it, which is this row and not the list.
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        _ => .Pass
+    } }
+}
+
+/// What you are carrying. It keeps exactly to the pointer; only its arrival is animated.
+priv fn ghost(s: bloodmail.app.State, d: bloodmail.app.Drag, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let aimed = d.spot is .Some(_) || d.tab is .Some(_)
+    let n = std.num.max(s.picked.len(), 1)
+    let label = if n > 1 { "$n conversations" } else if s.current() is .Some(r) { if r.subject.is_empty() { r.who.clone() } else { r.subject.clone() } } else { "" }
+    let lay = v.style(ui.Style { overlay: true, blocks_input: false, transition: .Snap, pad: ui.Insets { left: std.num.max(d.x + 10.0, 0.0), top: std.num.max(d.y + 6.0, 0.0) } })
+    v.col("ghost-lay", ui.Box { h: .Fill, style: lay }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style { bg: .Some(k.raised), radius: 8.0, border_w: 1.0, border: .Some(if aimed { k.vein } else { k.line }), pad: ui.Insets.xy(11.0, 0.0), shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.4, overlay: true, blocks_input: false, fade_enter: true, scale: if aimed { 0.94 } else { 1.0 }, anchor_x: 0.0, anchor_y: 0.0, transition: .Curve(motion.POP.enter) })
+        v.row("ghost", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+            drop(mut v, "d", k, true)
+            let t = v.style(type_style(k.text, 12.5, ui.FACE_MEDIUM))
+            v.text("t", fit(mut v, label, font(12.5, ui.FACE_MEDIUM), 220.0), t)
+        }
+    }
+}
+
+priv fn empty_list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let busy = s.health.any({ h => h.state == .Connecting || h.state == .Syncing })
+    let text = if s.place == .Found { if s.query.value.is_empty() { "Type to search your mail" } else { "Nothing matches" } } else if busy { "Fetching your mail" } else if s.place == .Role("inbox") { "Nothing left to read" } else { "Nothing here" }
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let t = v.style(type_style(k.faint, 13.0, ui.FACE_REGULAR))
+        v.text_box("t", text, .Hug, .Hug, t)
+    }
+}
+
+// ---------------------------------------------------------------- reader
+
+priv fn reader(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    v.col("reader", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        if s.compose is .Some(c) { composer(s, c, mut v, k, w); return }
+        let bar = v.style(ui.Style { pad: ui.Insets { left: if s.narrow() { 10.0 + s.inset } else { 14.0 }, right: 14.0 } })
+        v.row("bar", ui.Box { h: .Fixed(bloodmail.app.HEAD_H), align: .Center, gap: 2.0, style: bar }) { mut v =>
+            if s.narrow() { icon_button(mut v, k, "back", "chevron.left", "Back", .Back, false) }
+            if s.items.len() > 0 {
+                let starred = s.current() is .Some(r) && r.starred
+                icon_button(mut v, k, "e", "tray", "Archive", .Do(.Archive), false)
+                icon_button(mut v, k, "t", "trash", "Move to bin", .Do(.Trash), false)
+                icon_button(mut v, k, "s", if starred { "star.fill" } else { "star" }, "Star", .Do(.Star), starred)
+                icon_button(mut v, k, "h", "clock", "Snooze", .Choose(.Snooze), false)
+                v.space()
+                if s.items.any({ x => x.message.leave }) {
+                    small_button(mut v, "leave", "Unsubscribe", .Leave, k.muted, .None, k.sel)
+                }
+                icon_button(mut v, k, "r", if apple() { "arrowshape.turn.up.left" } else { "arrow.left" }, "Reply", .Reply(false), false)
+                icon_button(mut v, k, "f", if apple() { "arrowshape.turn.up.right" } else { "arrow.right" }, "Forward", .Forward, false)
+            }
+        }
+        if s.items.len() == 0 {
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => big_drop(mut v, k) }
+            return
+        }
+        // The message itself is a web page, which `main` lays over this space.
+        v.space()
+    }
+}
+
+/// The empty reader shows the mark, barely there.
+priv fn big_drop(mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    v.canvas_static("mark", ui.Size { w: 40.0, h: 52.0 }) { mut c => bloodmail.mark.paint(mut c, 40.0, k.line) }
+    v.decorative()
+}
+
+pub fn size_label(n: i64) -> str { if n <= 0 { "" } else if n < 1000 { "$n B" } else if n < 1_000_000 { "${n / 1000} KB" } else { "${n / 1_000_000}.${n % 1_000_000 / 100_000} MB" } }
+
+/// A few words that do something.
+priv fn small_button(mut v: ui.View<bloodmail.app.Msg>, key: str, label: str, move msg: bloodmail.app.Msg, ink: ui.Color, bg: Option<ui.Color>, hover: ui.Color) {
+    let st = v.style(ui.Style { radius: 6.0, bg, hover_bg: .Some(hover), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        let t = v.style(type_style(ink, 12.0, ui.FACE_MEDIUM))
+        v.text("t", label, t)
+    }
+}
+
+priv fn input(mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, label: str, f: ui.TextField, slot: bloodmail.app.Slot) {
+    // An empty field shows its label, so it takes the quiet ink until something is typed.
+    let st = v.style(ui.Style { bg: .Some(k.sel), radius: 10.0, pad: ui.Insets.xy(14.0, 11.0), color: .Some(if f.value.is_empty() { k.faint } else { k.text }), font: font(14.5, ui.FACE_REGULAR), caret_ink: .Some(k.vein), border_w: 1.0, border: .Some(k.line) })
+    v.text_field(key, label, f, ui.FieldSpec { h: .Fixed(44.0), style: st }) { move c => .Field { slot, change: move c } }
+}
+
+/// A line of the composer: a quiet label and an unboxed field.
+priv fn line_field(mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, label: str, f: ui.TextField, slot: bloodmail.app.Slot, offering: u64, pick: u64) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+    v.row("$key-line", ui.Box { h: .Fixed(36.0), align: .Center, style: pad }) { mut v =>
+        let l = v.style(type_style(k.faint, 13.0, ui.FACE_REGULAR))
+        v.text_box("$key-label", label, .Fixed(58.0), .Hug, l)
+        // The label is already beside the field, so the copy inside it stays invisible.
+        let st = v.style(ui.Style { bg: .Some(k.bg), color: .Some(if f.value.is_empty() { k.bg } else { k.text }), font: font(13.0, ui.FACE_REGULAR), caret_ink: .Some(k.vein), pad: ui.Insets.xy(0.0, 6.0) })
+        v.text_field(key, label, f, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move c => .Field { slot, change: move c } }
+        if offering > 0 {
+            v.on_key(.Down, ui.Mods {}, .SteerSuggest(1))
+            v.on_key(.Up, ui.Mods {}, .SteerSuggest(-1))
+            v.on_key(.Enter, ui.Mods {}, .Suggest(pick))
+            v.on_key(.Tab, ui.Mods {}, .Suggest(pick))
+        } else if slot == .Subject {
+            // The message is another view, so the way into it has to be spelled out.
+            v.on_key(.Tab, ui.Mods {}, .ToBody)
+            v.on_key(.Enter, ui.Mods {}, .ToBody)
+        }
+    }
+    let rule = v.style(ui.Style { bg: .Some(k.line) })
+    v.rect("$key-rule", ui.Box { h: .Fixed(1.0), style: rule })
+}
+
+priv fn offered(s: bloodmail.app.State, slot: bloodmail.app.Slot) -> u64 { if s.suggest_for == slot { s.suggest.len() } else { 0 } }
+
+/// People to choose from. The card hangs from the field being typed in, over whatever is below it.
+priv fn offers(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let (x, _y, w, _h) = s.reader_place() ?? return
+    let down = bloodmail.app.HEAD_H + bloodmail.app.LINE_H * (match s.suggest_for { .Cc => 2.0, .Bcc => 3.0, _ => 1.0 }) - 4.0
+    let lay = v.style(ui.Style { overlay: true, blocks_input: false, transition: .Snap, pad: ui.Insets { left: x + 62.0, top: down } })
+    v.col("offers-lay", ui.Box { h: .Fill, style: lay }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(k.raised), radius: 10.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(5.0), shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.5, overlay: true })
+        v.col("offers", ui.Box { w: .Fixed(std.num.min(w - 80.0, 440.0)), style: st }) { mut v =>
+            for i in 0..s.suggest.len() {
+                let p = s.suggest[i]
+                let rs = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), bg: if i == s.suggest_pick { .Some(k.sel) } else { .None }, hover_bg: .Some(k.sel) })
+                v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: rs }) { mut v =>
+                    v.on_click(.Suggest(i))
+                    let ns = v.style(type_style(k.text, 13.0, ui.FACE_REGULAR))
+                    v.text("n", fit(mut v, if p.name.is_empty() { p.addr.clone() } else { p.name.clone() }, font(13.0, ui.FACE_REGULAR), 180.0), ns)
+                    if !p.name.is_empty() { let a = v.style(type_style(k.faint, 12.5, ui.FACE_REGULAR)); v.text("a", fit(mut v, p.addr, font(12.5, ui.FACE_REGULAR), 220.0), a) }
+                }
+            }
+        }
+    }
+}
+
+/// The menu a right click opens, kept inside the window.
+priv fn popup(s: bloodmail.app.State, c: bloodmail.app.Context, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let (w, h) = (232.0f32, c.items.len().to_f32() * 28.0 + 10.0)
+    let lay = v.style(ui.Style { overlay: true, transition: .Snap, bg: .Some(ui.Color.clear()), pad: ui.Insets { left: std.num.max(std.num.min(c.x, s.w - w - 8.0), 0.0), top: std.num.max(std.num.min(c.y, s.h - h - 8.0), 0.0) } })
+    v.col("popup-lay", ui.Box { h: .Fill, style: lay }) { mut v =>
+        v.on_click(.Unpop)
+        v.key(.Escape, ui.Mods {}, .Unpop)
+        let st = v.style(ui.Style { bg: .Some(k.raised), radius: 9.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(4.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.45, overlay: true })
+        v.col("popup", ui.Box { w: .Fixed(w), style: st }) { mut v =>
+            for i in 0..c.items.len() {
+                let rs = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(k.blood) })
+                v.row_ix(i, ui.Box { h: .Fixed(28.0), align: .Center, style: rs }) { mut v =>
+                    v.on_click(.Pop(i))
+                    let t = v.style(ui.Style { hover_color: .Some(k.white), inherit_hover: true, ..type_style(k.text, 13.0, ui.FACE_REGULAR) })
+                    v.text("n", c.items[i].name, t)
+                    v.space()
+                    if !c.items[i].hint.is_empty() { let h = v.style(ui.Style { hover_color: .Some(k.white), inherit_hover: true, ..type_style(k.faint, 12.0, ui.FACE_REGULAR) }); v.text("h", c.items[i].hint, h) }
+                }
+            }
+        }
+    }
+}
+
+priv fn button(mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, label: str, hint: str, main: bool, move msg: bloodmail.app.Msg) {
+    let fill = if main { k.blood } else { k.sel }
+    let st = v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(ui.Color.over_srgb(fill, k.white, if main { 0.08 } else { 0.05 })), pressed_bg: .Some(ui.Color.over_srgb(fill, k.bg, 0.18)), radius: 7.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        let t = v.style(type_style(if main { k.white } else { k.text }, 13.0, ui.FACE_MEDIUM))
+        v.text("l", label, t)
+        if !hint.is_empty() { let h = v.style(type_style(if main { ui.Color.with_alpha(k.white, 0.6) } else { k.faint }, 11.5, ui.FACE_REGULAR)); v.text("h", hint, h) }
+    }
+}
+
+// ---------------------------------------------------------------- composer
+
+/// Everything around the message being written. The message itself is a web page, which `main` lays
+/// over the space left here.
+priv fn composer(s: bloodmail.app.State, c: bloodmail.app.Compose, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    let from = (s.accounts.find({ a => a.id == c.account }) ?? bloodmail.store.Account {}).email
+    let hs = v.style(ui.Style { pad: ui.Insets { left: if s.narrow() { 14.0 + s.inset } else { 18.0 }, right: 14.0 } })
+    v.row("top", ui.Box { h: .Fixed(bloodmail.app.HEAD_H), align: .Center, style: hs }) { mut v =>
+        let many = s.accounts.len() > 1 && !c.signing
+        let fs = v.style(ui.Style { radius: 5.0, hover_bg: if many { .Some(k.sel) } else { .None }, ..type_style(k.muted, 12.5, ui.FACE_REGULAR) })
+        v.text("from", if c.signing { "Signature for $from" } else { from }, fs)
+        if many { v.on_click(.Sender) }
+        v.space()
+        if !c.show_cc && !c.signing { let cs = v.style(ui.Style { radius: 5.0, hover_bg: .Some(k.sel), pad: ui.Insets.xy(7.0, 3.0), ..type_style(k.faint, 12.5, ui.FACE_REGULAR) }); v.text("cc", "Cc Bcc", cs); v.on_click(.ShowCc) }
+        icon_button(mut v, k, "x", "xmark", if c.signing { "Close, keeping the signature" } else { "Close, keeping the draft" }, .Close, false)
+    }
+    if !c.signing {
+        line_field(mut v, k, "compose-to", "To", c.to, .To, offered(s, .To), s.suggest_pick)
+        if c.show_cc {
+            line_field(mut v, k, "compose-cc", "Cc", c.cc, .Cc, offered(s, .Cc), s.suggest_pick)
+            line_field(mut v, k, "compose-bcc", "Bcc", c.bcc, .Bcc, offered(s, .Bcc), s.suggest_pick)
+        }
+        line_field(mut v, k, "compose-subject", "Subject", c.subject, .Subject, 0, 0)
+    }
+    v.space()
+    if c.files.len() > 0 || c.waiting { attached(c, mut v, k, w) }
+    if !c.error.is_empty() {
+        let es = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0), ..type_style(k.vein, 12.5, ui.FACE_REGULAR) })
+        v.text_box("error", fit(mut v, c.error, font(12.5, ui.FACE_REGULAR), w - 36.0), .Fill, .Fixed(bloodmail.app.ERROR_H), es)
+        v.describe_live_polite()
+    }
+    let bs = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("foot", ui.Box { h: .Fixed(bloodmail.app.FOOT_H), align: .Center, gap: 6.0, style: bs }) { mut v =>
+        if c.signing { button(mut v, k, "done", "Done", bloodmail.app.chord("↵"), true, .Close); return }
+        button(mut v, k, "send", "Send", bloodmail.app.chord("↵"), true, .Send)
+        icon_button(mut v, k, "attach", if apple() { "paperclip" } else { "plus" }, "Attach files", .Attach, false)
+        icon_button(mut v, k, "later", "clock", "Send later", .Choose(.Later), false)
+        v.space()
+        icon_button(mut v, k, "discard", "trash", "Discard draft", .Discard, false)
+    }
+}
+
+priv fn attached(c: bloodmail.app.Compose, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0), clip_children: true })
+    v.row("files", ui.Box { h: .Fixed(bloodmail.app.FILES_H), align: .Center, gap: 6.0, style: st }) { mut v =>
+        let each = std.num.max(w / (std.num.max(c.files.len(), 1).to_f32() + 0.3) - 60.0, 40.0)
+        for f in c.files {
+            let fs = v.style(ui.Style { radius: 6.0, bg: .Some(k.sel), hover_bg: .Some(k.line), pad: ui.Insets.xy(8.0, 4.0) })
+            v.row("f${f.id}", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: fs }) { mut v =>
+                v.on_click(.Detach(f.id))
+                let t = v.style(type_style(k.text, 12.0, ui.FACE_REGULAR))
+                v.text("n", fit(mut v, f.name, font(12.0, ui.FACE_REGULAR), std.num.min(each, 180.0)), t)
+                v.system_symbol("x", "xmark", 10.0, 8.0, 6, .Color { color: k.faint })
+                v.decorative()
+            }
+        }
+        if c.waiting { let t = v.style(type_style(k.faint, 12.0, ui.FACE_REGULAR)); v.text("wait", "Fetching attachments", t) }
+    }
+}
+
+// ---------------------------------------------------------------- sheets
+
+
+/// A centred panel over a dimmed window. Clicking outside closes it.
+priv fn sheet(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, key: str, w: f32, drop: f32, veil: bool, body: (mut ui.View<bloodmail.app.Msg>) -> ()) {
+    let lay = v.style(ui.Style { overlay: true, bg: if veil { .Some(ui.Color.from_rgb(0x000000, if s.dark { 0.5 } else { 0.2 })) } else { .None }, pad: ui.Insets { top: drop } })
+    v.col("$key-lay", ui.Box { h: .Fill, align: .Center, style: lay }) { mut v =>
+        if veil { v.on_click(.Close) }
+        let st = v.style(ui.Style { bg: if veil { .Some(k.raised) } else { .None }, radius: 12.0, border_w: if veil { 1.0 } else { 0.0 }, border: .Some(k.line), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: if veil { 0.4 } else { 0.0 }, clip_children: true, overlay: true })
+        v.col(key, ui.Box { w: .Fixed(std.num.min(w, s.w - 32.0)), style: st }) { mut v =>
+            v.describe_dialog()
+            keys(s, mut v)
+            body(mut v)
+        }
+    }
+}
+
+priv fn palette(s: bloodmail.app.State, p: bloodmail.app.Palette, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let all = s.commands()
+    let w = 560.0
+    sheet(s, mut v, k, "palette", w, std.num.max(s.h * 0.16, 40.0), true) { mut v =>
+        let fs = v.style(ui.Style { bg: .Some(k.raised), color: .Some(if p.query.value.is_empty() { k.faint } else { k.text }), font: font(15.0, ui.FACE_REGULAR), caret_ink: .Some(k.vein), pad: ui.Insets.xy(18.0, 14.0) })
+        v.stack("palette-top", ui.Box { h: .Fixed(50.0) }) { mut v =>
+            v.text_field("palette-field", match p.menu { .Snooze => "Bring it back when?", .Later => "Send it when?", .Move => "Move to which folder?", .Sort => "Where should this sender go?", .NewLabel(a) => if s.google(a) { "Name the new label" } else { "Name the new folder" }, .RenameLabel(_) => "New name", .RemoveLabel(_) => "Delete it?", .Empty(_) => "Are you sure?", .Settings => "Settings", .Commands => "What do you want to do?" }, p.query, ui.FieldSpec { h: .Fixed(50.0), style: fs }) { move c => .Field { slot: .Command, change: move c } }
+            v.on_key(.Down, ui.Mods {}, .Steer(1))
+            v.on_key(.Up, ui.Mods {}, .Steer(-1))
+            v.on_key(.Enter, ui.Mods {}, .Run)
+        }
+        let rule = v.style(ui.Style { bg: .Some(k.line) })
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+        let room = std.num.max(((s.h * 0.62) / 34.0).to_u64(), 4)
+        let from = if p.pick >= room { p.pick - room + 1 } else { 0 }
+        let pad = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+        v.col("all", ui.Box { style: pad }) { mut v =>
+            if all.len() == 0 { let t = v.style(ui.Style { pad: ui.Insets.all(12.0), ..type_style(k.faint, 13.0, ui.FACE_REGULAR) }); v.text("none", if p.menu is .NewLabel(_) || p.menu is .RenameLabel(_) { "Type a name" } else { "No command matches" }, t) }
+            for i in from..std.num.min(from + room, all.len()) {
+                let on = i == p.pick
+                let st = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(12.0, 0.0), bg: if on { .Some(k.sel) } else { .None }, hover_bg: .Some(k.sel) })
+                v.row_ix(i, ui.Box { h: .Fixed(34.0), align: .Center, style: st }) { mut v =>
+                    v.on_click(.RunAt(i))
+                    let t = v.style(type_style(if on { k.text } else { k.muted }, 13.5, ui.FACE_REGULAR))
+                    v.text("n", fit(mut v, all[i].name, font(13.5, ui.FACE_REGULAR), w - 100.0), t)
+                    v.space()
+                    if !all[i].hint.is_empty() { let h = v.style(type_style(k.faint, 12.0, ui.FACE_REGULAR)); v.text("h", all[i].hint, h) }
+                }
+            }
+        }
+    }
+}
+
+const SHORTCUTS: [(str, str); 28] = [
+    ("J  K", "Next and previous"), ("↵", "Open"), ("E", "Archive"), ("#", "Move to bin"), ("!", "Mark as junk"), ("S", "Star"), ("U", "Mark unread"), ("I", "Move to inbox"), ("Z", "Undo"),
+    ("C", "Compose"), ("R", "Reply"), ("A", "Reply all"), ("F", "Forward"), ("/", "Search"), ("Esc", "Back or close"), ("H", "Snooze"), ("V", "Move to folder"), ("X", "Select"), ("⇧ J", "Select more"), ("1 – 6", "Inbox tabs"), ("cmd A", "Select all"), ("?", "This list"), ("cmd K", "Every command"), ("cmd ↵", "Send"), ("cmd F", "Find in message"), ("cmd +", "Bigger text"), ("cmd P", "Print"), ("cmd ,", "Settings"),
+]
+
+priv fn help(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    sheet(s, mut v, k, "help", 460.0, std.num.max((s.h - 500.0) / 2.0, 30.0), true) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.all(22.0) })
+        v.row("cols", ui.Box { gap: 26.0, style: pad }) { mut v =>
+            for c in 0..2u64 {
+                v.col_ix(c, ui.Box { gap: 11.0 }) { mut v =>
+                    for i in c * 14..c * 14 + 14 {
+                        let (key, what) = SHORTCUTS[i]
+                        v.row_ix(i, ui.Box { align: .Center }) { mut v =>
+                            let ks = v.style(type_style(k.text, 12.5, ui.FACE_MEDIUM))
+                            v.text_box("k", if key.starts_with("cmd ") { bloodmail.app.chord(key[4..].clone()) } else { key.clone() }, .Fixed(56.0), .Hug, ks)
+                            let ws = v.style(type_style(k.muted, 13.0, ui.FACE_REGULAR))
+                            v.text("w", what, ws)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn setup(s: bloodmail.app.State, u: bloodmail.app.Setup, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let first = s.accounts.len() == 0
+    if first { shore(s, mut v, k) }
+    sheet(s, mut v, k, "setup", 420.0, std.num.max(if !first { s.h * 0.16 } else if u.step == .Servers { s.h * 0.5 - 320.0 } else { s.h * 0.5 - 250.0 }, 36.0), !first) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.all(28.0) })
+        v.col("in", ui.Box { gap: 12.0, align: .Center, style: pad }) { mut v =>
+            let big = if first && (u.step == .Email || u.step == .Looking) { 46.0f32 } else { 26.0f32 }
+            v.image("mark", if big > 40.0 { ui.Size { w: 106.0, h: 91.0 } } else { ui.Size { w: 60.0, h: 51.5 } }, s.letter)
+            v.decorative()
+            v.spacer("g0", .Fill, .Fixed(2.0))
+            let plan = u.plan
+            let provider = match plan { .Some(p) => p.account.provider.clone(), .None => "" }
+            let brand = if provider == "google" { "Google" } else { "Microsoft" }
+            let again = s.accounts.any({ a => a.email == u.email.value })
+            let (title, note) = match u.step {
+                .Email | .Looking => if again { ("Sign in again", u.email.value.clone()) } else { (if first { "Bloodmail" } else { "Add an account" }, if first { "Fast, quiet mail." } else { "It gets its own inbox, and joins the shared one." }) }
+                .Password | .Checking => ("Enter your password", match plan { .Some(p) => p.hint.clone(), .None => "" })
+                .Servers => ("Mail servers", "Bloodmail could not find these on its own. Your provider lists them under IMAP and SMTP.")
+                .Client => ("Connect to $brand", "$brand only lets registered apps sign in. Paste the client ID from your own free registration. The README has the steps.")
+                .Browser => ("Finish in your browser", "Approve access there and come back. This window will continue by itself.")
+            }
+            let ts = v.style(type_style(k.text, if big > 40.0 { 34.0 } else { 22.0 }, ui.FACE_SEMIBOLD))
+            v.text("title", title, ts)
+            v.describe_heading()
+            if !note.is_empty() { let ns = v.style(ui.Style { color: .Some(k.muted), text_align: .Some(.Center), font: ui.Font { line_height: 21.0, ..font(if big > 40.0 { 15.0 } else { 13.5 }, ui.FACE_REGULAR) } }); v.text_box("note", note, .Fixed(330.0), .Hug, ns) }
+            if u.step == .Password && plan is .Some(p) && !p.link.is_empty() {
+                let who = if provider == "google" { "Google" } else { "your account page" }
+                small_button(mut v, "link", "Make one at $who ↗", .Link(p.link.clone()), k.vein, .Some(k.sel), k.line)
+            }
+            v.spacer("g", .Fill, .Fixed(if big > 40.0 { 18.0 } else { 4.0 }))
+            match u.step {
+                .Email | .Looking => { input(mut v, k, "setup-email", "you@example.com", u.email, .Email); v.on_key(.Enter, ui.Mods {}, .Next) }
+                .Password | .Checking => secret(u.password, mut v, k)
+                .Servers => {
+                    input(mut v, k, "setup-imap", "Incoming, like imap.example.com:993", u.imap, .Imap)
+                    input(mut v, k, "setup-smtp", "Outgoing, like smtp.example.com:465", u.smtp, .Smtp)
+                    input(mut v, k, "setup-user", "User name", u.user, .User)
+                    secret(u.password, mut v, k)
+                }
+                .Client => {
+                    input(mut v, k, "setup-client", "Client ID", u.client, .Client)
+                    if provider == "google" { input(mut v, k, "setup-secret", "Client secret", u.secret, .Secret) }
+                }
+                .Browser => {}
+            }
+            if !u.error.is_empty() { let es = v.style(ui.Style { color: .Some(k.vein), font: ui.Font { line_height: 18.0, ..font(12.5, ui.FACE_REGULAR) } }); v.text_box("error", u.error, .Fill, .Hug, es); v.describe_live_polite() }
+            let busy = match u.step { .Looking => "Looking up your provider", .Checking => "Signing in", .Browser => "Waiting for the browser", _ => "" }
+            let st = v.style(ui.Style { radius: 10.0, bg: .Some(if busy.is_empty() { k.blood } else { k.sel }), hover_bg: .Some(if busy.is_empty() { ui.Color.over_srgb(k.blood, k.white, 0.08) } else { k.sel }), pressed_bg: .Some(ui.Color.over_srgb(k.blood, k.bg, 0.18)) })
+            v.row("next", ui.Box { h: .Fixed(44.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                if busy.is_empty() { v.on_click(.Next) }
+                let t = v.style(type_style(if busy.is_empty() { k.white } else { k.muted }, 14.5, ui.FACE_MEDIUM))
+                v.text("t", if !busy.is_empty() { busy } else if u.step == .Email { "Continue" } else { "Sign in" }, t)
+                if !busy.is_empty() { v.describe_live_polite() }
+            }
+            v.spacer("g2", .Fill, .Fixed(2.0))
+            v.row("other", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                match u.step {
+                    .Email => for d in [("Gmail", "gmail.com"), ("Outlook", "outlook.com"), ("iCloud", "icloud.com"), ("Yahoo", "yahoo.com")] { small_button(mut v, d.1, d.0, .At(d.1.clone()), k.muted, .Some(k.sel), k.line) }
+                    .Looking | .Checking => {}
+                    .Browser => small_button(mut v, "cancel", "Cancel", .UsePassword, k.muted, .Some(k.sel), k.line)
+                    _ => {
+                        small_button(mut v, "back", "Use another address", .Restart, k.muted, .Some(k.sel), k.line)
+                        if u.step == .Password && plan is .Some(p) && p.oauth { small_button(mut v, "web", "Use the browser", .UseBrowser, k.muted, .Some(k.sel), k.line) }
+                        if u.step == .Client && plan is .Some(p) && p.password { small_button(mut v, "pw", "Use a password", .UsePassword, k.muted, .Some(k.sel), k.line) }
+                        if u.step == .Password && provider == "other" { small_button(mut v, "srv", "Servers", .UseServers, k.muted, .Some(k.sel), k.line) }
+                    }
+                }
+            }
+            if big > 40.0 {
+                v.spacer("g3", .Fill, .Fixed(10.0))
+                let f = v.style(type_style(k.faint, 12.0, ui.FACE_REGULAR))
+                v.text("safe", "Passwords stay in this Mac's keychain.", f)
+            }
+        }
+    }
+}
+
+/// The ground of the first screen: the red line from the opening, now a slow surface low in the window.
+priv fn shore(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    let lay = v.style(ui.Style { overlay: true, bg: .Some(k.bg) })
+    let (w, h, ink, night) = (s.w, s.h, k.vein, k.bg)
+    v.stack("shore", ui.Box { h: .Fill, style: lay }) { mut v =>
+        v.decorative()
+        if s.calm { v.canvas_static("sea", ui.Size { w, h }) { mut c => sea(mut c, w, h, 0.0, ink, night) } }
+        else { v.canvas("sea", ui.Size { w, h }) { mut c, t => sea(mut c, w, h, (t.ns / 1_000_000 % 3_600_000).to_f32() / 1000.0, ink, night) } }
+    }
+}
+
+priv fn sea(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, ink: ui.Color, night: ui.Color) {
+    c.set_overlay(true)
+    let level = h * 0.86
+    let steps: u64 = 56
+    // A faint glow under the front line, gone before the window ends.
+    let edge = ui.Color.over_srgb(night, ink, 0.16)
+    for i in 0..steps {
+        let (x0, x1) = (w * i.to_f32() / steps.to_f32(), w * (i + 1).to_f32() / steps.to_f32())
+        let (a, b) = (ui.canvas.Pt { x: x0, y: level + swell(x0, t, 0.0) }, ui.canvas.Pt { x: x1, y: level + swell(x1, t, 0.0) })
+        let (d, e) = (ui.canvas.Pt { x: x0, y: h }, ui.canvas.Pt { x: x1, y: h })
+        c.tri(a, b, d, edge, edge, night, 0)
+        c.tri(b, e, d, edge, night, night, 0)
+    }
+    for line in 0..3u64 {
+        let shift = line.to_f32()
+        let st = ui.canvas.StrokeStyle { width: 1.6 - shift * 0.3, ink: ui.Color.with_alpha(ink, if line == 0 { 0.95 } else if line == 1 { 0.35 } else { 0.16 }) }
+        let from = ui.canvas.Pt { x: 0.0, y: level - shift * 13.0 + swell(0.0, t, shift) }
+        for i in 1..73u64 {
+            let x = w * i.to_f32() / 72.0
+            let to = ui.canvas.Pt { x, y: level - shift * 13.0 + swell(x, t, shift) }
+            c.line(from, to, st)
+            from = to
+        }
+    }
+}
+
+priv fn swell(x: f32, t: f32, n: f32) -> f32 {
+    9.0 * std.f32.sin(x / (150.0 + n * 40.0) + t * (0.5 + n * 0.12) + n * 1.7) + 4.0 * std.f32.sin(x / (67.0 + n * 11.0) - t * (0.8 - n * 0.15) + n)
+}
+
+priv fn secret(f: ui.TextField, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
+    input(mut v, k, "setup-password", "Password", bloodmail.app.mask(f), .Password)
+    v.on_key(.Enter, ui.Mods {}, .Next)
+}
+
+/// `lift` keeps it clear of what is at the bottom of the window.
+priv fn toast(t: bloodmail.app.Toast, mut v: ui.View<bloodmail.app.Msg>, k: Ink, lift: f32) {
+    let lay = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { bottom: 22.0 + lift } })
+    v.col("toast-lay", ui.Box { h: .Fill, align: .Center, justify: .End, style: lay }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(k.raised), radius: 9.0, border_w: 1.0, border: .Some(if t.bad { k.vein } else { k.line }), pad: ui.Insets { left: 14.0, right: 8.0 }, shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.3, overlay: true, fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+        v.row("toast", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+            v.describe_live_polite()
+            let ts = v.style(type_style(k.text, 13.0, ui.FACE_REGULAR))
+            v.text("t", fit(mut v, t.text, font(13.0, ui.FACE_REGULAR), 520.0), ts)
+            if t.ops.len() + t.naps.len() > 0 || t.draft > 0 {
+                let us = v.style(ui.Style { radius: 6.0, hover_bg: .Some(k.sel), pad: ui.Insets.xy(8.0, 4.0), ..type_style(k.vein, 13.0, ui.FACE_MEDIUM) })
+                v.text("u", if t.draft > 0 { "Open draft" } else { "Undo" }, us)
+                v.on_click(.Undo)
+            } else { v.spacer("e", .Fixed(4.0), .Fill) }
+        }
+    }
+}

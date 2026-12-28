@@ -1,0 +1,204 @@
+/// End to end against a real Dovecot and Postfix: start them with `test/server/run.sh`, then
+/// `blood run bloodmail.live.main`.
+namespace bloodmail.live
+
+/// Waits until `check` holds, giving the workers up to ten seconds.
+fn eventually(what: str, check: () -> bool) -> () needs { std.sys.Clock, std.sys.Stdio } {
+    for _i in 0..200u64 {
+        if check() { std.sys.Stdio.eprintln("  ok   $what"); return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.eprintln("  FAIL $what")
+}
+
+fn local(user: str) -> bloodmail.store.Account {
+    bloodmail.store.Account { email: "$user@test.local", name: user.clone(), username: user.clone(), imap_host: "127.0.0.1", imap_port: 10143, imap_tls: "none", smtp_host: "127.0.0.1", smtp_port: 10587, smtp_tls: "none" }
+}
+
+fn folder(account: i64, role: str) -> i64 needs { sql.Db } { bloodmail.store.role_folder(account, role) ?? 0 }
+
+fn has(account: i64, role: str, subject: str) -> Option<bloodmail.store.Message> needs { sql.Db } {
+    let f = folder(account, role)
+    (bloodmail.store.messages() ?? []).find({ m => m.account_id == account && m.folder_id == f && m.subject == subject })
+}
+
+fn write(account: i64, from: str, to: str, subject: str, text: str, refs: Vec<str>) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns
+    let raw = bloodmail.compose.build(bloodmail.compose.Outgoing {
+        from: bloodmail.mime.Addr { name: from.clone(), addr: "$from@test.local" }, to: [bloodmail.mime.Addr { addr: "$to@test.local" }], cc: []
+        subject: subject.clone(), text: text.clone(), refs: refs.clone(), date: now / 1_000_000_000, id: "m$now@test.local"
+        files: [bloodmail.compose.File { name: "notes.txt", mime: "text/plain", data: std.bytes.of_str("attached words") }]
+    })
+    let d = sql"INSERT INTO drafts(account_id, json, updated, sending) VALUES($account, '{}', 0, 1) RETURNING id".returning_one<bloodmail.store.Id>()?.id
+    let op = bloodmail.store.Op { kind: "send", draft: d, sender: "$from@test.local", rcpt: ["$to@test.local"] }
+    bloodmail.store.queue(account, op, raw.into_vec(), 0)?
+}
+
+fn suite() needs { bloodmail.mac.Net, std.sys.Host, std.tasks.Tasks, bloodmail.net.Web, sql.Db } fails { sql.Error, std.sys.IoError } {
+    bloodmail.store.migrate()?
+    let ada = bloodmail.store.save_account(local("ada"))?
+    let bob = bloodmail.store.save_account(local("bob"))?
+    let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move ear)
+    defer std.sys.Net.close_quiet(move bell)
+    let hub = Shared.new_mutex(bloodmail.sync.Hub.new())
+    defer bloodmail.sync.retire(move hub)
+    let none = bloodmail.setup.Client {}
+    let told: Result<(), sql.Error> = scope {
+        let a = fork { bloodmail.sync.run(hub, bell, local_with(ada, "ada"), .Password("pw"), none) }
+        let b = fork { bloodmail.sync.run(hub, bell, local_with(bob, "bob"), .Password("pw"), none) }
+        let r: Result<(), sql.Error> = try story(hub, ada, bob)
+        hub.with_mutex({ mut h => h.send(ada, .Stop) })
+        hub.with_mutex({ mut h => h.send(bob, .Stop) })
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        r
+    }
+    for e in move hub.with_mutex({ mut h => h.take_events() }) { if e is .Trouble { text, .. } { std.sys.Stdio.eprintln("  trouble: $text") } }
+    told?
+}
+
+fn story(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64) needs { std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, sql.Db } fails { sql.Error } {
+    let tag = "${std.sys.Clock.wall().ns / 1_000_000}"
+    let subject = "Plan $tag"
+    eventually("both accounts connect and list folders") { folder(ada, "inbox") > 0 && folder(bob, "inbox") > 0 }
+    std.sys.Clock.sleep(std.time.millis(800))
+    let _ = write(ada, "ada", "bob", subject, "Shall we start?", [])?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    let t0 = std.sys.Clock.now()
+    eventually("Bob gets the mail by push") { has(bob, "inbox", subject) is .Some(_) }
+    std.sys.Stdio.eprintln("       ${(std.sys.Clock.now() - t0) / 1_000_000} ms from Ada's queue to Bob's store")
+    eventually("the body and attachment follow") { has(bob, "inbox", subject) is .Some(m) && m.state == 1 && m.files.contains("notes.txt") && m.preview == "Shall we start?" }
+    eventually("Ada's Sent folder has one copy") { has(ada, "sent", subject) is .Some(m) && m.uid > 0 }
+    let m = has(bob, "inbox", subject) ?? return
+    let _ = bloodmail.store.act(bob, m.thread, .Read, [folder(bob, "inbox")])?
+    let done = bloodmail.store.act(bob, m.thread, .Archive, [folder(bob, "inbox")])?
+    assert done.op is .Some(_)
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(bob, .Kick) })
+    eventually("archiving creates the folder and lands there, keeping the same row") { has(bob, "archive", subject) is .Some(x) && x.srv_folder == x.folder_id && x.id == m.id && x.seen }
+    let _ = write(bob, "bob", "ada", "Re: $subject", "Yes!", [m.mid.clone()])?
+    hub.with_mutex({ mut h => h.send(bob, .Kick) })
+    eventually("the reply joins the conversation on both sides") {
+        has(ada, "inbox", "Re: $subject") is .Some(x) && has(ada, "sent", subject) is .Some(y) && x.thread == y.thread
+    }
+    let r = has(ada, "inbox", "Re: $subject") ?? return
+    hub.with_mutex({ mut h => h.send(ada, .Save { message: r.id, index: 0, path: "/tmp/bloodmail-live-$tag.txt", look: false }) })
+    eventually("an attachment saves to disk") { (std.sys.Fs.read_text("/tmp/bloodmail-live-$tag.txt") ?? "") == "attached words" }
+    let _ = try std.sys.Fs.remove("/tmp/bloodmail-live-$tag.txt")
+    let _ = bloodmail.store.act(ada, r.thread, .Trash, [folder(ada, "inbox")])?
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("binning moves it on the server") { has(ada, "trash", "Re: $subject") is .Some(x) && x.srv_folder == x.folder_id }
+    let _ = bloodmail.store.act(ada, r.thread, .Erase, [folder(ada, "trash")])?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("deleting for good empties the queue") { (bloodmail.store.next_op(ada) ?? .None) is .None }
+    hub.with_mutex({ mut h => h.send(ada, .Refresh) })
+    std.sys.Clock.sleep(std.time.millis(600))
+    eventually("and it does not come back") { has(ada, "trash", "Re: $subject") is .None }
+
+    // Folders: made, renamed with mail inside, and removed without losing that mail.
+    hub.with_mutex({ mut h => h.send(ada, .MakeFolder("Größe $tag")) })
+    eventually("a folder is made, whatever its name") { folder_named(ada, "Größe $tag") is .Some(f) && f.remote }
+    let keep = write(bob, "bob", "ada", "Keep $tag", "In a folder", [])?
+    let _ = keep
+    hub.with_mutex({ mut h => h.send(bob, .Kick) })
+    eventually("mail to file arrives") { has(ada, "inbox", "Keep $tag") is .Some(_) }
+    let filed = has(ada, "inbox", "Keep $tag") ?? return
+    let made = (folder_named(ada, "Größe $tag") ?? return).id
+    let _ = bloodmail.store.act(ada, filed.thread, .Move(made), [folder(ada, "inbox")])?
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("it is filed") { has_id(filed.id, made) }
+    hub.with_mutex({ mut h => h.send(ada, .RenameFolder { folder: made, name: "Kept ✔ $tag" }) })
+    eventually("the folder is renamed and still holds it") { folder_named(ada, "Kept ✔ $tag") is .Some(f) && f.id == made && has_id(filed.id, made) }
+    hub.with_mutex({ mut h => h.send(ada, .RemoveFolder(made)) })
+    eventually("the folder is gone") { folder_named(ada, "Kept ✔ $tag") is .None }
+    hub.with_mutex({ mut h => h.send(ada, .Open(folder(ada, "trash"))) })
+    eventually("and its mail is in the bin") { has(ada, "trash", "Keep $tag") is .Some(_) }
+
+    // Read all at once, and an emptied bin, including mail there that was never stored here.
+    let _ = write(bob, "bob", "ada", "Unread A $tag", "1", [])?
+    let _ = write(bob, "bob", "ada", "Unread B $tag", "2", [])?
+    hub.with_mutex({ mut h => h.send(bob, .Kick) })
+    server("printf 'Subject: Undated $tag\\n\\nx\\n' | doveadm save -u ada -m INBOX")
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("mail without a date takes the time it arrived") { has(ada, "inbox", "Undated $tag") is .Some(m) && m.date > 1_700_000_000 && m.date < bloodmail.store.now_ms() / 1000 + 86400 }
+    server("printf 'Subject: Far off $tag\\nDate: Tue, 09 Jan 2612 01:55:20 +0000\\n\\nx\\n' | doveadm save -u ada -m INBOX")
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("mail dated centuries ahead does too") { has(ada, "inbox", "Far off $tag") is .Some(m) && m.date > 1_700_000_000 && m.date < bloodmail.store.now_ms() / 1000 + 86400 }
+    eventually("two unread arrive") { has(ada, "inbox", "Unread A $tag") is .Some(_) && has(ada, "inbox", "Unread B $tag") is .Some(_) }
+    let (ua, ub) = ((has(ada, "inbox", "Unread A $tag") ?? return).id, (has(ada, "inbox", "Unread B $tag") ?? return).id)
+    let _ = bloodmail.store.read_all(ada, [ua, ub])?
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("both are read on the server") { server("doveadm search -u ada mailbox INBOX seen subject Unread subject '$tag' | wc -l").trim() == "2" }
+    let binned = (bloodmail.store.folder(folder(ada, "trash"))? ?? return)
+    server("printf 'Subject: Unknown here\\n\\nx\\n' | doveadm save -u ada -m '${binned.path}'")
+    // One conversation is binned here but has not left the inbox on the server yet.
+    let _ = bloodmail.store.act(ada, (has(ada, "inbox", "Unread A $tag") ?? return).thread, .Trash, [folder(ada, "inbox")])?
+    let _ = bloodmail.store.empty(binned)?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("the bin is empty on the server") { server("doveadm search -u ada mailbox '${binned.path}' all | wc -l").trim() == "0" }
+    eventually("what was on its way there is gone too, and nothing else is") { server("doveadm search -u ada mailbox INBOX subject 'Unread A $tag' | wc -l").trim() == "0" && server("doveadm search -u ada mailbox INBOX subject 'Unread B $tag' | wc -l").trim() == "1" }
+
+    // Written the way the window does it: formatted, with a picture in the text and someone in Bcc.
+    let st = bloodmail.app.State.new()
+    st.load()?
+    let cmds = ui.Cmds.new<bloodmail.app.Msg>()
+    st.update(.Compose, mut cmds)
+    let d = st.compose.clone() ?? return
+    assert d.account == ada
+    for x in [(bloodmail.app.Slot.To, "bob@test.local"), (bloodmail.app.Slot.Bcc, "ada@test.local"), (bloodmail.app.Slot.Subject, "Designed $tag")] { st.update(.Field { slot: x.0, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: x.1.clone() } }, mut cmds) }
+    st.update(.Picture(bloodmail.app.Pasted { id: d.id, cid: "p$tag@x", mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" }), mut cmds)
+    st.update(.Wrote(bloodmail.app.Written { id: d.id, html: "<style>.x{color:red}</style><div>Some <b>bold</b> words</div><img src=\"cid:p$tag@x\">", touched: true }), mut cmds)
+    st.update(.Post(0), mut cmds)
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("a designed message arrives with its picture") {
+        has(bob, "inbox", "Designed $tag") is .Some(m) && m.state == 1 && (bloodmail.store.body(m.id) ?? .None) is .Some(b) && b.html.contains("<b>bold</b>") && b.html.contains(".x{color:red}") && b.text.trim() == "Some bold words" && (bloodmail.store.inline_parts(m.id) ?? []).len() == 1 && !m.files.contains("picture")
+    }
+    eventually("Bcc gets it too") { has(ada, "inbox", "Designed $tag") is .Some(_) }
+    eventually("and Bob cannot see that") { let raw = server("doveadm fetch -u bob text mailbox INBOX subject 'Designed $tag'"); !std.text.ascii_lower_str(raw).contains("bcc") && !raw.contains("To: ada") && raw.contains("To: bob@test.local") }
+
+    // A server may renumber a folder. A delete queued under the old numbers must then touch nothing.
+    let _ = write(bob, "bob", "ada", "Second $tag", "Bin me", [])?
+    hub.with_mutex({ mut h => h.send(bob, .Kick) })
+    eventually("a second message arrives") { has(ada, "inbox", "Second $tag") is .Some(_) }
+    let second = has(ada, "inbox", "Second $tag") ?? return
+    let _ = bloodmail.store.act(ada, second.thread, .Trash, [folder(ada, "inbox")])?
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("it reaches the bin") { has(ada, "trash", "Second $tag") is .Some(x) && x.srv_folder == x.folder_id }
+    let uid = (has(ada, "trash", "Second $tag") ?? return).uid
+    let bin = (bloodmail.store.folder(folder(ada, "trash"))? ?? return).path
+    std.sys.Clock.sleep(std.time.millis(1100)) // Dovecot numbers folders by the second
+    server("doveadm mailbox delete -u ada '$bin' && doveadm mailbox create -u ada '$bin' && for i in $$(seq $uid); do printf 'Subject: Keep me\\n\\nx\\n' | doveadm save -u ada -m '$bin'; done")
+    let _ = bloodmail.store.act(ada, second.thread, .Erase, [folder(ada, "trash")])?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("a delete under old numbers is dropped") { (bloodmail.store.next_op(ada) ?? .None) is .None }
+    std.sys.Clock.sleep(std.time.millis(800))
+    let kept = server("doveadm search -u ada mailbox '$bin' all | wc -l").trim()
+    std.sys.Stdio.eprintln("  ${if kept == "$uid" { "ok  " } else { "FAIL" }} and the $uid messages now under those numbers are all still there ($kept)")
+}
+
+fn folder_named(account: i64, name: str) -> Option<bloodmail.store.Folder> needs { sql.Db } { (bloodmail.store.folders() ?? []).find({ f => f.account_id == account && f.name == name }) }
+
+/// Whether the server has this message in that folder.
+fn has_id(id: i64, folder: i64) -> bool needs { sql.Db } { let m = bloodmail.store.some_messages([id]) ?? []; m.len() == 1 && m[0].srv_folder == folder }
+
+/// Runs a shell line inside the test server's container.
+fn server(line: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["exec", "bloodmail-test-mail", "sh", "-c", line.clone()]
+    let got: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match got { .Some(o) => std.text.from_utf8_lossy(o.stdout), .None => "" }
+}
+
+fn local_with(id: i64, user: str) -> bloodmail.store.Account { bloodmail.store.Account { id, ..local(user) } }
+
+pub fn main() fails { sql.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmail.mac.Net, bloodmail.net.Web.Mac, sql.sqlite.Memory } {
+        suite()?
+    }
+}

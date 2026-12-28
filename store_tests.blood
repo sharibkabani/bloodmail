@@ -1,0 +1,163 @@
+namespace bloodmail.store
+
+priv fn mail(id: str, refs: Vec<str>, subject: str, date: i64) -> bloodmail.mime.Mail {
+    bloodmail.mime.Mail { message_id: id.clone(), refs: refs.clone(), subject: subject.clone(), date, from: bloodmail.mime.Addr { name: "Ada", addr: "ada@x.org" }, to: [bloodmail.mime.Addr { name: "Me", addr: "me@x.org" }] }
+}
+
+priv fn seed() -> i64 needs { sql.Db } fails { sql.Error } {
+    migrate()?
+    let a = save_account(Account { email: "Me@X.org", name: "Me", username: "me", imap_host: "h", smtp_host: "h" })?
+    save_folders(a, [
+        bloodmail.imap.Folder { path: "INBOX", name: "Inbox", role: "inbox" }
+        bloodmail.imap.Folder { path: "Sent", name: "Sent", role: "sent" }
+        bloodmail.imap.Folder { path: "Trash", name: "Trash", role: "trash" }
+    ])?
+    a
+}
+
+priv fn put(a: i64, f: i64, uid: u32, move m: bloodmail.mime.Mail) -> i64 needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let got = add(a, f, Arrival { uid, size: 10, seen: false, flagged: false, mail: move m })?
+    match got { .Some(s) => s.id, .None => fail std.NotFound {} }
+}
+
+test "a conversation is the same whatever order its messages arrive in" {
+    for order in [[0u64, 1, 2], [2u64, 1, 0], [1u64, 2, 0], [2u64, 0, 1]] {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+            let a = seed()?
+            let inbox = role_folder(a, "inbox")?
+            for i in order {
+                // The last reply only names its direct parent, as some clients do.
+                let m = if i == 0 { mail("root@x", [], "Hi", 1) } else if i == 1 { mail("mid@x", ["root@x"], "Re: Hi", 2) } else { mail("last@x", ["mid@x"], "Re: Hi", 3) }
+                let _ = put(a, inbox, (i + 1).to_u32(), move m)?
+            }
+            let all = messages()?
+            assert all.len() == 3 && all[0].thread == all[1].thread && all[1].thread == all[2].thread
+        }
+    }
+}
+
+test "archive moves at once, undo puts it back, and undo is refused once running" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let id = put(a, inbox, 1, mail("a@x", [], "One", 1))?
+        let done = act(a, "a@x", .Archive, [inbox])?
+        let .Some(op) = done.op else { assert false; return }
+        let archive = role_folder(a, "archive")?
+        assert some_messages([id])?[0].folder_id == archive && some_messages([id])?[0].srv_folder == inbox
+        assert undo(op)? is .Some(_)
+        assert some_messages([id])?[0].folder_id == inbox && next_op(a)? is .None
+        let .Some(op2) = act(a, "a@x", .Trash, [inbox])?.op else { assert false; return }
+        assert claim(op2)? && !claim(op2)?
+        assert undo(op2)? is .None
+    }
+}
+
+test "binning a conversation keeps what you sent; deleting for good only empties the bin" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let sent = role_folder(a, "sent")?
+        let trash = role_folder(a, "trash")?
+        let one = put(a, inbox, 1, mail("a@x", [], "One", 1))?
+        let mine = put(a, sent, 1, mail("b@x", ["a@x"], "Re: One", 2))?
+        assert act(a, "a@x", .Erase, [inbox])?.touched.len() == 0
+        let _ = act(a, "a@x", .Trash, [inbox])?
+        assert some_messages([one])?[0].folder_id == trash && some_messages([mine])?[0].folder_id == sent
+        let _ = act(a, "a@x", .Erase, [trash])?
+        assert some_messages([one])?.len() == 0 && some_messages([mine])?.len() == 1
+    }
+}
+
+test "marking read covers the conversation, unread and star only the newest" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let one = put(a, inbox, 1, mail("a@x", [], "One", 1))?
+        let two = put(a, inbox, 2, mail("b@x", ["a@x"], "Re: One", 2))?
+        let _ = act(a, "a@x", .Read, [inbox])?
+        assert some_messages([one, two])?.all({ m => m.seen })
+        let _ = act(a, "a@x", .Unread, [inbox])?
+        assert some_messages([one])?[0].seen && !some_messages([two])?[0].seen
+        let _ = act(a, "a@x", .Star, [inbox])?
+        assert !some_messages([one])?[0].flagged && some_messages([two])?[0].flagged
+    }
+}
+
+test "search finds words by prefix, ignores accents, and cannot be given syntax" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let id = put(a, inbox, 1, mail("a@x", [], "Quarterly café plan", 1))?
+        save_body(id, mail("a@x", [], "Quarterly café plan", 1), "The invoice is attached. NEAR the end.")?
+        assert search("quart", 10)? == [id]
+        assert search("cafe invo", 10)? == [id]
+        assert search("missing", 10)?.len() == 0
+        for bad in ["\"", "* OR *", "body:x)", "NEAR(", "-", "a\" OR \"b", "' ; DROP TABLE messages"] { let _ = search(bad, 10)? }
+        assert messages()?.len() == 1
+    }
+}
+
+test "a second copy reuses the body, and removing the account leaves nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let id = put(a, inbox, 1, mail("a@x", [], "One", 1))?
+        save_body(id, mail("a@x", [], "One", 1), "hello body")?
+        let copy = put(a, role_folder(a, "archive")?, 9, mail("a@x", [], "One", 1))?
+        assert some_messages([copy])?[0].state == 1
+        assert (body(copy)? ?? Body { text: "", html: "" }).text == "hello body"
+        remove_account(a)?
+        assert messages()?.len() == 0 && accounts()?.len() == 0 && search("hello", 10)?.len() == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM bodies", [])? == 0
+    }
+}
+
+test "previews skip quotes and links" {
+    assert preview("> old\nHi  there\nhttps://x.org/abc see it\n-- \nsig") == "Hi there see it sig"
+}
+
+test "only the newest mail is fetched whole without being asked for" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        for i in 1..(KEEP.to_u32() + 31) { let _ = put(a, inbox, i, mail("k$i@x", [], "Mail $i", i.to_i64()))? }
+        let first = missing(a, 100)?
+        assert first.len() == 12 && some_messages([first[0]])?[0].date == KEEP + 30
+        let _ = sql"UPDATE messages SET state = 1 WHERE date > 35".exec()?
+        // Thirty older ones are left alone; the five just inside the line are next.
+        assert missing(a, 100)?.len() == 5
+        let _ = sql"UPDATE messages SET state = 1 WHERE date > 30".exec()?
+        assert missing(a, 100)?.len() == 0
+    }
+}
+
+test "mail stored with an impossible date takes its neighbour's" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let ids: Vec<i64> = []
+        for x in [(1u32, 1_700_000_000i64), (2u32, 0i64), (3u32, 20_260_202_120i64), (4u32, 1_700_000_500i64)] { ids.push(put(a, inbox, x.0, mail("d${x.0}@x", [], "Day ${x.0}", x.1))?) }
+        let _ = sql"${sql.frag(REDATE)}".exec()?
+        let dates: Vec<i64> = []
+        for m in some_messages(ids)? { dates.push(m.date) }
+        dates.sort()
+        assert dates == [1_700_000_000, 1_700_000_000, 1_700_000_000, 1_700_000_500]
+    }
+}
+
+test "mail you send yourself is news, and a copy you have seen is not" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let (inbox, sent, bin) = (role_folder(a, "inbox")?, role_folder(a, "sent")?, role_folder(a, "trash")?)
+        let fresh: Vec<i64> = []
+        // Your own copy in Sent often gets here first.
+        let _ = add_all(a, sent, [Arrival { uid: 1, size: 10, seen: true, flagged: false, mail: mail("self@x", [], "Note", 5) }], mut fresh)?
+        let _ = add_all(a, inbox, [Arrival { uid: 2, size: 10, seen: false, flagged: false, mail: mail("self@x", [], "Note", 5) }], mut fresh)?
+        assert fresh.len() == 1
+        // One that was in the bin and comes back is old news.
+        let _ = add_all(a, bin, [Arrival { uid: 3, size: 10, seen: true, flagged: false, mail: mail("old@x", [], "Old", 5) }], mut fresh)?
+        let _ = add_all(a, inbox, [Arrival { uid: 4, size: 10, seen: false, flagged: false, mail: mail("old@x", [], "Old", 5) }], mut fresh)?
+        assert fresh.len() == 1
+    }
+}

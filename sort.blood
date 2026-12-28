@@ -1,0 +1,108 @@
+/// Decides what kind of mail a message is, from its headers alone. It runs on this device, takes
+/// microseconds, and always gives the same answer for the same message.
+namespace bloodmail.sort
+
+@derive(Copy, Eq, Show)
+/// Primary is what a person wrote to you. Business is what you owe, bought or booked.
+pub enum Kind { Primary, Business, Promotions, Updates, Social }
+
+pub fn Kind.number(k: Kind) -> i64 { match k { .Primary => 0, .Business => 1, .Promotions => 2, .Updates => 3, .Social => 4 } }
+pub fn Kind.from_number(n: i64) -> Kind { match n { 1 => .Business, 2 => .Promotions, 3 => .Updates, 4 => .Social, _ => .Primary } }
+pub fn Kind.label(k: Kind) -> str { match k { .Primary => "Primary", .Business => "Business", .Promotions => "Promotions", .Updates => "Updates", .Social => "Social" } }
+
+/// What the sorter looks at.
+pub struct Clues {
+    pub from: str
+    pub subject: str
+    /// The message came through list software: it has List-Id, List-Unsubscribe or bulk precedence.
+    pub list: bool = false
+    /// A machine wrote it: Auto-Submitted, or feedback headers only bulk senders add.
+    pub auto: bool = false
+}
+
+const ROBOTS: [str; 22] = ["noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "notification", "notify", "alert", "mailer", "automated", "robot", "bounce", "postmaster", "daemon", "system", "service", "account", "security", "updates", "digest", "reminder", "jobs-"]
+const DESKS: [str; 17] = ["billing", "invoice", "rechnung", "facture", "factura", "receipt", "order", "payment", "booking", "reservation", "shipping", "shipment", "delivery", "tickets", "sales@", "accounts@", "finance"]
+const PRESS: [str; 12] = ["newsletter", "news@", "marketing", "promo", "offers", "deals", "hello@", "editor", "digest", "weekly", "campaign", "info@"]
+
+/// Words that mean money, travel or paperwork, in the languages most mail arrives in.
+const LEDGER: [str; 52] = [
+    "invoice", "receipt", "your order", "order confirm", "order #", "order no", "payment", "statement", "shipped", "out for delivery", "delivered", "tracking number", "your booking", "booking confirm",
+    "reservation", "itinerary", "boarding pass", "e-ticket", "your ticket", "refund", "contract", "proposal", "quote for", "quotation", "purchase order", "bill is ready", "your bill", "tax ", "payslip", "payroll", "renewal", "lease",
+    "rechnung", "bestellung", "zahlung", "buchung", "lieferung", "vertrag", "facture", "commande", "paiement", "livraison", "devis", "factura", "pedido", "pago", "envío", "fattura", "ordine", "pagamento", "fatura", "encomenda",
+]
+
+/// Codes and warnings: useful for minutes, clutter for ever.
+const SIGNALS: [str; 18] = ["verification code", "security code", "login code", "sign-in", "sign in to", "new login", "password", "verify your", "confirm your email", "one-time", "2fa", "mentioned you", "commented on", "assigned to you", "invited you", "new follower", "build failed", "pull request"]
+
+/// Tools whose mail reports work rather than selling anything.
+const WORK: [str; 15] = ["github.com", "gitlab.com", "bitbucket.org", "slack.com", "notion.so", "figma.com", "atlassian.net", "atlassian.com", "trello.com", "asana.com", "linear.app", "vercel.com", "sentry.io", "stackoverflow.email", "zoom.us"]
+const SOCIAL: [str; 26] = ["linkedin.com", "facebookmail.com", "facebook.com", "instagram.com", "threads.net", "twitter.com", "x.com", "reddit.com", "redditmail.com", "discord.com", "youtube.com", "tiktok.com", "pinterest.com", "snapchat.com", "quora.com", "tumblr.com", "twitch.tv", "meetup.com", "nextdoor.com", "nextdoor.ca", "strava.com", "bsky.app", "bsky.social", "mastodon.social", "whatsapp.com", "vk.com"]
+
+priv fn at_any(host: str, all: [str]) -> bool { for b in all { if host == "@$b" || host.ends_with(".$b") { return true } }; false }
+
+priv fn any_of(s: str, words: [str]) -> bool { for w in words { if s.contains(w) { return true } }; false }
+
+pub fn classify(c: Clues) -> Kind {
+    let from = std.text.ascii_lower_str(c.from)
+    let subject = std.text.lower(c.subject)
+    let at = from.find("@") ?? from.len()
+    let name = "${from[..at].clone()}@"
+    let host = from[at..].clone()
+    let robot = c.auto || any_of(name, ROBOTS)
+    let money = any_of(subject, LEDGER)
+    // Someone writing to you is primary, whatever it is about.
+    if !c.list && !robot && !any_of(name, DESKS) && !at_any(host, SOCIAL) {
+        return if any_of(name, PRESS) && !name.starts_with("hello@") && !name.starts_with("info@") { .Promotions } else { .Primary }
+    }
+    if any_of(subject, SIGNALS) { return .Updates }
+    if at_any(host, SOCIAL) { return .Social }
+    if any_of(name, DESKS) || money { return .Business }
+    if at_any(host, WORK) { return .Updates }
+    if c.list { .Promotions } else { .Updates }
+}
+
+/// Google has already sorted Gmail, with far more to go on than headers. Its answer stands, except
+/// that paperwork among its updates gets its own place.
+pub fn from_google(category: i64, from: str, subject: str) -> Kind {
+    let kind = Kind.from_number(category)
+    if kind != .Updates { return kind }
+    let low = std.text.lower(subject)
+    let name = std.text.ascii_lower_str(from).split("@").get(0) ?? ""
+    if !any_of(low, SIGNALS) && (any_of(low, LEDGER) || any_of("$name@", DESKS)) { .Business } else { .Updates }
+}
+
+// ---------------------------------------------------------------- unsubscribing
+
+/// How to leave a mailing list.
+pub enum Exit {
+    /// The sender supports one-click: a single request does it (RFC 8058).
+    Click(str)
+    /// Send an empty message with this subject.
+    Mail { to: str, subject: str }
+    /// A page to finish on.
+    Page(str)
+}
+
+/// Reads List-Unsubscribe, preferring the way that needs the least from you.
+pub fn exit(header: str, post: str) -> Option<Exit> {
+    let mail: Option<Exit> = .None
+    let page: Option<Exit> = .None
+    for part in header.split("<") {
+        let end = part.find(">") ?? continue
+        let raw = part[..end].clone()
+        let url = bloodmail.page.safe_link(raw)
+        let low = std.text.ascii_lower_str(url)
+        if low.starts_with("https://") {
+            if std.text.ascii_lower_str(post).replace(" ", "").contains("list-unsubscribe=one-click") { return .Some(.Click(url)) }
+            if page is .None { page = .Some(.Page(url)) }
+        } else if low.starts_with("mailto:") && mail is .None {
+            let rest = url[7..].clone()
+            let q = rest.find("?") ?? rest.len()
+            let to = ""
+            std.enc.push_percent_decode_lossy(mut to, rest[..q].clone())
+            let subject = if q < rest.len() { std.url.query_param(rest[q + 1..].clone(), "subject") ?? "unsubscribe" } else { "unsubscribe" }
+            if bloodmail.mime.is_address(to) { mail = .Some(.Mail { to, subject }) }
+        }
+    }
+    if mail is .Some(_) { mail } else { page }
+}

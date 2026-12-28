@@ -1,0 +1,72 @@
+/// The opening: a drop falls, lands, and draws one red line across the window; the line parts and
+/// your mail is behind it. It never holds anything up. The app is already running underneath, and any
+/// key or click ends it.
+namespace bloodmail.intro
+
+const LAND: f32 = 0.34
+const PART: f32 = 0.56
+
+priv fn unit(t: f32, from: f32, to: f32) -> f32 { std.num.clamp((t - from) / (to - from), 0.0, 1.0) }
+/// Leaves fast, arrives softly.
+priv fn out(x: f32) -> f32 { let y = 1.0 - x; 1.0 - y * y * y * y }
+/// Slow, then decisive, then soft.
+priv fn sweep(x: f32) -> f32 { if x < 0.5 { 8.0 * x * x * x * x } else { let y = 1.0 - x; 1.0 - 8.0 * y * y * y * y } }
+
+/// How far the struck line stands from rest, `d` points from the blow, at `x` of the way to still.
+priv fn wave(from: f32, x: f32) -> f32 {
+    // Rounded near the middle, where the two sides meet.
+    let d = std.f32.sqrt(from * from + 300.0)
+    15.0 * (1.0 - x) * (1.0 - x) * std.f32.exp(0.0 - d / (60.0 + 420.0 * x)) * std.f32.cos(d / 26.0 - x * 21.0)
+}
+
+pub fn draw(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, night: ui.Color, red: ui.Color) {
+    let t = s.intro
+    let (w, h) = (s.w, s.h)
+    let half = h / 2.0 * (1.0 - sweep(unit(t, PART, bloodmail.app.INTRO)))
+    let reach = w * out(unit(t, LAND, PART + 0.1))
+    let lay = v.style(ui.Style { overlay: true, transition: .Snap })
+    v.stack("intro", ui.Box { h: .Fill, style: lay }) { mut v =>
+        v.decorative()
+        let sheet = v.style(ui.Style { bg: .Some(night), transition: .Snap })
+        // The line lives on both edges, so it splits in two as the halves leave.
+        let edge = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(red, 1.0 - unit(t, 0.8, bloodmail.app.INTRO))), transition: .Snap })
+        v.col("halves", ui.Box { h: .Fixed(h), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("top", ui.Box { h: .Fixed(half), align: .Center, justify: .End, style: sheet }) { mut v => if t > PART { v.rect("line", ui.Box { w: .Fixed(reach), h: .Fixed(1.0), style: edge }) } }
+            v.col("bottom", ui.Box { h: .Fixed(half), align: .Center, style: sheet }) { mut v => if t > PART { v.rect("line", ui.Box { w: .Fixed(reach), h: .Fixed(1.0), style: edge }) } }
+        }
+        if t < PART {
+            v.canvas_static("drop", ui.Size { w, h }) { mut c =>
+                c.set_overlay(true)
+                let mid = h / 2.0
+                if t < LAND {
+                    // Falling: gravity, and a body drawn thin by its own speed.
+                    let f = t / LAND
+                    let y = (mid + 60.0) * f * f - 60.0
+                    let thin = 1.0 - 0.28 * f
+                    bloodmail.mark.paint_at(mut c, w / 2.0, y - 34.0 / thin, 26.0 * thin, 34.0 / thin, red)
+                } else {
+                    // Landed: it flattens into the line, which rings like a struck string and settles.
+                    let x = unit(t, LAND, PART)
+                    let flat = 1.0 - out(std.num.min(x * 1.8, 1.0))
+                    if flat > 0.02 { bloodmail.mark.paint_at(mut c, w / 2.0, mid - 34.0 * flat, 26.0 + 70.0 * (1.0 - flat), 34.0 * flat, red) }
+                    let ink = ui.canvas.StrokeStyle { width: 2.0, ink: red }
+                    let from = ui.canvas.Pt { x: (w - reach) / 2.0, y: mid + wave(reach / 2.0, x) }
+                    for i in 1..161u64 {
+                        let px = (w - reach) / 2.0 + reach * i.to_f32() / 160.0
+                        let to = ui.canvas.Pt { x: px, y: mid + wave(std.f32.abs(px - w / 2.0), x) }
+                        c.line(from, to, ink)
+                        from = to
+                    }
+                    for i in 0..4u64 {
+                        let side = if i % 2 == 0 { -1.0f32 } else { 1.0f32 }
+                        let far = if i < 2 { 30.0f32 } else { 62.0f32 }
+                        let high = if i < 2 { 46.0f32 } else { 26.0f32 }
+                        let r = (if i < 2 { 5.0f32 } else { 3.5f32 }) * (1.0 - x)
+                        if r > 0.3 { bloodmail.mark.paint_at(mut c, w / 2.0 + side * far * out(x), mid - high * 4.0 * x * (1.0 - x) - r, r, r * 1.3, red) }
+                    }
+                }
+            }
+        }
+    }
+    v.on_click(.SkipIntro)
+}

@@ -1,0 +1,200 @@
+/// Turns a draft into a message ready to send.
+namespace bloodmail.compose
+
+pub struct File {
+    pub name: str
+    pub mime: str
+    pub data: Vec<u8>
+    /// What the message calls it, for a picture shown in the text. Empty for an attachment.
+    pub cid: str = ""
+}
+
+pub struct Outgoing {
+    pub from: bloodmail.mime.Addr
+    pub to: Vec<bloodmail.mime.Addr>
+    pub cc: Vec<bloodmail.mime.Addr>
+    pub subject: str
+    pub text: str
+    /// The same with its formatting; made from `text` when empty. May begin with <style> elements.
+    pub html: str = ""
+    pub refs: Vec<str>
+    pub files: Vec<File>
+    /// Unix seconds.
+    pub date: i64
+    /// Unique per message, without angle brackets.
+    pub id: str
+}
+
+const DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Written in UTC so mail does not reveal where you are.
+pub fn rfc_date(t: i64) -> str {
+    let days = t / 86400
+    let s = t % 86400
+    let d = std.time.civil_from_days(days)
+    "${DAYS[(days % 7).to_u64()]}, ${d.day.to_u64()} ${MONTHS[d.month.to_u64() - 1]} ${d.year} ${two(s / 3600)}:${two(s % 3600 / 60)}:${two(s % 60)} +0000"
+}
+
+priv fn is_plain(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if c < 32 || c > 126 { return false } }
+    !s.contains("=?")
+}
+
+/// RFC 2047 words of at most 45 bytes, split between characters. Control characters are dropped, so
+/// a subject can never add a header of its own.
+pub fn encode_header(s: str) -> str {
+    let clean = ""
+    for c in s.chars() { if c >= 32 && c != 127 { clean.push_scalar(c) } else { clean.push(" ") } }
+    if is_plain(clean) && clean.len() < 900 { return clean }
+    let out = ""
+    let at: u64 = 0
+    while at < clean.len() {
+        let end = clean.floor_char_boundary(std.num.min(at + 45, clean.len()))
+        if !out.is_empty() { out.push("\r\n ") }
+        out.push("=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(clean[at..end]).view_of(), .Standard)}?=")
+        at = end
+    }
+    out
+}
+
+pub fn write_addrs(v: Vec<bloodmail.mime.Addr>) -> str {
+    let out = ""
+    for a in v {
+        if !out.is_empty() { out.push(",\r\n ") }
+        if a.name.is_empty() { out.push(a.addr) }
+        else if is_plain(a.name) { out.push("\"${a.name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <${a.addr}>") }
+        else { out.push("${encode_header(a.name)} <${a.addr}>") }
+    }
+    out
+}
+
+/// People as an editable address line, leaving out anyone whose address appears in `skip`.
+pub fn write_people(v: Vec<bloodmail.store.Person>, skip: str) -> str {
+    let low = std.text.ascii_lower_str(skip)
+    let out = ""
+    for p in v {
+        let addr = std.text.ascii_lower_str(p.addr)
+        if p.addr.is_empty() || low.contains(addr) || std.text.ascii_lower_str(out).contains(addr) { continue }
+        if !out.is_empty() { out.push(", ") }
+        let name = p.name.replace("\"", "")
+        out.push(if name.is_empty() { p.addr.clone() } else if name.contains(",") { "\"$name\" <${p.addr}>" } else { "$name <${p.addr}>" })
+    }
+    out
+}
+
+/// Quoted-printable with lines of at most 76 characters.
+pub fn quoted_printable(s: str) -> str {
+    let out = ""
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '\r' { continue }
+        if c == '\n' { out.push("\r\n"); col = 0; continue }
+        // A blank before a line break would be stripped in transit.
+        let last = i >= s.len() || s.byte(i) == '\n' || s.byte(i) == '\r'
+        let raw = (c > 32 && c < 127 && c != '=') || ((c == ' ' || c == '\t') && !last)
+        let width: u64 = if raw { 1 } else { 3 }
+        if col + width > 75 { out.push("=\r\n"); col = 0 }
+        if raw { out.push_byte(c) } else {
+            out.push("=")
+            out.push_byte(std.enc.hex_digit_upper((c / 16).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c % 16).to_u64()))
+        }
+        col += width
+    }
+    out
+}
+
+priv fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// The same words as HTML: quoted lines nest as blockquotes, and links work.
+pub fn to_html(text: str) -> str {
+    let out = "<div>"
+    let depth: u64 = 0
+    for line in text.replace("\r", "").split("\n") {
+        let want: u64 = 0
+        let k: u64 = 0
+        while k < line.len() && line.byte(k) == '>' && want < 20 { want += 1; k += 1; if k < line.len() && line.byte(k) == ' ' { k += 1 } }
+        while depth < want { out.push("<blockquote type=\"cite\" style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\">"); depth += 1 }
+        while depth > want { out.push("</blockquote>"); depth -= 1 }
+        let first = true
+        for word in line[k..].clone().split(" ") {
+            if !first { out.push(" ") }
+            first = false
+            let w = escape(word)
+            if word.starts_with("https://") || word.starts_with("http://") { out.push("<a href=\"$w\">$w</a>") } else { out.push(w) }
+        }
+        out.push("<br>\r\n")
+    }
+    while depth > 0 { out.push("</blockquote>"); depth -= 1 }
+    out.push("</div>")
+    out
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, mime: str, body: str) {
+    out.push_str("Content-Type: $mime; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    out.push_str(quoted_printable(body))
+    out.push_str("\r\n")
+}
+
+/// A whole page, with leading styles where mail readers look for them.
+priv fn document(html: str) -> str {
+    let at: u64 = 0
+    while html[at..].clone().starts_with("<style>") { at = (html.find_from("</style>", at) ?? break) + 8 }
+    "<!doctype html><html><head><meta charset=\"utf-8\">${html[..at].clone()}</head><body>${html[at..].clone()}</body></html>"
+}
+
+priv fn push_file(mut out: std.bytes.Bytes, edge: str, f: File) {
+    let safe = f.name.replace("\"", "'").replace("\\", "_").replace("\r", " ").replace("\n", " ")
+    let encoded = ""
+    std.enc.push_percent(mut encoded, safe, .Component)
+    let label = if is_plain(safe) { "filename=\"$safe\"" } else { "filename*=UTF-8''$encoded" }
+    let mime = if is_plain(f.mime) && f.mime.contains("/") && !f.mime.contains(";") { f.mime.clone() } else { "application/octet-stream" }
+    let how = if f.cid.is_empty() { "attachment; $label" } else { "inline\r\nContent-ID: <${f.cid}>" }
+    out.push_str("--$edge\r\nContent-Type: $mime\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: $how\r\n\r\n")
+    let at: u64 = 0
+    while at < f.data.len() {
+        let end = std.num.min(at + 57, f.data.len())
+        out.push_str(std.enc.base64_str(f.data.view_of()[at..end], .Standard))
+        out.push_str("\r\n")
+        at = end
+    }
+}
+
+pub fn build(m: Outgoing) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("From: ${write_addrs([m.from.clone()])}\r\n")
+    if m.to.len() > 0 { out.push_str("To: ${write_addrs(m.to)}\r\n") }
+    if m.cc.len() > 0 { out.push_str("Cc: ${write_addrs(m.cc)}\r\n") }
+    out.push_str("Subject: ${encode_header(m.subject)}\r\nDate: ${rfc_date(m.date)}\r\nMessage-ID: <${m.id}>\r\n")
+    if m.refs.len() > 0 {
+        out.push_str("In-Reply-To: <${m.refs[m.refs.len() - 1]}>\r\nReferences:")
+        for r in m.refs { out.push_str("\r\n <$r>") }
+        out.push_str("\r\n")
+    }
+    out.push_str("MIME-Version: 1.0\r\n")
+    // The id is unguessable, so no body text can contain these boundaries.
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m.id).view_of())[0..12])
+    let (outer, inner, shown) = ("bm-o-$key", "bm-i-$key", "bm-r-$key")
+    let pictures = m.files.any({ f => !f.cid.is_empty() })
+    let attached = m.files.any({ f => f.cid.is_empty() })
+    if attached { out.push_str("Content-Type: multipart/mixed; boundary=\"$outer\"\r\n\r\n--$outer\r\n") }
+    out.push_str("Content-Type: multipart/alternative; boundary=\"$inner\"\r\n\r\n--$inner\r\n")
+    push_part(mut out, "text/plain", m.text)
+    out.push_str("--$inner\r\n")
+    if pictures { out.push_str("Content-Type: multipart/related; type=\"text/html\"; boundary=\"$shown\"\r\n\r\n--$shown\r\n") }
+    push_part(mut out, "text/html", if m.html.is_empty() { to_html(m.text) } else { document(m.html) })
+    if pictures {
+        for f in m.files { if !f.cid.is_empty() { push_file(mut out, shown, f) } }
+        out.push_str("--$shown--\r\n")
+    }
+    out.push_str("--$inner--\r\n")
+    for f in m.files { if f.cid.is_empty() { push_file(mut out, outer, f) } }
+    if attached { out.push_str("--$outer--\r\n") }
+    move out
+}

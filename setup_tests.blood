@@ -1,0 +1,47 @@
+namespace bloodmail.setup
+
+test "well-known providers need no lookup" {
+    let .Some(g) = known("me@Gmail.com") else { assert false; return }
+    assert g.account.imap_host == "imap.gmail.com" && g.oauth && g.password
+    let .Some(o) = known("me@outlook.com") else { assert false; return }
+    assert o.oauth && !o.password && o.account.smtp_tls == "starttls"
+    assert known("me@example.org") is .None && known("nonsense") is .None
+}
+
+/// A web service that always answers the same.
+priv layer Said(status: u32, text: str): bloodmail.net.Web { fn ask(_url: str, _form: str, _ms: u32) -> (u32, str) { (status, text.clone()) } }
+
+test "company domains are recognised by their mail records" {
+    provide { std.sys.Clock.Fixed, Said(200, "{\"Answer\":[{\"data\":\"1 ASPMX.L.GOOGLE.com.\"}]}") } {
+        assert discover("jo@acme.io").account.provider == "google"
+    }
+    provide { std.sys.Clock.Fixed, Said(200, "{\"Answer\":[{\"data\":\"0 acme-io.mail.protection.outlook.com.\"}]}") } {
+        assert discover("jo@acme.io").account.provider == "microsoft"
+    }
+}
+
+test "autoconfig is read, and cleartext servers are refused" {
+    let xml = "<clientConfig><emailProvider><incomingServer type=\"pop3\"><hostname>pop.x.org</hostname></incomingServer><incomingServer type=\"imap\"><hostname>imap.x.org</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILLOCALPART%</username></incomingServer><outgoingServer type=\"smtp\"><hostname>smtp.x.org</hostname><port>587</port><socketType>STARTTLS</socketType></outgoingServer></emailProvider></clientConfig>"
+    let .Some(p) = read_autoconfig(xml, "jo@x.org") else { assert false; return }
+    assert p.account.imap_host == "imap.x.org" && p.account.username == "jo"
+    assert p.account.smtp_port == 587 && p.account.smtp_tls == "starttls"
+    assert read_autoconfig(xml.replace("SSL", "plain"), "jo@x.org") is .None
+    assert read_autoconfig(xml.replace("imap.x.org", "evil host"), "jo@x.org") is .None
+}
+
+test "forms encode their values" {
+    assert form([("a", "x y&z"), ("empty", ""), ("b", "é")]) == "a=x+y%26z&b=%C3%A9"
+}
+
+test "expired sign-ins are told apart from outages" {
+    provide { std.sys.Clock.Fixed, Said(400, "{\"error\":\"invalid_grant\"}") } {
+        let r = try renew("google", Client { id: "x" }, "r")
+        let .Err(e) = r else { assert false; return }
+        assert e.fault == .Auth
+    }
+    provide { std.sys.Clock.Fixed, Said(503, "") } {
+        let r = try renew("google", Client { id: "x" }, "r")
+        let .Err(e) = r else { assert false; return }
+        assert e.fault == .Offline
+    }
+}

@@ -1,0 +1,320 @@
+/// The desktop app: one window, one worker thread per account, and the errands the interface asks for.
+namespace bloodmail
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+/// Where the interface sends slow jobs that belong to no account yet.
+priv enum Ask {
+    Discover(str)
+    Check { account: bloodmail.store.Account, password: str }
+    Browser { account: bloodmail.store.Account, client: bloodmail.setup.Client }
+    Leave { url: str, who: str }
+}
+
+const SERVICE: str = "org.bloodmail.app"
+
+priv fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODMAIL_DATA") is .Some(d) { return d }
+    let home = std.sys.Env.var("HOME") ?? "."
+    match std.os.target() {
+        .MacOs => std.path.join(home, "Library/Application Support/Bloodmail")
+        .Windows => std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? home, "Bloodmail")
+        _ => std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share"), "bloodmail")
+    }
+}
+
+/// A secret as stored: a kind letter, then its parts on their own lines.
+priv fn write_key(k: bloodmail.sync.Key) -> str { match k { .Password(p) => "p\n$p", .Token { client, secret, refresh } => "t\n$client\n$secret\n$refresh" } }
+
+priv fn read_key(raw: str) -> Option<bloodmail.sync.Key> {
+    if raw.starts_with("p\n") { return .Some(.Password(raw[2..].clone())) }
+    let bits = std.text.splitn(raw, "\n", 4)
+    if bits.len() == 4 && bits[0] == "t" { .Some(.Token { client: bits[1].clone(), secret: bits[2].clone(), refresh: bits[3].clone() }) } else { .None }
+}
+
+/// The system's Reduce Motion switch, where it can be read cheaply.
+priv fn prefers_calm() -> bool needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return false }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    cmd.args = ["read", "com.apple.universalaccess", "reduceMotion"]
+    let out = std.sys.Process.run(cmd) ?? return false
+    std.text.from_utf8_lossy(out.stdout).trim() == "1"
+}
+
+/// Tries settings on both servers before anything is saved.
+priv fn try_account(a: bloodmail.store.Account, secret: bloodmail.imap.Secret) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+    let p = bloodmail.net.Port.open()?
+    defer p.close()
+    let s = bloodmail.imap.open(mut p, a.imap_host, a.imap_port, security(a.imap_tls), a.username, secret)?
+    s.close(mut p)
+    bloodmail.smtp.check(mut p, a.smtp_host, a.smtp_port, security(a.smtp_tls), a.username, secret)?
+}
+
+priv fn security(s: str) -> bloodmail.net.Security { match s { "tls" => .Tls, "starttls" => .StartTls, _ => .None } }
+
+/// The setup thread: provider lookups, trial sign-ins and browser sign-ins.
+priv fn desk(asks: std.sync.Channel<Ask>, hub: Shared<Mutex<bloodmail.sync.Hub>>, bell: std.os.Fd) needs { bloodmail.imap.Wire, std.sys.Random, bloodmail.net.Web } {
+    loop {
+        let ask = asks.recv() ?? break
+        match move ask {
+            .Discover(email) => { let plan = bloodmail.setup.discover(email); bloodmail.sync.tell(hub, bell, .Found(move plan)) }
+            .Check { account, password } => {
+                let r: Result<(), bloodmail.net.Error> = try try_account(account, .Password(password.clone()))
+                match r {
+                    .Ok(_) => bloodmail.sync.tell(hub, bell, .SignedIn { account: account.clone(), key: .Password(password.clone()) })
+                    .Err(e) => bloodmail.sync.tell(hub, bell, .SetupFailed { text: if e.fault == .Auth { "That password was not accepted. ${e.text}" } else { e.text.clone() }, auth: e.fault == .Auth })
+                }
+            }
+            .Leave { url, who } => {
+                let status = bloodmail.net.Web.ask(url, "List-Unsubscribe=One-Click", 15_000).0
+                let left = status > 0 && status < 400
+                if !left { bloodmail.sync.tell(hub, bell, .Trouble { text: "$who did not accept the request to unsubscribe.", draft: 0 }) }
+            }
+            .Browser { account, client } => {
+                hub.with_mutex({ mut h => h.cancelled = false })
+                let r: Result<bloodmail.setup.Tokens, bloodmail.net.Error> = try {
+                    let t = bloodmail.setup.sign_in(account.provider, client, account.email, { url => bloodmail.sync.tell(hub, bell, .OpenLink(url.clone())) }, { => hub.with_mutex({ mut h => h.cancelled }) })?
+                    try_account(account, .Bearer(t.access.clone()))?
+                    t
+                }
+                match r {
+                    .Ok(t) => bloodmail.sync.tell(hub, bell, .SignedIn { account: account.clone(), key: .Token { client: client.id.clone(), secret: client.secret.clone(), refresh: t.refresh.clone() } })
+                    .Err(e) => bloodmail.sync.tell(hub, bell, .SetupFailed { text: e.text.clone(), auth: true })
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = data_dir()
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        if made is .Err(e) { return refuse("Bloodmail cannot use its folder, $dir (${e.kind}).") }
+        try {
+            provide { std.tasks.PoolTasks, sql.sqlite.Open(std.path.join(dir, "mail.db"), .{ readers: 2 }),
+                ui.desktop.Host.Live, ui.desktop.CredentialHost.Live, bloodmail.mac.Sys, bloodmail.mac.Net, bloodmail.net.Web.Mac } { app()? }
+        } catch {
+            sql.Error.Busy => refuse("Bloodmail is already running.")
+            e => refuse("The mail store in $dir could not be opened ($e). Nothing in it was changed.")
+        }
+    }
+}
+
+/// Says why there is no mail to show. Started from an icon, stderr goes nowhere.
+fn refuse(why: str) -> u8 needs { std.sys.Stdio, ui.WindowHost } {
+    std.sys.Stdio.eprintln("bloodmail: $why")
+    let r: ui.app.Runner<Win, u64> = ui.app.Runner.open()
+    defer r.close()
+    let none: u64 = 0
+    while r.next(mut none, { _, mut sh => sh.window_with(.Main, "Bloodmail", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(480.0, 200.0) } }) },
+        { _, _, mut v => bloodmail.view.notice(why, mut v) }, { mut _s, move _m, mut _c => () }) {}
+    1
+}
+
+priv fn key_of(a: bloodmail.store.Account) -> Option<bloodmail.sync.Key> needs { ui.desktop.CredentialHost } {
+    let raw = ui.desktop.CredentialHost.get(SERVICE, a.email) ?? return .None
+    read_key(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn keep_key(email: str, k: bloodmail.sync.Key) -> bool needs { ui.desktop.CredentialHost } {
+    (try ui.desktop.CredentialHost.set(SERVICE, email, std.bytes.of_str(write_key(k)).view_of())) is .Ok(_)
+}
+
+/// An account ready to sync, waiting for a free worker.
+priv struct Seat { account: bloodmail.store.Account, key: bloodmail.sync.Key }
+
+/// The most accounts that sync at once.
+const SEATS: u64 = 12
+
+/// Serves one account after another until the app closes.
+priv fn worker(seats: std.sync.Channel<Seat>, hub: Shared<Mutex<bloodmail.sync.Hub>>, bell: std.os.Fd, app: bloodmail.setup.Client) needs { bloodmail.imap.Wire, std.sys.Fs, sql.Db, bloodmail.net.Web } {
+    loop {
+        let Seat { account, key } = seats.recv() ?? break
+        bloodmail.sync.run(hub, bell, move account, move key, app)
+    }
+}
+
+/// Starts syncing an account, or asks for its password when this device has none.
+priv fn engage(mut s: bloodmail.app.State, seats: std.sync.Channel<Seat>, a: bloodmail.store.Account) needs { ui.desktop.CredentialHost } {
+    match key_of(a) {
+        .Some(key) => { let _ = seats.send(Seat { account: a.clone(), key }) }
+        .None => s.health.push(bloodmail.app.Health { account: a.id, state: .SignIn, text: "No password is stored on this device." })
+    }
+}
+
+fn app() -> u8 needs { bloodmail.mac.Sys, bloodmail.mac.Net, std.sys.Host, std.tasks.Tasks, bloodmail.net.Web, sql.Db, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } fails { sql.Error } {
+    bloodmail.store.migrate()?
+    let state = bloodmail.app.State.new()
+    state.load()?
+    // The Mac window buttons float over the content.
+    if std.os.target() is .MacOs { state.inset = 74.0 }
+    state.calm = bloodmail.store.setting("motion")? == "calm" || prefers_calm()
+    if !state.calm { state.intro = 0.0 }
+    let (ear, bell) = try { std.sys.Unix.pair_nonblocking()? } catch { _ => return 1 }
+    defer std.sys.Net.close_quiet(move ear)
+    defer std.sys.Net.close_quiet(move bell)
+    let hub = Shared.new_mutex(bloodmail.sync.Hub.new())
+    defer bloodmail.sync.retire(move hub)
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move asks)
+    let seats: std.sync.Channel<Seat> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seats)
+    let none = bloodmail.setup.Client {}
+    let ran: Result<(), sql.Error> = scope {
+        let helper = fork { desk(asks, hub, bell) }
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _i in 0..SEATS { crew.push_linear(fork { worker(seats, hub, bell, none) }) }
+        for a in state.accounts.clone() { engage(mut state, seats, a) }
+        let r: Result<(), sql.Error> = try window(mut state, ear, bell, hub, asks, seats)
+        let _ = try state.keep_draft()
+        // Mail still waiting out its undo goes now, and gets up to eight seconds to leave.
+        let _ = try bloodmail.store.hurry()
+        for a in state.accounts { hub.with_mutex({ mut h => h.send(a.id, .Kick) }) }
+        for _i in 0..80u64 {
+            if (bloodmail.store.leaving() ?? 0) == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        hub.with_mutex({ mut h => h.cancelled = true })
+        for a in state.accounts { hub.with_mutex({ mut h => h.send(a.id, .Stop) }) }
+        asks.close()
+        seats.close()
+        crew.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        std.tasks.Task.join_ok(move helper)
+        r
+    }
+    ran?
+    0
+}
+
+/// Runs the window until it closes.
+priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, hub: Shared<Mutex<bloodmail.sync.Hub>>, asks: std.sync.Channel<Ask>, seats: std.sync.Channel<Seat>)
+    needs { bloodmail.mac.Sys, std.sys.Host, sql.Db, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } fails { sql.Error } {
+    bloodmail.mac.Sys.start(bell.borrow().raw_fd())
+    let r: ui.app.Runner<Win, bloodmail.app.Msg> = ui.app.Runner.open()
+    defer r.close()
+    let ring = ear.borrow().raw_fd()
+    let rx = std.bytes.Bytes.new()
+    let opened: u64 = 0
+    let cursor = ui.PointerCursor.Default
+    while r.next(mut state,
+        { s, mut sh =>
+            sh.window_with(.Main, "Bloodmail", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(420.0, 480.0)), toolbar: .Unified { sidebar_w: 0.0 } }
+                theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                motion: if s.calm { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+            })
+            sh.on_change { w => .Window(w) }
+            sh.fd(ring, .Bell)
+            sh.at("begin", 1, .Begin)
+            sh.every("tick", std.time.millis(500), .Tick)
+            if s.intro < bloodmail.app.INTRO { sh.frame() }
+        },
+        { _, s, mut v => bloodmail.view.draw(s, mut v) },
+        { mut s, move m, mut c => s.update(move m, mut c) }) {
+        if state.letter.is_none() { let _ = r.with_window(.Main) { mut w => state.letter = bloodmail.mac.letter(mut w) } }
+        if state.intro < bloodmail.app.INTRO {
+            // Timed from the first frame the window shows, so a slow start is not a skipped opening.
+            let now = std.sys.Clock.now()
+            if opened == 0 { opened = now }
+            state.intro = (now - opened).to_f32() / 1_000_000_000.0
+            r.invalidate_all()
+        }
+        if (ui.desktop.poll_notification_click() ?? .None) is .Some(name) { let _ = r.send(mut state, .Main, .Show(name), { mut s, move m, mut c => s.update(move m, mut c) }) }
+        for m in move bloodmail.mac.heard() { let _ = r.send(mut state, .Main, move m, { mut s, move m, mut c => s.update(move m, mut c) }) }
+        // Drain the bell before the events, so a ring that lands in between is never lost.
+        rx.clear()
+        let _ = try std.sys.Net.recv_upto(ear, mut rx, 4096)
+        let heard = hub.with_mutex({ mut h => h.take_events() })
+        let todo = heard.len() > 0 || state.effects.len() > 0
+        for e in move heard {
+            let found = e is .Found(_)
+            state.hear(move e)?
+            if found { let _ = r.send(mut state, .Main, .Begin, { mut s, move m, mut c => s.update(move m, mut c) }) }
+        }
+        // What the page shows comes before anything asked of it.
+        if state.turned { state.turned = false; bloodmail.mac.Sys.show(std.bytes.of_str(bloodmail.reader.page(state)?).view_of()) }
+        for e in move std.mem.replace(mut state.effects, []) { perform(move e, mut state, mut r, asks, seats, hub)? }
+        if todo { r.invalidate_all() }
+        let shape = if state.held() is .Some(_) { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default }
+        if shape != cursor { cursor = shape; let _ = r.with_window(.Main) { mut w => let _ = w.set_cursor(shape) } }
+        let at = state.reader_place() ?? (0.0, 0.0, 0.0, 0.0)
+        bloodmail.mac.Sys.place(at.0.to_f64(), at.1.to_f64(), at.2.to_f64(), at.3.to_f64(), if at.2 > 0.0 { 1 } else { 0 })
+    }
+}
+
+priv fn attach(mut s: bloodmail.app.State, draft: i64, paths: Vec<str>) needs { std.sys.Host, sql.Db } fails { sql.Error } {
+    for path in paths {
+        let name = path.split("/")
+        let last = name.get(name.len() - 1) ?? "file"
+        match try std.sys.Fs.read(path) {
+            .Ok(data) => s.add_file(draft, last, data)?
+            .Err(_) => s.toast = .Some(bloodmail.app.Toast { text: "Could not attach $last. A folder has to be zipped first.", bad: true, until: bloodmail.store.now_ms() + 8_000 })
+        }
+    }
+}
+
+/// Carries out one errand for the interface.
+priv fn perform(move e: bloodmail.app.Effect, mut s: bloodmail.app.State, mut r: ui.app.Runner<Win, bloodmail.app.Msg>, asks: std.sync.Channel<Ask>, seats: std.sync.Channel<Seat>, hub: Shared<Mutex<bloodmail.sync.Hub>>)
+    needs { bloodmail.mac.Sys, std.sys.Host, sql.Db, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } fails { sql.Error } {
+    match move e {
+        .Tell { account, cmd } => hub.with_mutex({ mut h => h.send(account, cmd.clone()) })
+        .Discover(email) => { let _ = asks.send(.Discover(email)) }
+        .Check { account, password } => { let _ = asks.send(.Check { account, password }) }
+        .Browser { account, client } => { let _ = asks.send(.Browser { account, client }) }
+        .CancelBrowser => hub.with_mutex({ mut h => h.cancelled = true })
+        .Keep { account, key } => {
+            let again = s.accounts.any({ a => std.text.eq_ignore_ascii_case(a.email, account.email) })
+            let id = bloodmail.store.save_account(account)?
+            if !keep_key(std.text.ascii_lower_str(account.email.trim()), key) { s.toast = .Some(bloodmail.app.Toast { text: "This device would not store the password, so you will be asked again next time.", bad: true, until: bloodmail.store.now_ms() + 12_000 }) }
+            let waiting = s.health.any({ h => h.account == id && h.text == "No password is stored on this device." })
+            s.accounts_changed()?
+            if again && !waiting { hub.with_mutex({ mut h => h.send(id, .Key(key.clone())) }) }
+            else if bloodmail.store.account(id)? is .Some(a) { s.health.retain { h => h.account != id }; let _ = seats.send(Seat { account: a.clone(), key }) }
+        }
+        .Renew { account, refresh } => {
+            if bloodmail.store.account(account)? is .Some(a) && key_of(a) is .Some(.Token { client, secret, .. }) { let _ = keep_key(a.email, .Token { client: client.clone(), secret: secret.clone(), refresh }) }
+        }
+        .Forget(id) => {
+            hub.with_mutex({ mut h => h.send(id, .Stop) })
+            if bloodmail.store.account(id)? is .Some(a) { let _ = try ui.desktop.CredentialHost.delete(SERVICE, a.email) }
+            bloodmail.store.remove_account(id)?
+            s.accounts_changed()?
+        }
+        .Open(url) => { let _ = try ui.desktop.open_url(url) }
+        .SaveAs { account, message, index, name } => {
+            let picked: Option<str> = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name) })? } catch { _ => .None }
+            if picked is .Some(path) { hub.with_mutex({ mut h => h.send(account, .Save { message, index, path: path.clone(), look: false }) }) }
+        }
+        .LookAt { account, message, index, name } => {
+            // Each attachment gets a folder of its own, so its real name can be kept.
+            let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "Bloodmail/$message-$index")
+            let path = std.path.join(dir, if name.is_empty() { "attachment" } else { name.clone() })
+            if std.sys.Fs.exists(path) ?? false { bloodmail.mac.Sys.look(std.bytes.of_str(path).view_of()) }
+            else { let _made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir); hub.with_mutex({ mut h => h.send(account, .Save { message, index, path: path.clone(), look: true }) }) }
+        }
+        .ShowFile(path) => bloodmail.mac.Sys.look(std.bytes.of_str(path).view_of())
+        .InPage { js, focus } => bloodmail.mac.Sys.run(std.bytes.of_str(js).view_of(), if focus { 1 } else { 0 })
+        .Print => bloodmail.mac.Sys.print()
+        .SetMac(name) => bloodmail.mac.Sys.set(std.bytes.of_str(name).view_of())
+        .Reveal(path) => { let _ = try ui.desktop.reveal_file(path) }
+        .Attach(draft) => {
+            let picked: Option<Vec<str>> = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { allows_multiple: true })? } catch { _ => .None }
+            attach(mut s, draft, picked ?? [])?
+        }
+        .AttachFiles { draft, paths } => attach(mut s, draft, paths)?
+        .Copy(text) => { let _ = r.with_window(.Main) { mut w => let _ = w.clipboard_write(text) } }
+        .Notify { title, subtitle, body, thread } => { let _ = try ui.desktop.notify(ui.desktop.Notification { identifier: .Some(thread), title, subtitle: if subtitle.is_empty() { .None } else { .Some(subtitle) }, body }) }
+        .NotifySettings => {
+            let cmd = std.sys.command("/usr/bin/open")
+            cmd.args = ["x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=org.bloodmail.app"]
+            let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        }
+        .Leave { url, who } => { let _ = asks.send(.Leave { url, who }) }
+        .Badge(n) => {
+            let _ = try ui.desktop.set_dock_badge(if n == 0 { .None } else { .Some("$n") })
+            bloodmail.mac.Sys.dock(std.bytes.of_str(bloodmail.mac.dock_menu(n)).view_of())
+        }
+    }
+}

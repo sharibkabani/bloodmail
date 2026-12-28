@@ -1,0 +1,78 @@
+/// The open conversation, as the web page in `assets/reader.html` wants it, and what that page says back.
+namespace bloodmail.reader
+
+@derive(std.Json) priv struct File { name: str, size: str }
+@derive(std.Json) priv struct Part { cid: str, data: str }
+@derive(std.Json) priv struct Entry {
+    id: i64, from: str, addr: str, route: str, when: str, preview: str, unread: bool, open: bool, state: i64
+    html: str, text: str, pictures: bool, files: Vec<File>, inlines: Vec<Part>
+}
+@derive(std.Json) priv struct Page { key: str, subject: str, dark: bool, zoom: i64, items: Vec<Entry>, write: Option<Write> }
+/// The message being written: what it says so far, or what a new one starts from.
+@derive(std.Json) priv struct Write {
+    id: i64, html: str, start: str, old: str, lead: str, cite: bool, sign: str, signing: bool, pictures: bool, inlines: Vec<Part>
+}
+@derive(sql.Row) priv struct Shown { cid: str, data: Vec<u8> }
+
+priv fn writing(s: bloodmail.app.State, c: bloodmail.app.Compose) -> Write needs { sql.Db } fails { sql.Error } {
+    let w = Write { id: c.id, html: c.html.clone(), start: c.start.clone(), old: "", lead: c.lead.clone(), cite: c.cite, sign: if c.signing { "" } else { bloodmail.store.setting("sign.${c.account}")? }, signing: c.signing, pictures: !s.ask, inlines: [] }
+    if c.original > 0 {
+        let b = bloodmail.store.body(c.original)? ?? bloodmail.store.Body { text: "", html: "" }
+        w.old = if b.html.is_empty() { bloodmail.compose.to_html(b.text) } else { b.html.clone() }
+        if s.items.find({ x => x.message.id == c.original }) is .Some(x) { w.pictures = x.pictures }
+    }
+    for p in sql"SELECT cid, data FROM draft_files WHERE draft_id = ${c.id} AND cid <> ''".query_as<Shown>()? { w.inlines.push(Part { cid: p.cid.clone(), data: std.enc.base64_str(p.data.view_of(), .Standard) }) }
+    w
+}
+
+pub fn page(s: bloodmail.app.State) -> str needs { sql.Db } fails { sql.Error } {
+    let out = Page { key: s.open_thread.clone(), subject: if s.items.len() > 0 { s.items[s.items.len() - 1].message.subject.clone() } else { "" }, dark: s.dark, zoom: s.zoom, items: [], write: .None }
+    if s.compose is .Some(c) { out.write = .Some(writing(s, c)?) }
+    for it in s.items {
+        let m = it.message
+        let names: Vec<str> = []
+        for p in it.to { names.push(if p.name.is_empty() { p.addr.clone() } else { p.name.clone() }) }
+        let e = Entry {
+            id: m.id, from: m.from_name.clone(), addr: m.from_addr.clone(), route: if names.len() == 0 { m.from_addr.clone() } else { "${m.from_addr}  to ${std.text.join(names, ", ")}" }
+            when: bloodmail.app.clock_label(m.date, s.now, s.zone), preview: m.preview.clone(), unread: !m.seen, open: it.open, state: m.state
+            html: "", text: "", pictures: it.pictures, files: [], inlines: []
+        }
+        if it.open && it.body is .Some(b) {
+            e.html = b.html.clone()
+            if b.html.is_empty() { e.text = b.text.clone() } else { for x in bloodmail.store.inline_parts(m.id)? { e.inlines.push(Part { cid: x.cid.clone(), data: std.enc.base64_str(x.data.view_of(), .Standard) }) } }
+            for f in it.files { e.files.push(File { name: f.name.clone(), size: bloodmail.view.size_label(f.size.to_i64()) }) }
+        }
+        out.items.push(e)
+    }
+    std.json.encode(out)
+}
+
+/// Reads one line from the page or the Dock. The page holds strangers' mail, so nothing it says is
+/// trusted beyond this list.
+pub fn told(line: str) -> Option<bloodmail.app.Msg> {
+    let cut = line.find(" ") ?? line.len()
+    let rest = if cut < line.len() { line[cut + 1..].clone() } else { "" }
+    let n = rest.split(" ")
+    let a = std.text.parse_u64(n.get(0) ?? "") ?? 1_000_000
+    match line[..cut].clone() {
+        "open" => { let url = bloodmail.page.plain_link(rest); if url.is_empty() { .None } else { .Some(.Link(url)) } }
+        "toggle" => .Some(.Toggle(a))
+        "pictures" => .Some(.Pictures(a))
+        "save" => .Some(.Save { item: a, file: std.text.parse_u64(n.get(1) ?? "") ?? 1_000_000 })
+        "look" => .Some(.Look { item: a, file: std.text.parse_u64(n.get(1) ?? "") ?? 1_000_000 })
+        "again" => .Some(.Redraw)
+        "wrote" => match try std.json.decode<bloodmail.app.Written>(rest) { .Ok(w) => .Some(.Wrote(w)), .Err(_) => .None }
+        "image" => match try std.json.decode<bloodmail.app.Pasted>(rest) { .Ok(p) => .Some(.Picture(p)), .Err(_) => .None }
+        "send" => .Some(.Post(std.text.parse_i64(rest) ?? 0))
+        "close" => .Some(.Park), "back" => .Some(.ToSubject), "here" => .Some(.InBody), "palette" => .Some(.Command)
+        "file" => .Some(.Dropped(rest))
+        "failed" => .Some(.Failed(rest))
+        "mac" => if rest.len() == 3 { .Some(.OnMac { login: rest.byte(0) == '1', links: rest.byte(1) == '1', notify: rest.byte(2) == '1' }) } else { .None }
+        "dock" => match rest {
+            "compose" => .Some(.Compose), "search" => .Some(.Search), "check" => .Some(.Refresh), "account" => .Some(.AddAccount)
+            "inbox" => .Some(.Go(.Role("inbox"))), "starred" => .Some(.Go(.Starred)), "drafts" => .Some(.Go(.Drafts))
+            _ => .None
+        }
+        _ => .None
+    }
+}

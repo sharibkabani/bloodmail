@@ -1,0 +1,644 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https:; img-src data: https:; font-src data: https:; frame-src about:">
+<meta name="referrer" content="no-referrer">
+<style>
+:root { --z: 1; --text: #ececee; --muted: #8c8c94; --faint: #606068; --line: #1f1f22; --sel: #1d1d21; --vein: #e0404c }
+.light { --text: #111113; --muted: #6a6a72; --faint: #9a9aa2; --line: #e9e9eb; --sel: #f1f1f3; --vein: #a8141f }
+* { box-sizing: border-box }
+body { margin: 0; padding: 6px 34px 60px; color: var(--text); font: 14px/22px -apple-system, sans-serif; -webkit-font-smoothing: antialiased; cursor: default }
+@media (max-width: 560px) { body { padding: 6px 18px 60px } }
+main { max-width: 860px }
+h1 { margin: 0 0 14px; font: 600 20px/27px -apple-system, sans-serif; -webkit-user-select: text; overflow-wrap: anywhere }
+section { border-top: 1px solid var(--line) }
+header { display: flex; align-items: center; gap: 8px; padding: 12px 0; white-space: nowrap }
+header b { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; max-width: 45% }
+header span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--faint); font-size: 12.5px }
+header time { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums }
+header i { flex: none; width: 7px; height: 7px; background: var(--vein); border-radius: 0 50% 50% 50%; transform: rotate(45deg) }
+.wait { color: var(--faint); padding-bottom: 20px }
+.text { max-width: calc(720px * var(--z)); font-size: calc(14px * var(--z)); line-height: calc(22px * var(--z)); white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; cursor: text }
+.text a { color: var(--vein); text-decoration: underline; text-underline-offset: 2px; cursor: pointer }
+.old { color: var(--muted) }
+.sheet { position: relative; overflow: hidden }
+.paper { background: #fff; border-radius: 10px }
+.light .paper { border: 1px solid var(--line) }
+.sheet::-webkit-scrollbar { height: 6px; background: none }
+.sheet::-webkit-scrollbar-thumb { background: #8c8c9499; border: 0; border-radius: 3px }
+iframe { display: block; border: 0; width: 100%; height: 0; transform-origin: 0 0 }
+button { font: 500 12px/1 -apple-system, sans-serif; color: var(--text); background: var(--sel); border: 0; border-radius: 6px; height: 26px; padding: 0 10px }
+button:hover { background: var(--line) }
+button:focus-visible, header:focus-visible { outline: 2px solid var(--vein); outline-offset: 2px }
+.more { height: 18px; margin-top: 10px; color: var(--muted); letter-spacing: 1px }
+.bar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: var(--faint); font-size: 12px }
+.files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 18px }
+.files button { height: 30px; background: none; border: 1px solid var(--line); font-weight: 400; font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis }
+.files button:hover { background: var(--sel) }
+.files small { color: var(--faint); margin-left: 8px; font-size: 11.5px }
+.end { height: 24px }
+.files span { display: flex; max-width: 100% }
+.files span button:first-child { border-radius: 6px 0 0 6px }
+.files span button:last-child { border-radius: 0 6px 6px 0; border-left: 0; color: var(--muted); padding: 0 9px; flex: none }
+#find { position: fixed; top: 8px; right: 14px; display: flex; align-items: center; gap: 6px; padding: 5px; background: var(--sel); border: 1px solid var(--line); border-radius: 9px; box-shadow: 0 8px 24px #0006; z-index: 1 }
+#find[hidden] { display: none }
+#find input { width: 180px; border: 0; outline: 0; background: none; color: var(--text); font: 13px -apple-system, sans-serif; padding: 3px 6px; caret-color: var(--vein) }
+#find small { min-width: 44px; text-align: right; color: var(--muted); font-size: 12px }
+#find.none small { color: var(--vein) }
+::highlight(hits) { background-color: #f3c9cc; color: #111 } ::highlight(hit) { background-color: #b3151f; color: #fff }
+body.writing { padding: 0; height: 100vh; display: flex; overflow: hidden }
+body.writing main { display: none }
+#write { flex: 1; min-width: 0; display: flex; flex-direction: column }
+#write[hidden] { display: none }
+#write iframe { flex: 1; min-height: 0 }
+#tools { flex: none; display: flex; align-items: center; gap: 2px; height: 36px; padding: 0 10px; border-top: 1px solid var(--line) }
+#tools button { min-width: 28px; height: 26px; padding: 0 6px; background: none; border: 0; border-radius: 6px; color: var(--muted); font: 13px/26px -apple-system, sans-serif }
+#tools button:hover { background: var(--sel) }
+#tools button.on { color: var(--vein) }
+#tools svg { display: block; width: 16px; height: 16px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round }
+#tools input { flex: 1; min-width: 0; height: 26px; margin-left: 6px; padding: 0 9px; border: 0; border-radius: 6px; outline: 0; background: var(--sel); color: var(--text); font: 13px -apple-system, sans-serif; caret-color: var(--vein) }
+#tools input[hidden] { display: none }
+@media print { :root { --text: #000; --muted: #333; --faint: #555; --line: #ccc; --vein: #a8141f } body { padding: 0 } #find, .more, .files, .bar { display: none !important } }
+::-webkit-scrollbar { width: 10px }
+::-webkit-scrollbar-thumb { background: var(--sel); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box }
+</style>
+</head>
+<body>
+<main><h1></h1></main>
+<div id="write" hidden><iframe title="Message" sandbox="allow-same-origin allow-scripts"></iframe><div id="tools" role="toolbar" aria-label="Formatting"><input type="text" placeholder="Paste or type a link, then Return" aria-label="Link" spellcheck="false" hidden></div></div>
+<div id="find" hidden><input type="text" placeholder="Find in message" aria-label="Find in message" spellcheck="false"><small role="status"></small><button aria-label="Previous">↑</button><button aria-label="Next">↓</button><button aria-label="Close">✕</button></div>
+<script>
+'use strict'
+const app = m => webkit.messageHandlers.app.postMessage(m)
+const main = document.querySelector('main'), title = document.querySelector('h1')
+let key = '', made = new Map(), zoom = 1
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag)
+  if (cls) e.className = cls
+  if (text !== undefined) e.textContent = text
+  return e
+}
+function press(label, cls, f) {
+  const b = el('button', cls, label)
+  b.onclick = f
+  return b
+}
+
+// Called by the app with everything the conversation shows. Mail already on screen is left alone,
+// so marking something read never reloads or moves it.
+function show(d) {
+  document.documentElement.className = d.dark ? '' : 'light'
+  zoom = (d.zoom || 100) / 100
+  document.documentElement.style.setProperty('--z', zoom)
+  if (d.key !== key) { closeFind(); key = d.key; made.clear(); main.replaceChildren(title); scrollTo(0, 0); kept = 0 }
+  title.textContent = d.subject || 'No subject'
+  const here = new Set(d.items.map(m => m.id))
+  for (const [id, x] of made) if (!here.has(id)) { x.box.remove(); made.delete(id) }
+  d.items.forEach((m, i) => {
+    let x = made.get(m.id)
+    if (!x) { x = { box: el('section'), head: el('header'), body: el('div') }; x.box.append(x.head, x.body); made.set(m.id, x) }
+    if (main.children[i + 1] !== x.box) main.insertBefore(x.box, main.children[i + 1] || null)
+    const at = el('time', '', m.when)
+    x.head.replaceChildren(...(m.unread ? [el('i')] : []), el('b', '', m.from || m.addr), el('span', '', m.open ? m.route : m.preview), at)
+    x.head.tabIndex = 0
+    x.head.setAttribute('role', 'button')
+    x.head.setAttribute('aria-expanded', m.open)
+    x.head.onclick = () => app('toggle ' + i)
+    x.head.onkeydown = e => { if (e.key === 'Enter') app('toggle ' + i) }
+    const sig = [m.open, m.state, m.pictures, d.dark, m.html.length, m.text.length, m.inlines.length].join()
+    if (x.sig === sig) { if (x.fit) x.fit(); return }
+    x.sig = sig
+    x.body.replaceChildren()
+    x.fit = null
+    if (!m.open) return
+    if (m.state !== 1) { x.body.append(el('div', 'wait', m.state === 2 ? 'The server no longer has this message.' : 'Fetching this message')); return }
+    if (m.html) x.fit = page(x.body, m, i, d.dark); else plain(x.body, m.text)
+    if (m.files.length) {
+      const box = el('div', 'files')
+      m.files.forEach((f, j) => {
+        const pair = el('span'), look = press(f.name, '', () => app('look ' + i + ' ' + j)), save = press('↓', '', () => app('save ' + i + ' ' + j))
+        look.append(el('small', '', f.size))
+        save.title = 'Save'
+        save.setAttribute('aria-label', 'Save ' + f.name)
+        pair.append(look, save)
+        box.append(pair)
+      })
+      x.body.append(box)
+    }
+    x.body.append(el('div', 'end'))
+  })
+  write(d.write)
+}
+
+// ---- links
+
+// Addresses people type without making them links: whole ones, www ones, bare names like
+// example.com/page, and mail addresses.
+const TYPED = /\bhttps?:\/\/[^\s<>"']+|\bwww\.[^\s<>"']+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\b(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|ca|uk|io|dev|app|ai|co|me|info)\b(?:\/[^\s<>"']*)?/gi
+
+// Cuts text into plain strings and [words, address] pairs.
+function pieces(text) {
+  const out = []
+  let from = 0
+  for (const hit of text.matchAll(TYPED)) {
+    // The full stop after an address ends the sentence, and a bracket around it is not part of it.
+    let word = hit[0].replace(/[.,;:!?'"\u2019\u201d]+$/, '')
+    while (/[)\]}]$/.test(word) && !/[(\[{]/.test(word)) word = word.slice(0, -1).replace(/[.,;:!?]+$/, '')
+    if (!word) continue
+    out.push(text.slice(from, hit.index), [word, /^https?:/i.test(word) ? word : word.includes('@') && !word.includes('/') ? 'mailto:' + word : 'https://' + word])
+    from = hit.index + word.length
+  }
+  out.push(text.slice(from))
+  return out
+}
+
+// ---- plain text
+
+function linked(box, text) {
+  for (const p of pieces(text)) {
+    if (typeof p === 'string') { box.append(p); continue }
+    const a = el('a', '', p[0])
+    a.tabIndex = 0
+    a.setAttribute('role', 'link')
+    a.onclick = () => app('open ' + p[1])
+    a.onkeydown = e => { if (e.key === 'Enter') a.onclick() }
+    box.append(a)
+  }
+}
+
+function plain(box, text) {
+  const lines = text.replace(/\r/g, '').trimEnd().split('\n')
+  // Fold only a quote that runs to the end, so replies written between quotes stay readable.
+  let cut = lines.length
+  while (cut > 0 && (lines[cut - 1].startsWith('>') || !lines[cut - 1].trim())) cut--
+  if (cut < lines.length && lines.slice(cut).some(l => l.startsWith('>'))) {
+    if (cut > 0 && lines[cut - 1].trimEnd().endsWith(':')) { cut--; if (cut > 0 && /^On /.test(lines[cut - 1])) cut-- }
+  } else cut = lines.length
+  if (!lines.slice(0, cut).join('').trim()) cut = lines.length
+  const now = el('div', 'text')
+  linked(now, lines.slice(0, cut).join('\n').trimEnd())
+  box.append(now)
+  if (cut === lines.length) return
+  const old = el('div', 'text old')
+  old.hidden = true
+  linked(old, lines.slice(cut).join('\n').trim())
+  box.append(press('···', 'more', () => old.hidden = !old.hidden), old)
+}
+
+// ---- web pages
+
+// Makes every link in the page one the app can open, and links the addresses that were only typed.
+function link(root) {
+  const doc = root.ownerDocument
+  // Links all open outside, so where in the page the sender aimed them no longer matters.
+  root.querySelectorAll('[target]').forEach(e => e.removeAttribute('target'))
+  for (const a of root.querySelectorAll('a[href], area[href]')) {
+    const to = a.getAttribute('href').trim()
+    if (to && !/^([a-z][a-z0-9+.-]*:|#)/i.test(to)) a.setAttribute('href', 'https://' + to.replace(/^\/+/, ''))
+  }
+  const walk = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT), found = []
+  while (walk.nextNode()) {
+    const n = walk.currentNode
+    if (n.data.length > 5 && !n.parentElement.closest('a, style, script, button, textarea, select, title')) found.push(n)
+  }
+  for (const n of found) {
+    const cut = pieces(n.data)
+    if (cut.length === 1) continue
+    n.replaceWith(...cut.map(p => {
+      if (typeof p === 'string') return p
+      const a = doc.createElement('a')
+      a.textContent = p[0]
+      a.setAttribute('href', p[1])
+      return a
+    }))
+  }
+}
+
+const QUOTE = '.gmail_quote_container, .gmail_quote, blockquote[type=cite], #divRplyFwdMsg, #appendonsend, .moz-cite-prefix, .yahoo_quoted'
+
+// Marks quoted history and everything after it, unless the message is nothing but a quote.
+function fold(doc) {
+  const q = doc.querySelector(QUOTE)
+  if (!q) return false
+  const before = doc.createRange()
+  before.setStart(doc.body, 0)
+  before.setEndBefore(q)
+  if (!before.toString().trim() && !before.cloneContents().querySelector('img')) return false
+  // What someone forwards is the point of the message. Gmail opens it with a row of dashes in any language.
+  if (/^\s*-{8,}/.test(q.textContent) || /forwarded message:\s*$/i.test(before.toString())) return false
+  for (let n = q; n && n !== doc.body; n = n.parentElement) {
+    if (n === q) n.setAttribute('data-old', '')
+    for (let s = n.nextElementSibling; s; s = s.nextElementSibling) s.setAttribute('data-old', '')
+  }
+  return true
+}
+
+// Mail with its own design is shown on white, the way it was made. The rest reads like the app.
+const PAPER = 'table, style, link, center, [bgcolor], [background], [style*="background"]'
+
+// A stranger's page without anything that runs, loads by itself or reports back.
+function clean(html, inlines) {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  doc.querySelectorAll('script, iframe, frame, object, embed, applet, base, title, audio, video, meta[http-equiv], link:not([rel=stylesheet])').forEach(e => e.remove())
+  for (const e of doc.querySelectorAll('*')) for (const a of [...e.attributes]) if (/^on/i.test(a.name)) e.removeAttribute(a.name)
+  doc.remote = 0
+  for (const p of doc.querySelectorAll('img')) {
+    const src = (p.getAttribute('src') || '').trim()
+    const small = n => /^[012](px)?$/.test((n || '').trim())
+    // One-pixel pictures exist to report that you opened the message.
+    if (small(p.getAttribute('width')) || small(p.getAttribute('height')) || small(p.style.width) || small(p.style.height)) { p.remove(); continue }
+    if (/^cid:/i.test(src)) { const part = inlines.find(x => x.cid === src.slice(4)); if (part) { p.src = 'data:image/png;base64,' + part.data; p.dataset.cid = part.cid } else p.remove() }
+    else if (/^(https?:)?\/\//i.test(src)) doc.remote++
+  }
+  return doc
+}
+
+function page(box, m, i, dark) {
+  const doc = clean(m.html, m.inlines), remote = doc.remote
+  link(doc.body)
+  const paper = !!doc.querySelector(PAPER)
+  const folded = fold(doc)
+  const root = getComputedStyle(document.documentElement), ink = n => root.getPropertyValue(n)
+  const base = `html { overflow: hidden; display: flow-root; height: auto !important; -webkit-text-size-adjust: none }
+    body { margin: 0; height: auto !important; min-height: 0 !important; overflow-wrap: break-word; font: 14px/1.55 -apple-system, sans-serif; -webkit-font-smoothing: antialiased }
+    img { max-width: 100% } a:link { color: #b3151f; text-decoration: underline; text-underline-offset: 2px; cursor: pointer }
+    ::highlight(hits) { background-color: #f3c9cc; color: #111 } ::highlight(hit) { background-color: #b3151f; color: #fff }`
+  const skin = paper ? `body { color: #111; padding: ${doc.querySelector('table') && !doc.querySelector(QUOTE) ? 0 : 20}px } img:not([height]) { height: auto }`
+    : `html, body { background: transparent !important; max-width: 720px } body, body * { color: ${ink('--text')} !important; background-color: transparent !important }
+       a, a * { color: ${ink('--vein')} !important } a { text-decoration: underline !important } img { height: auto }
+       @media print { body, body * { color: #000 !important } } p { margin: 0 0 10px } blockquote { margin: 0 0 0 2px; padding-left: 12px; border-left: 2px solid ${ink('--line')} !important }`
+  const guard = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https:; font-src https: data:; img-src data:${m.pictures ? ' https:' : ''}; upgrade-insecure-requests">`
+  doc.head.insertAdjacentHTML('afterbegin', guard + `<meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}${skin}</style>` + (folded ? '<style id="hide-old">[data-old] { display: none !important }</style>' : ''))
+
+  if (remote && !m.pictures) {
+    const bar = el('div', 'bar')
+    bar.append(press('Show pictures', '', () => app('pictures ' + i)), 'The sender can see when you do')
+    box.append(bar)
+  }
+  const sheet = el('div', paper ? 'sheet paper' : 'sheet'), f = el('iframe')
+  // No scripts, no forms, no storage. Links open outside, through the app.
+  f.sandbox = 'allow-same-origin allow-popups allow-popups-to-escape-sandbox'
+  f.title = 'Message'
+  sheet.append(f)
+  box.append(sheet)
+  const d = f.contentDocument
+  d.open()
+  d.write('<!doctype html>' + doc.documentElement.outerHTML)
+  d.close()
+  let last = ''
+  // As tall as its content, at the size asked for. A design wider than the window is fitted to it
+  // first, and scrolls sideways if it is then made bigger. WebKit's own page zoom skips messages
+  // written into the page, so this does it.
+  const fit = () => {
+    if (!d.body || !sheet.clientWidth) return
+    const have = sheet.clientWidth, room = have / zoom
+    f.style.width = room + 'px'
+    const need = Math.max(room, d.documentElement.scrollWidth, d.body.scrollWidth)
+    const wide = need > room + 1, r = wide ? Math.min(1, have / need) * zoom : zoom
+    if (wide) f.style.width = need + 'px'
+    const tall = Math.ceil(d.documentElement.getBoundingClientRect().height)
+    const now = [have, need, tall, zoom].join()
+    if (now === last) return
+    last = now
+    f.style.transform = r === 1 ? '' : `scale(${r})`
+    const over = need * r > have + 1
+    sheet.style.overflowX = over ? 'auto' : ''
+    f.style.height = tall + 'px'
+    sheet.style.height = Math.ceil(tall * r) + (over ? 8 : 0) + 'px'
+  }
+  fit()
+  const watch = new ResizeObserver(fit)
+  watch.observe(d.documentElement)
+  watch.observe(d.body)
+  watch.observe(sheet)
+  if (folded) box.append(press('···', 'more', () => { const s = d.getElementById('hide-old'); s.disabled = !s.disabled; fit() }))
+  return fit
+}
+// ---- finding words in the message
+
+const bar = document.getElementById('find'), words = bar.querySelector('input')
+const [prev, next, shut] = bar.querySelectorAll('button')
+const count = bar.querySelector('small')
+let hits = [], at = 0
+const docs = () => [document, ...[...main.querySelectorAll('iframe')].map(f => f.contentDocument)]
+
+// Every place the words appear, top to bottom. WebKit's own find misses messages when it moves
+// from one to the next, so each is searched here. Words may run across tags and line breaks.
+function look() {
+  hits = []
+  at = 0
+  const want = words.value.trim()
+  if (!want) return
+  const re = new RegExp(want.split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), 'gi')
+  for (const box of main.children) {
+    const f = box.querySelector('iframe')
+    for (const root of [box, ...(f ? [f.contentDocument.body] : [])]) {
+      const d = root.ownerDocument, walk = d.createTreeWalker(root, 4), nodes = []
+      let text = ''
+      for (let n; (n = walk.nextNode());) if (!/^(STYLE|SCRIPT|TITLE)$/.test(n.parentNode.tagName)) { nodes.push([text.length, n]); text += n.data }
+      const spot = x => { let lo = 0, hi = nodes.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (nodes[mid][0] <= x) lo = mid; else hi = mid - 1 } return [nodes[lo][1], x - nodes[lo][0]] }
+      for (const m of text.matchAll(re)) {
+        const r = d.createRange(), end = spot(m.index + m[0].length - 1)
+        r.setStart(...spot(m.index))
+        r.setEnd(end[0], end[1] + 1)
+        if (r.getClientRects().length) hits.push(r)
+      }
+    }
+  }
+}
+function paint() {
+  for (const d of docs()) {
+    const w = d.defaultView, mine = hits.filter(r => r.startContainer.ownerDocument === d)
+    w.CSS.highlights.set('hits', new w.Highlight(...mine))
+    w.CSS.highlights.set('hit', new w.Highlight(...mine.filter(r => r === hits[at])))
+  }
+  bar.className = words.value.trim() && !hits.length ? 'none' : ''
+  count.textContent = !words.value.trim() ? '' : hits.length ? at + 1 + ' of ' + hits.length : 'None'
+  if (!hits.length) return
+  const r = hits[at].getBoundingClientRect(), f = hits[at].startContainer.ownerDocument.defaultView.frameElement
+  let top = r.top
+  if (f) { const o = f.getBoundingClientRect(); top = o.top + r.top * o.height / f.offsetHeight }
+  if (top < 60 || top > innerHeight - 60) scrollBy(0, top - innerHeight / 3)
+}
+const step = by => { if (hits.length) { at = (at + by + hits.length) % hits.length; paint() } }
+function openFind() { bar.hidden = false; words.focus(); words.select(); look(); paint() }
+function closeFind() { if (bar.hidden) return; bar.hidden = true; words.value = ''; hits = []; paint(); app('done') }
+words.oninput = () => { look(); paint() }
+words.onfocus = () => app('typing 1')
+words.onblur = () => app('typing 0')
+words.onkeydown = e => { if (e.key === 'Enter') step(e.shiftKey ? -1 : 1); if (e.key === 'Escape') closeFind() }
+prev.onclick = () => step(-1)
+next.onclick = () => step(1)
+shut.onclick = closeFind
+
+// ---- writing
+
+// The message being written sits in a frame of its own, which this page edits from outside. It quotes
+// strangers' mail, so nothing of theirs may run. WebKit ignores listeners in a frame that forbids
+// scripts, so here its policy forbids them instead, and `clean` has already taken them out.
+const desk = document.getElementById('write'), sheet = desk.querySelector('iframe'), tools = document.getElementById('tools'), url = tools.querySelector('input')
+const icon = d => `<svg viewBox="0 0 16 16"><path d="${d}"/></svg>`
+const TOOLS = [
+  ['bold', 'Bold ⌘B', '<b>B</b>'], ['italic', 'Italic ⌘I', '<i>I</i>'], ['underline', 'Underline ⌘U', '<u>U</u>'], ['strikeThrough', 'Strikethrough ⇧⌘X', '<s>S</s>'],
+  ['insertUnorderedList', 'Bullets ⇧⌘8', icon('M6 4h8M6 8h8M6 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01')], ['insertOrderedList', 'Numbers ⇧⌘7', icon('M7 4h7M7 8h7M7 12h7M2 3l1-.7V6M1.8 10.2c.6-.9 2-.4 1.4.6L1.8 12.6h1.8')],
+  ['quote', 'Quote ⇧⌘9', icon('M3 3v10M7 5h7M7 8h7M7 11h4')], ['link', 'Link ⌘K', icon('M7 9.5a2.6 2.6 0 0 0 3.7 0l2-2a2.6 2.6 0 0 0-3.7-3.7l-.8.8M9 6.5a2.6 2.6 0 0 0-3.7 0l-2 2A2.6 2.6 0 0 0 7 12.2l.8-.8')], ['removeFormat', 'Clear formatting', icon('M4 3h8M8 3l-1.6 10M2 14 14 2')],
+]
+const SCOPE = '@scope (.original) {'
+const CITE = 'margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex'
+let pen = null, kept = 0
+
+for (const [name, label, face] of TOOLS) {
+  const b = press('', '', () => act(name))
+  b.innerHTML = face
+  b.title = label
+  b.setAttribute('aria-label', label)
+  b.dataset.does = name
+  b.onmousedown = e => e.preventDefault() // The selection in the message has to survive the click.
+  tools.insertBefore(b, url)
+}
+
+// Called with the message to write, or nothing when none is open. One already open is left alone.
+function write(w) {
+  document.body.classList.toggle('writing', !!w)
+  desk.hidden = !w
+  if (!w) { if (pen) { clearTimeout(pen.timer); pen = null; scrollTo(0, kept); app('done') } return }
+  if (pen && pen.id === w.id) { skin(w); if (w.sign !== pen.sign) { sign(w.sign); report() } return }
+  if (pen) clearTimeout(pen.timer); else { kept = scrollY; closeFind() }
+  shutLink()
+  const d = sheet.contentDocument
+  d.open()
+  d.write(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https:; font-src https: data:; img-src data:${w.pictures ? ' https:' : ''}; upgrade-insecure-requests"><meta name="referrer" content="no-referrer"><style></style></head><body contenteditable="true" spellcheck="true" role="textbox" aria-multiline="true" aria-label="Message"></body></html>`)
+  d.close()
+  app('typing 1') // Until this closes, every key that reaches the page is for the page.
+  pen = { id: w.id, d, sign: w.sign, signing: w.signing, timer: 0, touched: false }
+  skin(w)
+  const b = d.body
+  if (w.html) { const doc = clean(w.html, w.inlines); theirs(doc); b.append(...doc.body.childNodes) }
+  if (!b.firstChild) b.innerHTML = '<div><br></div>'
+  if (!w.html && !w.signing) {
+    if (w.start) b.replaceChildren(...clean(w.start, []).body.childNodes)
+    if (w.sign) sign(w.sign)
+    if (w.old) quote(w)
+    report()
+  }
+  b.toggleAttribute('data-empty', empty())
+  shrink()
+  d.addEventListener('load', shrink, true) // Pictures arrive later.
+  d.execCommand('styleWithCSS', false, false)
+  d.execCommand('defaultParagraphSeparator', false, 'div')
+  d.addEventListener('input', e => {
+    // Setting the caret, even where it already is, ends an undo step. Otherwise one undo takes back a page.
+    if (e.data === ' ' || e.inputType === 'insertParagraph') { const s = d.getSelection(); s.collapse(s.anchorNode, s.anchorOffset) }
+    pen.touched = true; b.toggleAttribute('data-empty', empty()); clearTimeout(pen.timer); pen.timer = setTimeout(report, 200)
+  })
+  d.addEventListener('selectionchange', mark)
+  d.addEventListener('keydown', keys)
+  d.addEventListener('paste', paste)
+  // Coming back, WebKit starts at the top. The place to return to is noted by `mark`, because the
+  // selection is already gone when the blur arrives.
+  d.defaultView.addEventListener('focus', () => { app('typing 1'); app('here'); if (pen.left) goBack(pen.left); pen.here = true })
+  d.defaultView.addEventListener('blur', () => { if (pen) { pen.here = false; if (pen.touched) report() } })
+  mark()
+}
+
+function skin(w) {
+  const root = getComputedStyle(document.documentElement), ink = n => root.getPropertyValue(n)
+  pen.d.querySelector('style').textContent = `html { height: 100% }
+    body { box-sizing: border-box; min-height: 100%; margin: 0; padding: 12px 18px 40px 14px; outline: 0; overflow-wrap: anywhere; color: ${ink('--text')}; caret-color: ${ink('--vein')}; font: ${14 * zoom}px/1.55 -apple-system, sans-serif; -webkit-font-smoothing: antialiased }
+    body[data-empty]::before { content: '${w.signing ? 'Your signature' : 'Write something'}'; position: absolute; color: ${ink('--faint')}; pointer-events: none }
+    :where(a) { color: ${ink('--vein')}; text-underline-offset: 2px } img { max-width: 100%; height: auto } ul, ol { margin: 0; padding-left: 24px }
+    blockquote { margin: 0 !important; padding-left: 12px !important; border-left: 2px solid ${ink('--line')} !important }
+    .gmail_attr, .gmail_signature { color: ${ink('--muted')} } .gmail_attr { margin: 14px 0 8px }
+    .original { overflow-x: auto } .original.paper { padding: 12px; border-radius: 10px; background-color: #fff; color: #111 } .original.paper > * { zoom: var(--fit, 1) } :where(.original.paper a) { color: #b3151f }
+    .original:not(.paper) * { color: inherit !important; background-color: transparent !important } .original:not(.paper) a { color: ${ink('--vein')} !important }`
+}
+
+// The original's own styles, kept off the words around it. They travel at the front of the message.
+function theirs(doc) {
+  doc.querySelectorAll('link').forEach(e => e.remove())
+  for (const s of doc.querySelectorAll('style')) { s.remove(); const c = pen.d.createElement('style'); c.className = 'theirs'; c.textContent = SCOPE + s.textContent + '}'; pen.d.head.append(c) }
+}
+
+function quote(w) {
+  const make = (tag, cls) => { const e = pen.d.createElement(tag); if (cls) e.className = cls; return e }
+  const doc = clean(w.old, w.inlines), paper = !!doc.querySelector(PAPER) || !!doc.body.getAttribute('bgcolor') || /background/.test(doc.body.style.cssText)
+  const all = make('div', 'gmail_quote'), lead = make('div', 'gmail_attr'), was = make('div', paper ? 'original paper' : 'original')
+  theirs(doc)
+  w.lead.split('\n').forEach((line, i) => lead.append(...(i ? [make('br')] : []), line))
+  was.style.cssText = doc.body.style.cssText
+  if (doc.body.getAttribute('bgcolor') && !was.style.backgroundColor) was.style.backgroundColor = doc.body.getAttribute('bgcolor')
+  was.append(...doc.body.childNodes)
+  all.append(lead, was)
+  if (w.cite) { const c = make('blockquote'); c.setAttribute('type', 'cite'); c.setAttribute('style', CITE); was.replaceWith(c); c.append(was) }
+  const gap = make('div')
+  gap.append(make('br'))
+  pen.d.body.append(gap, all)
+}
+
+function sign(html) {
+  const b = pen.d.body
+  let s = b.querySelector(':scope > .gmail_signature')
+  pen.sign = html
+  if (!html) { if (s) s.remove(); return }
+  if (!s) {
+    const gap = pen.d.createElement('div')
+    gap.innerHTML = '<br>'
+    s = pen.d.createElement('div')
+    s.className = 'gmail_signature'
+    const q = b.querySelector(':scope > .gmail_quote')
+    b.insertBefore(gap, q)
+    b.insertBefore(s, q)
+  }
+  s.replaceChildren(...clean(html, []).body.childNodes)
+  s.querySelectorAll('img[src^="data:"]').forEach(i => i.dataset.cid = adopt(i.src))
+}
+
+// Shrinks a design wider than the window until it fits, here only: what is sent keeps its size.
+function shrink() {
+  const o = pen && pen.d.querySelector('.original.paper')
+  if (!o) return
+  const root = pen.d.documentElement.style
+  root.removeProperty('--fit')
+  if (o.scrollWidth > o.clientWidth + 1) root.setProperty('--fit', (o.clientWidth - 24) / (o.scrollWidth - 12)) // Less its padding.
+}
+new ResizeObserver(shrink).observe(sheet)
+
+const mine = () => { const c = pen.d.body.cloneNode(true); c.querySelectorAll(':scope > .gmail_quote, :scope > .gmail_signature').forEach(e => e.remove()); return c }
+const empty = () => { const c = mine(); return !c.textContent.trim() && !c.querySelector('img, li, table') }
+
+// Hands the message to the app the way it will be sent: links made, pictures by name, and none of
+// the colours this editor adds.
+function report() {
+  if (!pen) return
+  clearTimeout(pen.timer)
+  const c = pen.d.body.cloneNode(true)
+  for (const e of c.querySelectorAll('[style]')) if (e.tagName !== 'IMG' && !e.closest('.gmail_quote')) e.removeAttribute('style')
+  c.querySelectorAll('blockquote:not([style])').forEach(e => e.setAttribute('style', CITE))
+  c.querySelectorAll('img[data-cid]').forEach(i => { i.setAttribute('src', 'cid:' + i.dataset.cid); i.removeAttribute('data-cid') })
+  link(c)
+  const styles = [...pen.d.querySelectorAll('style.theirs')].map(s => '<style>' + s.textContent.slice(SCOPE.length, -1) + '</style>').join('')
+  app('wrote ' + JSON.stringify({ id: pen.id, html: styles + c.innerHTML, touched: pen.touched, empty: empty() }))
+}
+// For the app's own buttons: the last words first, then what was pressed.
+function ask(what) { report(); app(what) }
+
+function typeHere() {
+  if (!pen) return
+  sheet.contentWindow.focus()
+  pen.d.body.focus()
+  if (!pen.left) pen.d.getSelection().collapse(pen.d.body.firstChild, 0)
+}
+
+// macOS may correct the last word as you leave, which drags a range to its start. The plain position
+// survives that; the range is for when the text it was in has gone.
+function goBack(p) {
+  const last = (n, k) => Math.min(k, n.nodeType === 3 ? n.data.length : n.childNodes.length)
+  if (p.a.isConnected && p.f.isConnected) pen.d.getSelection().setBaseAndExtent(p.a, last(p.a, p.i), p.f, last(p.f, p.j)); else choose(p.range)
+}
+const choose = range => { const s = pen.d.getSelection(); s.removeAllRanges(); s.addRange(range) }
+const within = tag => { const n = pen.d.getSelection().anchorNode; const e = n && (n.nodeType === 1 ? n : n.parentElement); return e && e.closest(tag) }
+
+function act(name) {
+  const d = pen.d
+  if (name === 'link') return openLink()
+  if (name === 'quote') { if (within('blockquote:not([type=cite])')) d.execCommand('outdent'); else d.execCommand('formatBlock', false, 'blockquote') }
+  else d.execCommand(name)
+  if (name === 'removeFormat') d.execCommand('unlink')
+  mark()
+}
+function mark() {
+  if (!pen) return
+  const s = pen.d.getSelection()
+  if (pen.here && s.rangeCount) pen.left = { a: s.anchorNode, i: s.anchorOffset, f: s.focusNode, j: s.focusOffset, range: s.getRangeAt(0).cloneRange() }
+  for (const b of tools.querySelectorAll('button')) {
+    const n = b.dataset.does
+    const on = n === 'link' ? !!within('a') : n === 'quote' ? !!within('blockquote:not([type=cite])') : n !== 'removeFormat' && pen.d.queryCommandState(n)
+    b.classList.toggle('on', on)
+    b.setAttribute('aria-pressed', on)
+  }
+}
+
+const whole = s => /^[a-z][a-z0-9+.-]*:/i.test(s) ? s : s.includes('@') && !s.includes('/') ? 'mailto:' + s : 'https://' + s
+function openLink() {
+  const a = within('a')
+  pen.place = pen.d.getSelection().rangeCount ? pen.d.getSelection().getRangeAt(0).cloneRange() : null
+  if (a && pen.place) pen.place.selectNodeContents(a)
+  url.value = a ? a.getAttribute('href') : ''
+  url.hidden = false
+  url.focus()
+  url.select()
+}
+function shutLink() { url.hidden = true }
+url.onkeydown = e => {
+  if (e.key !== 'Enter' && e.key !== 'Escape') return
+  e.preventDefault()
+  shutLink()
+  typeHere()
+  const s = pen.d.getSelection(), to = url.value.trim()
+  if (pen.place) choose(pen.place)
+  if (e.key === 'Escape') return
+  if (!to) pen.d.execCommand('unlink')
+  else if (s.isCollapsed) { const a = el('a', '', to); a.setAttribute('href', whole(to)); pen.d.execCommand('insertHTML', false, a.outerHTML) }
+  else pen.d.execCommand('createLink', false, whole(to))
+}
+
+function keys(e) {
+  const c = e.metaKey && !e.ctrlKey && !e.altKey ? (e.shiftKey ? { Digit7: 'insertOrderedList', Digit8: 'insertUnorderedList', Digit9: 'quote', KeyX: 'strikeThrough', KeyZ: 'redo' } : { KeyB: 'bold', KeyI: 'italic', KeyU: 'underline', KeyZ: 'undo' })[e.code] : ''
+  if (c) act(c)
+  else if (e.metaKey && e.key === 'Enter') ask(pen.signing ? 'close' : 'send')
+  else if (e.metaKey && e.key === 'k') { if (pen.d.getSelection().isCollapsed && !within('a')) { app('done'); app('palette') } else openLink() }
+  else if (e.key === 'Escape') { app('done'); ask('close') }
+  else if (e.key === 'Tab' && within('li')) pen.d.execCommand(e.shiftKey ? 'outdent' : 'indent')
+  else if (e.key === 'Tab' && e.shiftKey) { app('done'); app('back') }
+  else return
+  e.preventDefault()
+}
+
+const KEEP = /^(A|B|STRONG|I|EM|U|S|STRIKE|DEL|CODE|PRE|BR|P|DIV|UL|OL|LI|BLOCKQUOTE|H[1-4]|HR|TABLE|THEAD|TBODY|TR|TD|TH)$/
+// Pasted from elsewhere: its words, links, lists and emphasis, but not its fonts and colours.
+function tidy(html) {
+  const doc = clean(html, [])
+  doc.querySelectorAll('style, link, meta, img').forEach(e => e.remove())
+  for (const e of [...doc.body.querySelectorAll('*')].reverse()) {
+    const w = e.style.fontWeight, heavy = w === 'bold' || w >= 600, slanted = e.style.fontStyle === 'italic', to = e.tagName === 'A' ? e.getAttribute('href') : ''
+    for (const a of [...e.attributes]) e.removeAttribute(a.name)
+    if (/^(https?|mailto):/i.test(to || '')) e.setAttribute('href', to)
+    // Google Docs wraps everything in a bold tag that says it is not bold.
+    const light = /^(B|STRONG)$/.test(e.tagName) && w && !heavy
+    if (KEEP.test(e.tagName) && !light && (e.tagName !== 'A' || e.hasAttribute('href'))) continue
+    const inside = [...e.childNodes]
+    if ((heavy || slanted) && e.textContent.trim()) { const b = doc.createElement(heavy ? 'b' : 'i'); if (heavy && slanted) { const i = doc.createElement('i'); i.append(...inside); b.append(i) } else b.append(...inside); e.replaceWith(b) }
+    else e.replaceWith(...inside)
+  }
+  return doc.body.innerHTML
+}
+function paste(e) {
+  const t = e.clipboardData, said = t.getData('text/plain'), html = t.getData('text/html'), pic = [...t.files].find(f => f.type.startsWith('image/'))
+  e.preventDefault()
+  if (pic && !said.trim()) picture(pic)
+  else if (/^https?:\/\/\S+$/.test(said.trim()) && !pen.d.getSelection().isCollapsed) pen.d.execCommand('createLink', false, said.trim())
+  else if (html) pen.d.execCommand('insertHTML', false, tidy(html))
+  else pen.d.execCommand('insertText', false, said)
+}
+function picture(file) {
+  const r = new FileReader()
+  r.onload = () => {
+    const i = new Image()
+    i.onload = () => { if (!pen) return; const p = el('img'); p.src = r.result; p.width = Math.min(i.naturalWidth, 600); if (!pen.signing) p.dataset.cid = adopt(r.result); pen.d.execCommand('insertHTML', false, p.outerHTML) }
+    i.src = r.result
+  }
+  r.readAsDataURL(file)
+}
+// Gives a picture a name in the message and its bytes to the app.
+function adopt(src) {
+  const cid = crypto.randomUUID() + '@bloodmail', cut = src.indexOf(',')
+  app('image ' + JSON.stringify({ id: pen.id, cid, mime: src.slice(5, cut).split(';')[0], data: src.slice(cut + 1) }))
+  return cid
+}
+
+app('ready')
+</script>
+</body>
+</html>

@@ -1,0 +1,175 @@
+/// Every message's outline, held in memory and indexed by conversation. The list on screen is built
+/// from this alone, so moving around never waits for the disk.
+namespace bloodmail.mailbox
+
+const NONE: u32 = 4_294_967_295
+
+pub struct Mailbox {
+    pub messages: Vec<bloodmail.store.Message> = []
+    /// Message id to its place in `messages`.
+    priv at: Map<i64, u64> = Map.new()
+    /// The conversation each message belongs to, as an index into `threads`.
+    priv thread_of: Vec<u32> = []
+    /// The places in `messages` of each conversation's members.
+    priv threads: Vec<Vec<u32>> = []
+    /// Thread ids are chosen by strangers, so this map is keyed against crafted collisions.
+    priv names: Option<std.SecureMap<str, u32>> = .None
+    /// Conversations hidden until a time, in Unix milliseconds, by index into `threads`.
+    priv asleep: Map<u32, i64> = Map.new()
+}
+
+pub fn Mailbox.len(b: Mailbox) -> u64 { b.messages.len() }
+
+pub fn Mailbox.open() -> Mailbox needs { std.sys.Random } { Mailbox { names: (try std.SecureMap.new()).ok() } }
+
+pub fn Mailbox.find(b: Mailbox, id: i64) -> Option<bloodmail.store.Message> { match b.at.lookup(id) { .Some(i) => .Some(b.messages[i].clone()), .None => .None } }
+
+priv fn name(m: bloodmail.store.Message) -> str { "${m.account_id} ${m.thread}" }
+
+/// The index of a conversation, giving it one if it is new.
+priv fn Mailbox.thread(mut b: Mailbox, key: str) -> u32 {
+    let next = b.threads.len().to_u32()
+    let names = std.mem.take(mut b.names)
+    let ix = next
+    if move names is .Some(n) {
+        match n.get_cloned(key) { .Some(i) => ix = i, .None => n.insert(key.clone(), next) }
+        b.names = .Some(move n)
+    }
+    if ix == next { b.threads.push([]) }
+    ix
+}
+
+pub fn Mailbox.lookup(b: Mailbox, account: i64, thread: str) -> Option<u32> {
+    match b.names { .Some(n) => n.get_cloned("$account $thread"), .None => .None }
+}
+
+/// Adds a message or replaces the one with its id.
+pub fn Mailbox.put(mut b: Mailbox, move m: bloodmail.store.Message) {
+    let t = b.thread(name(m))
+    match b.at.lookup(m.id) {
+        .Some(i) => {
+            let old = b.thread_of[i]
+            if old != t { b.threads[old.to_u64()].retain { x => x.to_u64() != i }; b.threads[t.to_u64()].push(i.to_u32()); b.thread_of[i] = t }
+            b.messages[i] = move m
+        }
+        .None => {
+            let i = b.messages.len()
+            b.at.insert(m.id, i)
+            b.thread_of.push(t)
+            b.threads[t.to_u64()].push(i.to_u32())
+            b.messages.push(move m)
+        }
+    }
+}
+
+/// Forgets a message. The last one moves into its place, so this costs the same at any size.
+pub fn Mailbox.drop(mut b: Mailbox, id: i64) {
+    let i = b.at.lookup(id) ?? return
+    let _ = b.at.remove(id)
+    b.threads[b.thread_of[i].to_u64()].retain { x => x.to_u64() != i }
+    let last = b.messages.len() - 1
+    if i != last {
+        let t = b.thread_of[last].to_u64()
+        for x in mut b.threads[t] { if x.to_u64() == last { x = i.to_u32() } }
+        b.at.insert(b.messages[last].id, i)
+    }
+    let _ = try b.messages.swap_remove(i)
+    let _ = try b.thread_of.swap_remove(i)
+}
+
+pub fn Mailbox.members(b: Mailbox, t: u32) -> [u32] { b.threads[t.to_u64()].view_of() }
+
+pub fn Mailbox.sleep(mut b: Mailbox, t: u32, until: i64) { if until > 0 { b.asleep.insert(t, until) } else { let _ = b.asleep.remove(t) } }
+pub fn Mailbox.until(b: Mailbox, t: u32) -> i64 { b.asleep.lookup(t) ?? 0 }
+/// Conversations whose time has come.
+pub fn Mailbox.waking(b: Mailbox, now_ms: i64) -> Vec<u32> { let out: Vec<u32> = []; b.asleep.for_each { t, u => if u <= now_ms { out.push(t) } }; out }
+
+// ---------------------------------------------------------------- the list
+
+/// What decides which conversations a list shows.
+pub struct Filter {
+    /// Folders on screen. Empty when `starred`, `found` or `asleep` picks across folders.
+    pub here: Set<i64> = Set.new()
+    pub binned: Set<i64> = Set.new()
+    pub starred: bool = false
+    pub found: Option<Set<i64>> = .None
+    pub asleep: bool = false
+    /// Hide what is snoozed, as the inbox does.
+    pub awake_only: bool = false
+    /// Show one kind of mail.
+    pub kind: Option<i64> = .None
+}
+
+/// One conversation in a list: its newest matching message and what the row must show at a glance.
+@derive(Copy)
+pub struct Entry {
+    pub thread: u32
+    pub newest: u32
+    pub date: i64
+    pub unread: bool
+    pub starred: bool
+    pub files: bool
+}
+
+pub struct Listing {
+    pub entries: Vec<Entry> = []
+    /// Unread conversations of each kind, before the kind filter.
+    pub unread: [u64; 5] = [0; 5]
+}
+
+/// Builds a list, newest first. One pass over the messages with no text compared or copied.
+pub fn Mailbox.list(b: Mailbox, f: Filter) -> Listing {
+    let slot = Vec.filled(b.threads.len(), NONE)
+    let all: Vec<Entry> = []
+    for i in 0..b.messages.len() {
+        let m = b.messages[i]
+        let fits = if f.starred { m.flagged && !f.binned.contains(m.folder_id) }
+            else if f.found is .Some(hits) { hits.contains(m.id) && !f.binned.contains(m.folder_id) }
+            else if f.asleep { !f.binned.contains(m.folder_id) && b.asleep.contains(b.thread_of[i]) }
+            else { f.here.contains(m.folder_id) }
+        if !fits { continue }
+        let t = b.thread_of[i].to_u64()
+        let k = slot[t]
+        let files = m.files.len() > 2
+        if k == NONE {
+            slot[t] = all.len().to_u32()
+            all.push(Entry { thread: t.to_u32(), newest: i.to_u32(), date: m.date, unread: !m.seen, starred: m.flagged, files })
+        } else {
+            let e = all[k.to_u64()]
+            let later = m.date > e.date
+            all[k.to_u64()] = Entry { thread: e.thread, newest: if later { i.to_u32() } else { e.newest }, date: if later { m.date } else { e.date }, unread: e.unread || !m.seen, starred: e.starred || m.flagged, files: e.files || files }
+        }
+    }
+    let out = Listing {}
+    let sleepers = f.awake_only && b.asleep.len() > 0
+    for e in all {
+        if sleepers && b.asleep.contains(e.thread) { continue }
+        let kind = b.kind_of(e)
+        if e.unread { out.unread[kind.to_u64()] += 1 }
+        if f.kind is .Some(want) && want != kind { continue }
+        out.entries.push(e)
+    }
+    // Equal times fall back to position, so rows never swap places between frames.
+    out.entries.sort_by { x, y => if x.date == y.date { y.newest.cmp(x.newest) } else { y.date.cmp(x.date) } }
+    move out
+}
+
+/// A conversation is personal once a person is in it, whatever the later messages look like.
+priv fn Mailbox.kind_of(b: Mailbox, e: Entry) -> i64 {
+    let k = b.messages[e.newest.to_u64()].kind
+    if k == 0 { return 0 }
+    for x in b.members(e.thread) { if b.messages[x.to_u64()].kind == 0 { return 0 } }
+    if k > 4 { 3 } else { k }
+}
+
+/// Unread conversations in each folder.
+pub fn Mailbox.unread(b: Mailbox) -> Map<i64, u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Map<i64, u64> = Map.new()
+    for i in 0..b.messages.len() {
+        let m = b.messages[i]
+        if m.seen { continue }
+        if seen.insert(m.folder_id.to_u64() * 4_294_967_296 + b.thread_of[i].to_u64()) { out.insert(m.folder_id, (out.lookup(m.folder_id) ?? 0) + 1) }
+    }
+    out
+}

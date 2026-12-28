@@ -1,0 +1,314 @@
+/// The words of an HTML message, for search, previews and copying. How it looks is WebKit's job.
+namespace bloodmail.page
+
+@derive(Eq, Show)
+pub struct Span {
+    pub text: str
+    pub bold: bool = false
+    pub italic: bool = false
+    pub mono: bool = false
+    /// An http, https or mailto address, or empty.
+    pub link: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Heading, Item, Pre, Rule }
+
+@derive(Eq, Show)
+pub struct Block {
+    pub kind: Kind = .Text
+    /// How many times this is quoted.
+    pub quote: u64 = 0
+    /// List nesting, for items.
+    pub indent: u64 = 0
+    /// "•" or "3." for items.
+    pub mark: str = ""
+    pub spans: Vec<Span> = []
+}
+
+pub struct Page {
+    pub blocks: Vec<Block> = []
+}
+
+const MAX_BLOCKS: u64 = 4000
+const MAX_OPEN: u64 = 256
+
+priv struct Open { tag: str, bold: bool = false, italic: bool = false, mono: bool = false, link: bool = false, quote: bool = false, hidden: bool = false, list: bool = false, pre: bool = false }
+
+priv struct Builder {
+    page: Page = Page {}
+    now: Block = Block {}
+    open: Vec<Open> = []
+    link: str = ""
+    /// Next number of each open list; 0 means bullets.
+    lists: Vec<u64> = []
+    /// A blank is owed before the next word.
+    gap: bool = false
+    row_open: bool = false
+}
+
+priv fn Builder.on(b: Builder, f: Open -> bool) -> bool { b.open.any({ o => f(o) }) }
+
+priv fn Builder.cut(mut b: Builder) {
+    let done = std.mem.replace(mut b.now, Block {})
+    b.gap = false
+    b.row_open = false
+    if done.spans.len() > 0 && b.page.blocks.len() < MAX_BLOCKS { b.page.blocks.push(move done) }
+}
+
+priv fn Builder.push(mut b: Builder, text: str) {
+    if text.is_empty() { return }
+    if b.now.spans.len() == 0 {
+        let q: u64 = 0
+        for o in b.open { if o.quote { q += 1 } }
+        b.now.quote = q
+        if b.now.kind == .Text && b.on({ o => o.tag.len() == 2 && o.tag.starts_with("h") && o.tag != "hr" }) { b.now.kind = .Heading }
+        if b.on({ o => o.pre }) { b.now.kind = .Pre }
+    }
+    let s = Span { text: text.clone(), bold: b.on({ o => o.bold }), italic: b.on({ o => o.italic }), mono: b.on({ o => o.mono }), link: b.link.clone() }
+    let n = b.now.spans.len()
+    if n > 0 {
+        let last = b.now.spans[n - 1].clone()
+        if last.bold == s.bold && last.italic == s.italic && last.mono == s.mono && last.link == s.link { b.now.spans[n - 1].text.push(text); return }
+    }
+    b.now.spans.push(s)
+}
+
+/// Text from the page, with blanks collapsed the way a browser does.
+priv fn Builder.text(mut b: Builder, raw: str) {
+    if b.on({ o => o.hidden }) { return }
+    let s = html.decode_entities(raw)
+    if b.on({ o => o.pre }) {
+        let first = true
+        for line in s.replace("\r", "").split("\n") { if !first { b.cut() }; first = false; b.push(if line.is_empty() { " " } else { line }) }
+        return
+    }
+    let word = ""
+    for c in s.chars() {
+        // Zero-width and soft-hyphen padding is how senders stuff hidden preview text.
+        if c == 0x200B || c == 0x200C || c == 0x200D || c == 0xFEFF || c == 0xAD || c == 0x34F || c == 0x2007 || (c >= 0x202A && c <= 0x202E) { continue }
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0xA0 {
+            if !word.is_empty() { b.word(word); word = "" }
+            b.gap = true
+        } else { word.push_scalar(c) }
+    }
+    if !word.is_empty() { b.word(word) }
+}
+
+priv fn Builder.word(mut b: Builder, w: str) {
+    let lead = b.gap && b.now.spans.len() > 0
+    b.gap = false
+    b.push(if lead { " $w" } else { w })
+}
+
+priv fn is_block(tag: str) -> bool {
+    match tag {
+        "p" | "div" | "table" | "tr" | "ul" | "ol" | "li" | "blockquote" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "center"
+        | "section" | "article" | "header" | "footer" | "main" | "nav" | "form" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "address" => true
+        _ => false
+    }
+}
+
+priv fn is_void(tag: str) -> bool { match tag { "br" | "img" | "hr" | "meta" | "link" | "input" | "col" | "base" | "wbr" | "area" | "source" => true, _ => false } }
+
+/// Only addresses that open in a browser or mail app may be followed.
+pub fn safe_link(raw: str) -> str { plain_link(html.decode_entities(raw)) }
+
+/// The same for an address that is already plain text. Decoding twice would turn `&reg=1` into `®=1`.
+pub fn plain_link(raw: str) -> str {
+    let s = raw.trim()
+    let low = std.text.ascii_lower_str(s)
+    for i in 0..s.len() { if s.byte(i) <= 32 || s.byte(i) == 127 { return "" } }
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") { s } else { "" }
+}
+
+priv fn Builder.start(mut b: Builder, tag: str, attrs: Vec<Span>, closed: bool) {
+    let attr = ""
+    let style = ""
+    let href = ""
+    for a in attrs {
+        if a.link == "style" { style = std.text.ascii_lower_str(a.text).replace(" ", "") }
+        if a.link == "href" { href = a.text.clone() }
+        if a.link == "hidden" { attr = "hidden" }
+        if a.link == "start" && tag == "ol" { attr = a.text.clone() }
+    }
+    if is_block(tag) { b.cut() }
+    let hidden = attr == "hidden" || style.contains("display:none") || style.contains("visibility:hidden") || style.contains("mso-hide:all")
+        || style.contains("max-height:0")
+        || (match tag { "head" | "title" | "style" | "script" | "noscript" | "template" | "svg" | "select" | "object" => true, _ => false })
+    let live = !hidden && !b.on({ o => o.hidden })
+    if tag == "br" { if live { let q = b.now.clone(); b.cut(); b.now.indent = q.indent; if q.kind == .Item { b.now.kind = .Text } }; return }
+    if tag == "hr" { if live { b.page.blocks.push(Block { kind: .Rule }) }; return }
+    if tag == "img" { return }
+    if (tag == "td" || tag == "th") && live {
+        // Short cells of one row share a line; anything bigger breaks its own.
+        if b.now.spans.len() > 0 { if b.row_open { b.push("   "); b.gap = false } else { b.cut() } }
+        b.row_open = true
+    }
+    if live && (tag == "ul" || tag == "ol") { b.lists.push(if tag == "ol" { std.text.parse_u64(attr) ?? 1 } else { 0 }) }
+    if live && tag == "li" {
+        let n = b.lists.len()
+        b.now.kind = .Item
+        b.now.indent = n
+        b.now.mark = if n > 0 && b.lists[n - 1] > 0 { let k = b.lists[n - 1]; b.lists[n - 1] = k + 1; "$k." } else { "•" }
+    }
+    if closed || is_void(tag) || b.open.len() >= MAX_OPEN { return }
+    let link = tag == "a" && live
+    if link { b.link = safe_link(href) }
+    b.open.push(Open {
+        tag: tag.clone()
+        bold: tag == "b" || tag == "strong" || tag == "th" || style.contains("font-weight:bold") || style.contains("font-weight:700") || style.contains("font-weight:600")
+        italic: tag == "i" || tag == "em"
+        mono: tag == "code" || tag == "tt" || tag == "pre" || tag == "kbd"
+        link
+        quote: tag == "blockquote"
+        hidden
+        list: live && (tag == "ul" || tag == "ol")
+        pre: tag == "pre"
+    })
+}
+
+priv fn Builder.finish(mut b: Builder, tag: str) {
+    if is_block(tag) { b.cut() }
+    let at = b.open.len()
+    while at > 0 && b.open[at - 1].tag != tag { at -= 1 }
+    // A stray closing tag closes nothing.
+    if at == 0 { return }
+    while b.open.len() >= at {
+        let i = b.open.len() - 1
+        if b.open[i].link { b.link = "" }
+        if b.open[i].list { let _ = try b.lists.pop() }
+        b.open.truncate(i)
+    }
+}
+
+/// The attributes of a tag, each as a Span with its name in `link` and its value in `text`.
+priv fn attributes(s: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < s.len() && out.len() < 64 {
+        while i < s.len() && (s.byte(i) <= ' ' || s.byte(i) == '/') { i += 1 }
+        let from = i
+        while i < s.len() && s.byte(i) > ' ' && s.byte(i) != '=' && s.byte(i) != '/' { i += 1 }
+        if i == from { i += 1; continue }
+        let name = std.text.ascii_lower_str(s[from..i].clone())
+        while i < s.len() && s.byte(i) <= ' ' { i += 1 }
+        let value = ""
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            while i < s.len() && s.byte(i) <= ' ' { i += 1 }
+            if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                let q = s.byte(i)
+                let v = i + 1
+                i = v
+                while i < s.len() && s.byte(i) != q { i += 1 }
+                value = s[v..i].clone()
+                i += 1
+            } else {
+                let v = i
+                while i < s.len() && s.byte(i) > ' ' { i += 1 }
+                value = s[v..i].clone()
+            }
+        }
+        out.push(Span { text: value, link: name })
+    }
+    out
+}
+
+/// Where the tag opened at `at` ends, skipping `>` inside quotes.
+priv fn tag_end(s: str, at: u64) -> u64 {
+    let i = at
+    let quote: u8 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } } else if (c == '"' || c == '\'') && i > at && s.byte(i - 1) == '=' { quote = c } else if c == '>' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+pub fn parse(s: str) -> Page {
+    let b = Builder {}
+    let i: u64 = 0
+    while i < s.len() {
+        let lt = s.find_from("<", i) ?? s.len()
+        if lt > i { b.text(s[i..lt].clone()) }
+        if lt + 1 >= s.len() { break }
+        let c = s.byte(lt + 1)
+        if s.matches_at(lt, "<!--") { i = (s.find_from("-->", lt + 4) ?? s.len()) + 3; continue }
+        let closing = c == '/'
+        let from = if closing { lt + 2 } else { lt + 1 }
+        let head: u8 = if from < s.len() { std.text.ascii_lower(s.byte(from)) } else { 0 }
+        if head < 'a' || head > 'z' {
+            // `<!doctype>` and `<?xml?>` vanish; a lone `<` is text.
+            if c == '!' || c == '?' || closing { i = tag_end(s, lt) + 1 } else { b.text("<"); i = lt + 1 }
+            continue
+        }
+        let end = tag_end(s, lt)
+        let e = from
+        while e < end && s.byte(e) > ' ' && s.byte(e) != '/' { e += 1 }
+        let tag = std.text.ascii_lower_str(s[from..e].clone())
+        i = end + 1
+        if closing { b.finish(tag); continue }
+        b.start(tag, attributes(s[e..end]), end > 0 && s.byte(end - 1) == '/' && is_void(tag))
+        // The insides of these are not markup, so jump to their end tag.
+        if tag == "style" || tag == "script" || tag == "title" {
+            let k = i
+            while k < s.len() {
+                let close = s.find_from("</", k) ?? s.len()
+                if close + 2 + tag.len() <= s.len() && std.text.eq_ignore_ascii_case(s[close + 2..s.floor_char_boundary(close + 2 + tag.len())].clone(), tag) { k = close; break }
+                k = if close < s.len() { close + 2 } else { close }
+            }
+            i = k
+        }
+    }
+    b.cut()
+    let Builder { page, .. } = move b
+    move page
+}
+
+/// Plain text as blocks: `>` depth becomes quoting and addresses become links.
+pub fn from_text(s: str) -> Page {
+    let page = Page {}
+    for line in s.replace("\r", "").split("\n") {
+        if page.blocks.len() >= MAX_BLOCKS { break }
+        let q: u64 = 0
+        let k: u64 = 0
+        while k < line.len() && line.byte(k) == '>' && q < 12 { q += 1; k += 1; if k < line.len() && line.byte(k) == ' ' { k += 1 } }
+        let b = Block { quote: q }
+        let plain = ""
+        let first = true
+        for w in line[k..].clone().split(" ") {
+            let sep = if first { "" } else { " " }
+            first = false
+            let bare = w.trim_matches("<>()[],.;\"'")
+            let link = if w.contains("://") { safe_link(bare) } else { "" }
+            if link.is_empty() { plain.push(sep); plain.push(w) } else {
+                plain.push(sep)
+                if !plain.is_empty() { b.spans.push(Span { text: plain }) }
+                b.spans.push(Span { text: w.clone(), link })
+                plain = ""
+            }
+        }
+        if !plain.is_empty() { b.spans.push(Span { text: plain }) }
+        page.blocks.push(move b)
+    }
+    move page
+}
+
+/// Just the words, for search and previews.
+pub fn words(p: Page) -> str { lines(p, false) }
+
+/// A message as plain-text mail: like `words`, but lists keep their marks and empty lines stay.
+pub fn plain(html: str) -> str { lines(parse(html.replace("<div><br></div>", "<hr>")), true) }
+
+priv fn lines(p: Page, marks: bool) -> str {
+    let out = ""
+    for b in p.blocks {
+        for _i in 0..b.quote { out.push("> ") }
+        if marks && !b.mark.is_empty() { out.push("${b.mark} ") }
+        for s in b.spans { out.push(s.text) }
+        out.push("\n")
+    }
+    out
+}
