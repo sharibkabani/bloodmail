@@ -107,6 +107,12 @@ pub struct Setup {
     pub error: str = ""
 }
 
+/// Which of the two themes to use. `Auto` follows the Mac.
+@derive(Copy, Eq, Show)
+pub enum Look { Auto, Light, Dark }
+
+pub fn Look.name(k: Look) -> str { match k { .Auto => "auto", .Light => "light", .Dark => "dark" } }
+
 /// What the palette is choosing.
 @derive(Copy, Eq, Show)
 pub enum Menu { Commands, Snooze, Later, Move, Sort, NewLabel(i64), RenameLabel(i64), RemoveLabel(i64), Settings, Empty(i64) }
@@ -189,7 +195,7 @@ pub enum Msg {
     ReadIn(Place)
     /// Delete everything in this folder for good.
     EmptyOut(i64)
-    OnMac { login: bool, links: bool, notify: bool }, SetMac(str), Failed(str)
+    OnMac { login: bool, links: bool, notify: bool, night: bool }, SetMac(str), Failed(str)
     CopyText
     Compose, Reply(bool), Forward
     Field { slot: Slot, change: ui.FieldChange }
@@ -204,7 +210,7 @@ pub enum Msg {
     ShowCc, Send, Close, Discard, Attach
     Detach(i64)
     Sender
-    Search, Command, Help, Theme, Menu, Calm, NotifySettings
+    Search, Command, Help, Theme(Look), Menu, Calm, NotifySettings
     Steer(i64), Run
     Choose(Menu)
     Snooze(i64), SendAt(i64), SortAs(i64)
@@ -273,6 +279,7 @@ pub struct State {
     pub toast: Option<Toast> = .None
     pub menu: bool = false
     pub dark: bool = true
+    pub look: Look = .Dark
     pub w: f32 = 1180.0
     pub h: f32 = 760.0
     /// Windows open unfocused and only report a change, so this must start false.
@@ -352,7 +359,6 @@ pub const SIDE_W: f32 = 212.0
 pub const LIST_W: f32 = 388.0
 const SIDE_MIN: f32 = 160.0
 const SIDE_MAX: f32 = 340.0
-/// The narrowest list that still fits its tabs.
 const LIST_MIN: f32 = 330.0
 const READER_MIN: f32 = 340.0
 /// Half the width of the strip that takes hold of a divider.
@@ -361,11 +367,16 @@ pub const GRIP: f32 = 4.0
 /// The two dividers.
 @derive(Copy, Eq, Show)
 pub enum Split { Side, List }
-/// Where each inbox tab starts, in points from the list's edge; the first lines up with the names
-/// below it. Fixed, so a drop can be aimed without measuring text.
-pub const TAB_EDGES: [f32; 7] = [22.0, 87.0, 157.0, 242.0, 299.0, 366.0, 388.0]
-/// The tabs from left to right, as `sort.Kind` numbers. The last shows everything.
-pub const TABS: [i64; 6] = [0, 1, 2, 4, 3, -1]
+/// The tabs from left to right, as `sort.Kind` numbers. The first shows everything.
+pub const TABS: [i64; 6] = [-1, 0, 1, 2, 4, 3]
+/// How wide each tab's name is. Fixed, so a drop can be aimed without measuring text.
+const TAB_NAMES: [f32; 6] = [15.0, 45.0, 52.0, 67.0, 35.0, 49.0]
+pub const TAB_ICON: f32 = 18.0
+/// The space between tabs, and the narrowest list where all six names have it.
+const TAB_GAP: f32 = 28.0
+pub const NAMES_W: f32 = 441.0
+/// The first tab lines up with the names below it.
+pub const TAB_X: f32 = 22.0
 pub const SIDE_Y: f32 = 52.0
 
 
@@ -398,10 +409,14 @@ pub fn State.typing(s: State) -> bool { s.compose is .Some(_) || !(s.sheet is .N
 pub fn State.side(s: State) -> f32 { std.num.clamp(s.side_w, SIDE_MIN, std.num.max(std.num.min(SIDE_MAX, s.w - LIST_MIN - READER_MIN), SIDE_MIN)) }
 pub fn State.list_w(s: State) -> f32 { if s.narrow() { s.w } else { std.num.clamp(s.mid_w, LIST_MIN, std.num.max(s.w - s.side() - READER_MIN, LIST_MIN)) } }
 
-/// Where tab `i` starts. A list narrower than usual draws them closer together.
+/// Whether tab `i` shows its name. Where they would not all fit with room to breathe, only the chosen one does.
+pub fn State.tab_named(s: State, i: u64) -> bool { s.list_w() >= NAMES_W || TABS[i] == s.tab }
+
+/// Where tab `i` starts, in points from the list's edge, with even space between them.
 pub fn State.tab_edge(s: State, i: u64) -> f32 {
-    let tight = std.num.min((s.list_w() - TAB_EDGES[0]) / (LIST_W - TAB_EDGES[0]), 1.0)
-    TAB_EDGES[0] + (TAB_EDGES[i] - TAB_EDGES[0]) * tight
+    let (all, before) = (0.0f32, 0.0f32)
+    for t in 0..6u64 { let w = if s.tab_named(t) { TAB_NAMES[t] } else { TAB_ICON }; if t < i { before += w }; all += w }
+    TAB_X + before + std.num.clamp((s.list_w() - TAB_X - 16.0 - all) / 5.0, 8.0, TAB_GAP) * i.to_f32()
 }
 
 /// The divider being dragged, or else the one under the pointer.
@@ -453,11 +468,11 @@ priv fn State.spot_at(s: State, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
-/// The inbox tab under a window point. The last tab is "All", which sorts nothing.
+/// The inbox tab under a window point. The first tab is "All", which sorts nothing.
 priv fn State.tab_at(s: State, x: f32, y: f32) -> Option<i64> {
     if !s.tabbed() || s.narrow() || y < HEAD_H || y >= HEAD_H + TABS_H || x < s.side() || x >= s.side() + s.list_w() { return .None }
     let part = x - s.side()
-    for i in 0..5u64 { if part >= s.tab_edge(i) && part < s.tab_edge(i + 1) { return .Some(TABS[i]) } }
+    for i in 1..6u64 { if part >= s.tab_edge(i) && part < s.tab_edge(i + 1) { return .Some(TABS[i]) } }
     .None
 }
 
@@ -468,12 +483,12 @@ pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } 
     s.accounts = bloodmail.store.accounts()?
     s.folders = bloodmail.store.folders()?
     s.fill_mail()?
-    s.dark = bloodmail.store.setting("theme")? != "light"
+    s.look = match bloodmail.store.setting("theme")? { "auto" => .Auto, "light" => .Light, _ => .Dark }
+    s.dark = s.look != .Light
     s.ask = bloodmail.store.setting("pictures")? == "ask"
     s.zoom = std.text.parse_i64(bloodmail.store.setting("zoom")?) ?? 100
     s.side_w = (std.text.parse_u64(bloodmail.store.setting("side")?) ?? SIDE_W.to_u64()).to_f32()
     s.mid_w = (std.text.parse_u64(bloodmail.store.setting("list")?) ?? LIST_W.to_u64()).to_f32()
-    s.tab = std.text.parse_i64(bloodmail.store.setting("inbox")?) ?? 0
     s.stale = true
     s.settle()?
     if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}) }
@@ -1148,7 +1163,7 @@ priv fn State.choices(s: State, menu: Menu) -> Vec<Command> {
             let account = match s.current() { .Some(r) => r.account, .None => 0 }
             for f in s.folders { if f.account_id == account && f.role != "drafts" && f.role != "sent" { out.push(Command { name: f.name.clone(), hint: "", msg: .Do(.Move(f.id)) }) } }
         }
-        .Sort => for k in 0..5u64 { out.push(Command { name: bloodmail.sort.Kind.from_number(TABS[k]).label(), hint: "", msg: .SortAs(TABS[k]) }) }
+        .Sort => for k in 1..6u64 { out.push(Command { name: bloodmail.sort.Kind.from_number(TABS[k]).label(), hint: "", msg: .SortAs(TABS[k]) }) }
         .NewLabel(account) => if s.typed().is_empty() {} else { out.push(Command { name: "Create “${s.typed()}”", hint: "↵", msg: .MakeLabel { account, name: s.typed() } }) }
         .RenameLabel(folder) => if s.typed().is_empty() {} else { out.push(Command { name: "Rename to “${s.typed()}”", hint: "↵", msg: .NameLabel { folder, name: s.typed() } }) }
         .Settings => {
@@ -1157,7 +1172,7 @@ priv fn State.choices(s: State, menu: Menu) -> Vec<Command> {
                 out.push(Command { name: "Open at login", hint: if s.at_login { "On" } else { "Off" }, msg: .SetMac("login") })
                 out.push(Command { name: "Make Bloodmail your mail app", hint: if s.mail_links { "Done" } else { "" }, msg: .SetMac("links") })
             }
-            out.push(Command { name: "Dark theme", hint: if s.dark { "On" } else { "Off" }, msg: .Theme })
+            for x in [("Match the Mac's light or dark", Look.Auto), ("Light theme", Look.Light), ("Dark theme", Look.Dark)] { out.push(Command { name: x.0.clone(), hint: if s.look == x.1 { "On" } else { "" }, msg: .Theme(x.1) }) }
             out.push(Command { name: "Animation", hint: if s.calm { "Off" } else { "On" }, msg: .Calm })
             out.push(Command { name: "Ask before showing pictures", hint: if s.ask { "On" } else { "Off" }, msg: .AskPictures })
             for a in s.accounts { out.push(Command { name: if s.accounts.len() > 1 { "Signature for ${a.email}" } else { "Signature" }, hint: "", msg: .Signature(a.id) }) }
@@ -1385,7 +1400,8 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             s.effects.push(.Tell { account: f.account_id, cmd: .Kick })
             s.say("Emptied ${bin_name(f)}")
         }
-        .OnMac { login, links, notify } => {
+        .OnMac { login, links, notify, night } => {
+            if s.look == .Auto && s.dark != night { s.dark = night; s.turned = true }
             s.at_login = login
             s.mail_links = links
             s.notify = notify
@@ -1462,7 +1478,15 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Search => { s.sheet = .None; s.searching = true; s.reading = false; cmds.focus(search_field()) }
         .Command => { s.menu = false; if s.sheet is .Palette(_) { s.sheet = .None } else { s.sheet = .Palette(Palette {}); cmds.focus(palette_field()) } }
         .Help => s.sheet = if s.sheet is .Help { .None } else { .Help }
-        .Theme => { s.dark = !s.dark; s.sheet = .None; s.turned = true; bloodmail.store.set("theme", if s.dark { "dark" } else { "light" })? }
+        .Theme(x) => {
+            s.look = x
+            if x != .Auto { s.dark = x == .Dark }
+            if s.sheet is .Palette(_) { s.sheet = .None }
+            s.turned = true
+            bloodmail.store.set("theme", x.name())?
+            // The Mac marks the choice in its menu, and answers with what it looks like itself.
+            s.effects.push(.SetMac("look ${x.name()}"))
+        }
         .Menu => s.menu = !s.menu
         .NotifySettings => { s.sheet = .None; s.effects.push(.NotifySettings) }
         .Calm => { s.calm = !s.calm; s.sheet = .None; bloodmail.store.set("motion", if s.calm { "calm" } else { "full" })? }
@@ -1470,7 +1494,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Run => if s.sheet is .Palette(p) { s.run(p.pick, mut cmds) }
         .RunAt(i) => s.run(i, mut cmds)
         .Choose(m) => {
-            let ready = match m { .Later => s.compose is .Some(_), .Snooze | .Move | .Sort => s.current() is .Some(_), _ => true }
+            let ready = match m { .Later => s.compose is .Some(_), .Snooze | .Move | .Sort => s.current() is .Some(_), _ => !(s.sheet is .Setup(_)) }
             if !ready { return }
             // Renaming starts from the name it has.
             let query = match m { .RenameLabel(id) => field((s.folders.find({ f => f.id == id }) ?? return).name), _ => ui.TextField {} }
@@ -1489,7 +1513,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             s.stale = true
             s.say("Mail from $from goes to ${bloodmail.sort.Kind.from_number(k).label()}")
         }
-        .Tab(k) => if s.tabbed() { s.tab = k; bloodmail.store.set("inbox", "${s.tab}")?; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
+        .Tab(k) => if s.tabbed() { s.tab = k; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
         .Leave => s.leave_list()?
         .Mark => if s.current() is .Some(r) && r.draft == 0 { if s.picked.contains(r.index) { let _ = s.picked.remove(r.index) } else { let _ = s.picked.insert(r.index) } }
         .Stretch(d) => if s.current() is .Some(r) && r.draft == 0 {

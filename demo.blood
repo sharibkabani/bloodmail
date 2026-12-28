@@ -59,7 +59,7 @@ fn run(dir: str) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db, u
     seed()?
     let shots: Vec<Shot> = [
         Shot { name: "inbox", w: 1180.0, h: 760.0, msgs: [] }
-        Shot { name: "light", w: 1180.0, h: 760.0, msgs: [.Theme, .Move(1)] }
+        Shot { name: "light", w: 1180.0, h: 760.0, msgs: [.Theme(.Light), .Move(1)] }
         Shot { name: "compose", w: 1180.0, h: 760.0, msgs: [.Move(1), .Reply(false), .ShowCc] }
         Shot { name: "palette", w: 1180.0, h: 760.0, msgs: [.Command] }
         Shot { name: "help", w: 1180.0, h: 760.0, msgs: [.Help] }

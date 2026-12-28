@@ -219,6 +219,63 @@ test "a conversation dragged to a place in the sidebar goes there, and dropped o
     }
 }
 
+test "tabs keep room between them at any width, and a drop lands on the one it is over" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        assert s.tab == 0 && bloodmail.app.TABS[0] == -1
+        for width in [330.0f32, 353.0, 440.0, bloodmail.app.NAMES_W, 520.0] {
+            s.mid_w = width
+            for tab in bloodmail.app.TABS {
+                s.tab = tab
+                assert s.tab_named(1) == (width >= bloodmail.app.NAMES_W || tab == 0)
+                for i in 0..6u64 { assert s.tab_edge(i + 1) - s.tab_edge(i) >= bloodmail.app.TAB_ICON + 20.0 }
+                // The last one ends inside the list.
+                assert s.tab_edge(5) + (if s.tab_named(5) { 49.0 } else { bloodmail.app.TAB_ICON }) <= width - 8.0
+            }
+        }
+        s.mid_w = 353.0
+        s.tab = 0
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let x = bloodmail.app.SIDE_W + s.tab_edge(3) + 9.0
+        at(mut s, mut w, mut sh, (400.0, bloodmail.app.HEAD_H + bloodmail.app.TABS_H + 20.0), (x, bloodmail.app.HEAD_H + 15.0))
+        assert s.drag is .Some(d) && d.tab == .Some(2)
+        send(mut s, mut w, mut sh, .Up { x: 900.0, y: 700.0 })
+        // Every start is on Primary, wherever you left it.
+        s.update(.Tab(-1), mut ui.Cmds.new<bloodmail.app.Msg>())
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert s.tab == -1 && again.tab == 0
+    }
+}
+
+test "the theme is light, dark, or whatever the Mac is, and is kept" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        assert s.dark && s.look == .Dark
+        // The Mac turning light means nothing until you ask to match it.
+        s.update(bloodmail.reader.told("mac 0010") ?? fail std.NotFound {}, mut c)
+        assert s.dark
+        s.update(bloodmail.reader.told("dock auto") ?? fail std.NotFound {}, mut c)
+        s.update(bloodmail.reader.told("mac 0010") ?? fail std.NotFound {}, mut c)
+        assert !s.dark
+        s.update(bloodmail.reader.told("mac 0011") ?? fail std.NotFound {}, mut c)
+        assert s.dark
+        s.update(bloodmail.reader.told("dock light") ?? fail std.NotFound {}, mut c)
+        assert !s.dark && s.effects.any({ e => e is .SetMac(x) && x == "look light" })
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.look == .Light && !again.dark
+        // The menu bar is there while you sign in, and must not close that.
+        s.update(.AddAccount, mut c)
+        s.update(.Theme(.Dark), mut c)
+        s.update(.Choose(.Settings), mut c)
+        assert s.dark && s.sheet is .Setup(_)
+    }
+}
+
 test "dropping on a tab teaches where that sender belongs" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
@@ -230,9 +287,9 @@ test "dropping on a tab teaches where that sender belongs" {
         assert s.drag is .Some(d) && d.tab == .Some(2)
         send(mut s, mut w, mut sh, .Up { x: tab.0, y: tab.1 })
         assert s.tab == 0 && s.len() == 0 && s.waiting == 0
-        press(mut s, mut w, mut sh, "3", ui.Mods {})
+        press(mut s, mut w, mut sh, "4", ui.Mods {})
         assert s.tab == 2 && s.len() == 2
-        press(mut s, mut w, mut sh, "6", ui.Mods {})
+        press(mut s, mut w, mut sh, "1", ui.Mods {})
         assert s.tab == -1 && s.len() == 2
         // It holds for mail that has not arrived yet.
         let inbox = bloodmail.store.role_folder(1, "inbox")?
@@ -454,7 +511,8 @@ test "the list scrolls under the wheel, from any row" {
         send(mut s, mut w, mut sh, .Wheel { x: 400.0, y: 400.0, dy: 270.0 })
         assert s.shown_from > 0
         // What scrolled away under the header does not catch clicks meant for it.
-        click(mut s, mut w, mut sh, "All")?
+        let all = (bloodmail.app.SIDE_W + s.tab_edge(0) + 9.0, bloodmail.app.HEAD_H + 15.0)
+        for i in [ui.Input.Move { x: all.0, y: all.1 }, ui.Input.Down { x: all.0, y: all.1 }, ui.Input.Up { x: all.0, y: all.1 }] { send(mut s, mut w, mut sh, i) }
         assert s.tab == -1
         send(mut s, mut w, mut sh, .Wheel { x: 400.0, y: 400.0, dy: 99_999.0 })
         assert s.shown[s.shown.len() - 1].subject == "Letter 1"
@@ -658,10 +716,10 @@ test "being told notifications are off happens once" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
         let c = ui.Cmds.new<bloodmail.app.Msg>()
-        s.update(bloodmail.reader.told("mac 010") ?? fail std.NotFound {}, mut c)
+        s.update(bloodmail.reader.told("mac 0101") ?? fail std.NotFound {}, mut c)
         assert s.mail_links && !s.at_login && !s.notify && s.toast is .Some(_)
         s.toast = .None
-        s.update(bloodmail.reader.told("mac 010") ?? fail std.NotFound {}, mut c)
+        s.update(bloodmail.reader.told("mac 0101") ?? fail std.NotFound {}, mut c)
         assert s.toast is .None
         s.update(.Choose(.Settings), mut c)
         assert s.commands().any({ x => x.name == "Notifications" && x.hint == "Off" })

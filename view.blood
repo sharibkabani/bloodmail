@@ -222,7 +222,10 @@ priv fn places(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink
     }
     v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.SideScroll(dy)), _ => .Pass } }
     let foot = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
-    v.row("side-foot", ui.Box { h: .Fixed(36.0), align: .Center, style: foot }) { mut v => health(s, mut v, k) }
+    v.row("side-foot", ui.Box { h: .Fixed(36.0), align: .Center, style: foot }) { mut v =>
+        icon_button(mut v, k, "settings", "gearshape", "Settings", .Choose(.Settings), false)
+        health(s, mut v, k)
+    }
 }
 
 priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
@@ -279,17 +282,20 @@ priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.Vi
 /// Apple has a better picture for a few of these; elsewhere the common set stands in.
 priv fn glyph(name: str) -> str { if apple() && name == "square.and.arrow.up" { "archivebox" } else if apple() && name == "exclamationmark.triangle" { "xmark.bin" } else { name.clone() } }
 
-/// One quiet line about syncing. It speaks up only when something needs you.
+/// Whether any account is fetching mail right now.
+priv fn busy(s: bloodmail.app.State) -> bool { s.health.any({ h => h.state is .Connecting || h.state is .Syncing }) }
+
+/// Says when mail cannot come in. Otherwise there is nothing to say.
 priv fn health(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
-    let (text, bad, id) = ("Up to date", false, 0i64)
+    let (text, bad, id) = ("", false, 0i64)
     for h in s.health {
         match h.state {
             .SignIn => { text = "Sign in again"; bad = true; id = h.account; break }
             .Offline => { text = "Offline" ; bad = false }
-            .Connecting | .Syncing => if text != "Offline" { text = "Syncing" }
-            .Idle => {}
+            _ => {}
         }
     }
+    if text.is_empty() { return }
     let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, hover_bg: if bad { .Some(k.hover) } else { .None } })
     v.row("health", ui.Box { h: .Fixed(26.0), align: .Center, gap: 7.0, style: st }) { mut v =>
         if bad { v.on_click(.SignInAgain(id)) }
@@ -329,9 +335,11 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
         v.row("head", ui.Box { h: .Fixed(bloodmail.app.HEAD_H), align: .Center, gap: 2.0, style: head }) { mut v =>
             if s.narrow() { icon_button(mut v, k, "menu", "sidebar.left", "Folders", .Menu, false) }
             let t = v.style(type_style(k.text, 14.0, ui.FACE_SEMIBOLD))
-            v.text("title", fit(mut v, title_of(s), font(14.0, ui.FACE_SEMIBOLD), w - 120.0), t)
+            v.text("title", fit(mut v, title_of(s), font(14.0, ui.FACE_SEMIBOLD), w - 150.0), t)
             v.describe_heading()
             v.space()
+            // Red while mail is coming in.
+            icon_button(mut v, k, "refresh", "arrow.clockwise", "Check for new mail", .Refresh, busy(s))
             icon_button(mut v, k, "find", "magnifyingglass", "Search", .Search, s.searching)
             icon_button(mut v, k, "new", "square.and.pencil", "Compose", .Compose, false)
         }
@@ -345,11 +353,13 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
     if !s.narrow() { let line = v.style(ui.Style { bg: .Some(k.line) }); v.rect("list-line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line }) }
 }
 
+const TAB_ICONS: [str; 6] = ["tray.2", "person", "briefcase", "tag", "bubble.left.and.bubble.right", "bell"]
+
 /// The inbox by kind.
 priv fn tabs(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
     let line = v.style(ui.Style { border_w: 0.0 })
     v.row("tabs", ui.Box { h: .Fixed(bloodmail.app.TABS_H), style: line }) { mut v =>
-        v.spacer("in", .Fixed(bloodmail.app.TAB_EDGES[0]), .Fill)
+        v.spacer("in", .Fixed(bloodmail.app.TAB_X), .Fill)
         for i in 0..6u64 {
             let each = s.tab_edge(i + 1) - s.tab_edge(i)
             let kind = bloodmail.app.TABS[i]
@@ -358,11 +368,26 @@ priv fn tabs(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
             let name = if kind < 0 { "All" } else { bloodmail.sort.Kind.from_number(kind).label() }
             let st = v.style(ui.Style { bg: if aimed { .Some(k.blood) } else { .None }, radius: if aimed { 6.0 } else { 0.0 } })
             v.col_ix(i, ui.Box { w: .Fixed(each), h: .Fill, style: st }) { mut v =>
-                v.on_click(.Tab(kind))
-                v.row("l", ui.Box { w: .Hug, h: .Fixed(bloodmail.app.TABS_H - 2.0), align: .Center, gap: 3.0 }) { mut v =>
-                    let t = v.style(ui.Style { hover_color: .Some(k.text), inherit_hover: true, ..type_style(if aimed { k.white } else if on { k.text } else { k.faint }, 12.0, ui.FACE_MEDIUM) })
-                    v.text("t", name, t)
-                    if kind >= 0 && s.tab_unread[kind.to_u64()] > 0 { let dot = v.style(ui.Style { bg: .Some(if aimed { k.white } else { k.vein }), radius: 2.0 }); v.rect("u", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: dot }) }
+                let c = if aimed { k.white } else if on { k.text } else { k.faint }
+                let news = kind >= 0 && s.tab_unread[kind.to_u64()] > 0
+                let dot = v.style(ui.Style { bg: .Some(if aimed { k.white } else { k.vein }), radius: 2.0 })
+                if s.tab_named(i) {
+                    v.row("l", ui.Box { h: .Fixed(bloodmail.app.TABS_H - 2.0), align: .Center, gap: 3.0 }) { mut v =>
+                        v.on_click(.Tab(kind))
+                        let t = v.style(ui.Style { hover_color: .Some(k.text), inherit_hover: true, ..type_style(c, 12.0, ui.FACE_MEDIUM) })
+                        v.text("t", name, t)
+                        if news { v.rect("u", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: dot }) }
+                    }
+                } else {
+                    v.stack("o", ui.Box { h: .Fixed(bloodmail.app.TABS_H - 2.0) }) { mut v =>
+                        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() })
+                        v.button_box("b", name, .Fill, .Fill, st, .Tab(kind))
+                        v.row("i", ui.Box { h: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                            v.decorative()
+                            v.system_symbol("s", TAB_ICONS[i], bloodmail.app.TAB_ICON, 12.5, 5, .Color { color: c })
+                            if news { v.rect("u", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: dot }) }
+                        }
+                    }
                 }
                 // One underline moves between the tabs instead of five switching on and off.
                 if on { let u = v.style(ui.Style { bg: .Some(k.vein), radius: 1.0, transition: slide() }); v.rect("bar", ui.Box { w: .Fixed(v.measure_text(name, font(12.0, ui.FACE_MEDIUM))), h: .Fixed(2.0), style: u }); v.shared("tab-bar") }

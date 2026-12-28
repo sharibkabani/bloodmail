@@ -67,10 +67,11 @@ pub fn told(line: str) -> Option<bloodmail.app.Msg> {
         "close" => .Some(.Park), "back" => .Some(.ToSubject), "here" => .Some(.InBody), "palette" => .Some(.Command)
         "file" => .Some(.Dropped(rest))
         "failed" => .Some(.Failed(rest))
-        "mac" => if rest.len() == 3 { .Some(.OnMac { login: rest.byte(0) == '1', links: rest.byte(1) == '1', notify: rest.byte(2) == '1' }) } else { .None }
+        "mac" => if rest.len() == 4 { .Some(.OnMac { login: rest.byte(0) == '1', links: rest.byte(1) == '1', notify: rest.byte(2) == '1', night: rest.byte(3) == '1' }) } else { .None }
         "dock" => match rest {
             "compose" => .Some(.Compose), "search" => .Some(.Search), "check" => .Some(.Refresh), "account" => .Some(.AddAccount)
             "inbox" => .Some(.Go(.Role("inbox"))), "starred" => .Some(.Go(.Starred)), "drafts" => .Some(.Go(.Drafts))
+            "settings" => .Some(.Choose(.Settings)), "auto" => .Some(.Theme(.Auto)), "light" => .Some(.Theme(.Light)), "dark" => .Some(.Theme(.Dark))
             _ => .None
         }
         _ => .None

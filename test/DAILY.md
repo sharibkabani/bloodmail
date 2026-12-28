@@ -40,5 +40,6 @@ Automatic checks first: `blood test *_tests.blood`, `blood run bloodmail.live.ma
 22. New mail while the app is behind another window: a notification within
     3 seconds, with who, the subject and the first line. Click it: that message opens. The same with
     the window hidden, and for mail you send to yourself.
-23. Command-comma: every setting shows its state and changes it.
+23. Command-comma: every setting shows its state and changes it. Bloodmail > Appearance in the menu
+    bar: Light, Dark, and Match System while the Mac changes.
 24. Turn the network off and on. The app says so, then catches up without help.

@@ -92,6 +92,9 @@ static NSString *g_waiting;
 @interface BloodmailHelper : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, QLPreviewPanelDataSource>
 @property NSURL *look;
 @end
+static NSString *g_look = @"dark"; // auto, light or dark
+static BOOL night(void) { return [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua]; }
+
 @implementation BloodmailHelper
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)m {
     if (!m.frameInfo.isMainFrame || ![m.body isKindOfClass:NSString.class]) return;
@@ -129,6 +132,28 @@ static NSString *g_waiting;
     tell([@"dock " stringByAppendingString:i.representedObject]);
 }
 
+// ---- the menu bar
+
+- (void)observeValueForKeyPath:(NSString *)p ofObject:(id)o change:(NSDictionary *)c context:(void *)x { [self report]; }
+- (void)menus:(NSNotification *)n {
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+    NSMenu *app = NSApp.mainMenu.itemArray.firstObject.submenu;
+    if (!app) return;
+    NSMenu *looks = [[NSMenu alloc] initWithTitle:@"Appearance"];
+    for (NSArray<NSString *> *l in @[@[@"Match System", @"auto"], @[@"Light", @"light"], @[@"Dark", @"dark"]]) {
+        NSMenuItem *i = [looks addItemWithTitle:l[0] action:@selector(dock:) keyEquivalent:@""];
+        i.target = self; i.representedObject = l[1]; i.tag = 1;
+    }
+    NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About Bloodmail" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(dock:) keyEquivalent:@","];
+    settings.target = self; settings.representedObject = @"settings";
+    NSMenuItem *look = [[NSMenuItem alloc] initWithTitle:@"Appearance" action:nil keyEquivalent:@""];
+    look.submenu = looks;
+    NSInteger at = 0;
+    for (NSMenuItem *i in @[about, NSMenuItem.separatorItem, settings, look, NSMenuItem.separatorItem]) [app insertItem:i atIndex:at++];
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)i { i.state = [i.representedObject isEqual:g_look] ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+
 // ---- looking at attachments
 
 - (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)p { return self.look ? 1 : 0; }
@@ -136,7 +161,7 @@ static NSString *g_waiting;
 
 // ---- what the app can know about this Mac
 
-// "mac " and three digits: opens at login, handles mail links, may notify.
+// "mac " and four digits: opens at login, handles mail links, may notify, is dark.
 - (void)report {
     if (!NSBundle.mainBundle.bundleIdentifier) return;
     BOOL login = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
@@ -145,7 +170,7 @@ static NSString *g_waiting;
     [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) {
         // Not asked yet is not a refusal.
         BOOL notify = s.authorizationStatus != UNAuthorizationStatusDenied;
-        dispatch_async(dispatch_get_main_queue(), ^{ tell([NSString stringWithFormat:@"mac %d%d%d", login, links, notify]); });
+        dispatch_async(dispatch_get_main_queue(), ^{ tell([NSString stringWithFormat:@"mac %d%d%d%d", login, links, notify, night()]); });
     }];
 }
 @end
@@ -188,14 +213,18 @@ void bloodmail_mac_start(int32_t bell) {
     static id<NSObject> watching;
     watching = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"Watching for new mail"];
     (void)watching; // Held for as long as the app runs.
+    // The toolkit has made its own menus by the time the app says it has launched.
+    [NSNotificationCenter.defaultCenter addObserver:g_helper selector:@selector(menus:) name:NSApplicationDidFinishLaunchingNotification object:nil];
     Class d = NSClassFromString(@"UiAppDelegate");
     class_addMethod(d, @selector(applicationDockMenu:), (IMP)dock_menu, "@@:@");
     class_addMethod(d, @selector(application:openURLs:), (IMP)open_urls, "v@:@@");
 }
 
-// "login" and "links" flip or claim what they name; anything else only asks for a fresh report.
+// "login" and "links" flip or claim what they name, "look x" ticks a theme in the menu; anything else only
+// asks for a fresh report.
 void bloodmail_mac_set(const uint8_t *name, uint64_t len) {
     NSString *s = text(name, len);
+    if ([s hasPrefix:@"look "]) g_look = [s substringFromIndex:5];
     if ([s isEqualToString:@"login"]) {
         SMAppService *me = SMAppService.mainAppService;
         NSError *e = nil;

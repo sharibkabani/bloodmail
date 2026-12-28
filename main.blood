@@ -33,13 +33,13 @@ priv fn read_key(raw: str) -> Option<bloodmail.sync.Key> {
     if bits.len() == 4 && bits[0] == "t" { .Some(.Token { client: bits[1].clone(), secret: bits[2].clone(), refresh: bits[3].clone() }) } else { .None }
 }
 
-/// The system's Reduce Motion switch, where it can be read cheaply.
-priv fn prefers_calm() -> bool needs { std.sys.Process } {
-    if !(std.os.target() is .MacOs) { return false }
+/// One of the Mac's own settings, before there is a window to ask through.
+priv fn mac_says(domain: str, key: str) -> str needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return "" }
     let cmd = std.sys.command("/usr/bin/defaults")
-    cmd.args = ["read", "com.apple.universalaccess", "reduceMotion"]
-    let out = std.sys.Process.run(cmd) ?? return false
-    std.text.from_utf8_lossy(out.stdout).trim() == "1"
+    cmd.args = ["read", domain.clone(), key.clone()]
+    let out = std.sys.Process.run(cmd) ?? return ""
+    std.text.from_utf8_lossy(out.stdout).trim().clone()
 }
 
 /// Tries settings on both servers before anything is saved.
@@ -150,7 +150,9 @@ fn app() -> u8 needs { bloodmail.mac.Sys, bloodmail.mac.Net, std.sys.Host, std.t
     state.load()?
     // The Mac window buttons float over the content.
     if std.os.target() is .MacOs { state.inset = 74.0 }
-    state.calm = bloodmail.store.setting("motion")? == "calm" || prefers_calm()
+    state.calm = bloodmail.store.setting("motion")? == "calm" || mac_says("com.apple.universalaccess", "reduceMotion") == "1"
+    if state.look == .Auto { state.dark = mac_says("-g", "AppleInterfaceStyle") == "Dark" }
+    state.effects.push(.SetMac("look ${state.look.name()}"))
     if !state.calm { state.intro = 0.0 }
     let (ear, bell) = try { std.sys.Unix.pair_nonblocking()? } catch { _ => return 1 }
     defer std.sys.Net.close_quiet(move ear)

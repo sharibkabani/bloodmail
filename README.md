@@ -60,11 +60,11 @@ Press `?` for the list and `⌘K` for every command.
 | `X`, `⇧J` `⇧K`, `⌘A` | Select several |
 | `Space` | Read on |
 | `C` `R` `A` `F` | Write, reply, reply all, forward |
-| `1`–`6` | Primary, Business, Promotions, Social, Updates, All |
+| `1`–`6` | All, Primary, Business, Promotions, Social, Updates |
 | `/` | Search |
 | `⌘F` `⌘P` | Find in the message, print it |
 | `⌘+` `⌘-` `⌘0` | Message text size |
-| `⌘,` | Settings: notifications, open at login, make Bloodmail your mail app, theme |
+| `⌘,` | Settings: notifications, open at login, make Bloodmail your mail app, light or dark |
 
 Right-click mail, a label, an account, or the Dock icon for what you can do with it. Drag mail onto a label to move it, or onto a tab to teach Bloodmail where that sender belongs.
 
@@ -74,7 +74,7 @@ Click an attachment to look at it, or the arrow beside it to save it. To mark a 
 
 The red button only hides the window: mail keeps arriving, and the Dock icon brings it back. `⌘Q` quits.
 
-Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back.
+Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back. Widen the list to see the names of all six tabs; until then only the chosen one has its name.
 
 ## The inbox
 
