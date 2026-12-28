@@ -15,17 +15,16 @@ Done:
 - The name people see, per account. How long sending can be undone. What may notify.
 - Report a bug, from Settings and the Help menu.
 - Everything moves: tabs, highlights, windows, themes.
+- Panes, tabs and sidebar lines are dragged into any order, tabs into the sidebar and back. Lines and tabs can be hidden, and Reset layout puts it all back.
+- Several accounts share one inbox or have one each, and notifications say which address the mail came to.
 
 Next:
 
-- **Layout**: drag the three panes into any order, so the sidebar can sit on the right and the message on the left. Drag sidebar lines to reorder them, and hide ones you don't use.
-- **Tabs**: reorder, hide, or drag one into the sidebar and back.
 - Roomy or compact rows, notifications per account, and an account's own color.
-- "Reset layout" always works, so nobody can get stuck.
 - The rest of the menu bar (File, Mailbox, Message), and a name on every icon button when you point at it.
 
-Not planned: placing things at any point on the screen. Panes, lines, tabs and toolbar buttons move
-between fixed places, so every layout stays usable.
+Not planned: placing things at any point on the screen. Panes, lines and tabs move between
+fixed places, so every layout stays usable.
 
 ## Stage 4: the missing mail basics
 

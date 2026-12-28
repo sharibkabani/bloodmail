@@ -316,6 +316,9 @@ void bloodmail_mac_place(double x, double y, double w, double h, int32_t shown) 
     }
 }
 
+// Holds the window still while something in its title bar can be dragged.
+void bloodmail_mac_still(int32_t on) { g_reader.window.movable = !on; }
+
 void bloodmail_mac_show(const uint8_t *json, uint64_t len) {
     NSString *s = text(json, len);
     if (g_ready) [g_helper show:s]; else g_waiting = s;

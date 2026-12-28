@@ -5,6 +5,8 @@ namespace bloodmail.app
 pub enum Place {
     Role(str)
     Folder(i64)
+    /// One kind of mail from every inbox, as numbered in `TABS`: what a tab moved to the sidebar opens.
+    Kind(i64)
     Starred
     Drafts
     Snoozed
@@ -219,7 +221,7 @@ pub enum Msg {
     Settings(Section)
     /// In Settings: point at a row, move the highlight, act on it, scroll, and clear the search.
     OverSetting(u64), SteerSetting(i64), RunSetting, ScrollSettings(f32), Unfind
-    Accent(u32), Hue(Option<f32>), News(u64), UndoFor(i64), EditName(i64)
+    Accent(u32), Hue(Option<f32>), News(u64), Inboxes(u64), UndoFor(i64), EditName(i64)
     /// Ask before removing this account; 0 takes the question back.
     Leaving(i64)
     /// Wait for a new key for an action; the key; use one that another action has; put one or all back.
@@ -230,6 +232,13 @@ pub enum Msg {
     Choose(Menu)
     Snooze(i64), SendAt(i64), SortAs(i64)
     Tab(i64)
+    /// Pick up a pane, a tab or a sidebar line, here in the window and this far into it; move it; let go; put it back.
+    Lift { what: Thing, x: f32, y: f32, dx: f32, dy: f32, tab: bool }, Haul { x: f32, y: f32 }, Land, LetBack
+    /// The pointer is near the top of this pane, and maybe on its handle.
+    OverHead { pane: Option<Pane>, handle: bool }
+    PaneMenu { pane: Pane, x: f32, y: f32 }, TabMenu { kind: i64, x: f32, y: f32 }
+    /// The same from menus and Settings: one step along, to another home, to a position, all back.
+    Nudge { place: Place, by: i64 }, PutPlace { place: Place, home: Home }, PutPane { pane: Pane, at: u64 }, ResetLayout
     /// Leave the mailing list the open message came from.
     Leave
     /// Add or remove the current row from the selection; `Stretch` also moves.
@@ -268,8 +277,9 @@ pub struct State {
     /// Which `sort.Kind` the inbox shows; -1 for all of it.
     pub tab: i64 = 0
     pub tab_unread: [u64; 5] = [0; 5]
-    /// Unread conversations in Primary, the only ones worth a number.
+    /// Unread conversations in Primary, the only ones worth a number, and those of every kind.
     pub waiting: u64 = 0
+    pub kinds: [u64; 5] = [0; 5]
     pub context: Option<Context> = .None
     /// Conversations chosen for a group action.
     pub picked: Set<u32> = Set.new()
@@ -298,6 +308,8 @@ pub struct State {
     pub accent: u32 = bloodmail.tint.BLOOD
     /// What may notify: 0 Primary, 1 all but promotions and social, 2 everything.
     pub news: u64 = 1
+    /// With several accounts: 0 one inbox for all, 1 one for each, 2 both.
+    pub inboxes: u64 = 0
     /// How many seconds sending can be undone.
     pub undo: i64 = 6
     /// Every action that has a hotkey, and which.
@@ -337,6 +349,13 @@ pub struct State {
     pub tab_x: Option<f32> = .None
     pub tab_rest: Option<f32> = .None
     pub drag: Option<Drag> = .None
+    pub layout: Layout
+    pub carry: Option<Carry> = .None
+    /// The pane whose top the pointer is near, and whether it is on the handle there.
+    pub head: Option<Pane> = .None
+    pub handle: bool = false
+    /// Sidebar lines slide when they changed places, never while scrolling.
+    pub side_glide: bool = false
     /// Rows slide to their new places only when the list itself changed, never while scrolling.
     pub glide: bool = false
     /// How often the wheel has moved the list, and where the sidebar's highlight was last.
@@ -396,18 +415,19 @@ pub const GRIP: f32 = 4.0
 /// The two dividers.
 @derive(Copy, Eq, Show)
 pub enum Split { Side, List }
-/// The tabs from left to right, as `sort.Kind` numbers. The first shows everything.
+/// The tabs in their usual order, as `sort.Kind` numbers. The first shows everything.
 pub const TABS: [i64; 6] = [-1, 0, 1, 2, 4, 3]
 /// How wide each tab's name is. Fixed, so a drop can be aimed without measuring text.
 const TAB_NAMES: [f32; 6] = [15.0, 45.0, 52.0, 67.0, 35.0, 49.0]
 pub const TAB_ICON: f32 = 18.0
-/// The space between tabs, and the narrowest list where all six names have it.
+/// The space between tabs.
 const TAB_GAP: f32 = 28.0
-pub const NAMES_W: f32 = 441.0
+pub const TAB_ICONS: [str; 6] = ["tray.2", "person", "briefcase", "tag", "bubble.left.and.bubble.right", "bell"]
 /// The first tab lines up with the names below it.
 pub const TAB_X: f32 = 22.0
 pub const SIDE_Y: f32 = 52.0
-
+/// From one sidebar line to the next.
+pub const SPOT_H: f32 = 29.0
 
 /// Someone you exchange mail with. Those you have written to weigh more.
 priv struct Contact { name: str, addr: str, low: str, weight: u64 }
@@ -424,9 +444,9 @@ pub const TABS_H: f32 = 34.0
 pub const SEARCH_H: f32 = 54.0
 
 pub fn State.narrow(s: State) -> bool { s.w < 860.0 }
-pub fn State.list_h(s: State) -> f32 { std.num.max(s.h - HEAD_H - (if s.searching { SEARCH_H } else { 0.0 }) - (if s.tabbed() { TABS_H } else { 0.0 }), 1.0) }
+pub fn State.list_h(s: State) -> f32 { std.num.max(s.h - HEAD_H - (if s.searching { SEARCH_H } else { 0.0 }) - (if s.strip() { TABS_H } else { 0.0 }), 1.0) }
 /// Only the inbox is split by kind.
-pub fn State.tabbed(s: State) -> bool { s.at_inbox() && !s.searching }
+pub fn State.tabbed(s: State) -> bool { s.at_inbox() && !s.searching && s.layout.tabs.len() > 0 }
 
 /// The shared inbox, or one account's own.
 priv fn State.at_inbox(s: State) -> bool { match s.place { .Role(r) => r == "inbox", .Folder(id) => s.role_of(id) == "inbox", _ => false } }
@@ -438,39 +458,63 @@ pub fn State.typing(s: State) -> bool { s.compose is .Some(_) || !(s.sheet is .N
 pub fn State.side(s: State) -> f32 { std.num.clamp(s.side_w, SIDE_MIN, std.num.max(std.num.min(SIDE_MAX, s.w - LIST_MIN - READER_MIN), SIDE_MIN)) }
 pub fn State.list_w(s: State) -> f32 { if s.narrow() { s.w } else { std.num.clamp(s.mid_w, LIST_MIN, std.num.max(s.w - s.side() - READER_MIN, LIST_MIN)) } }
 
-/// Whether tab `i` shows its name. Where they would not all fit with room to breathe, only the chosen one does.
-pub fn State.tab_named(s: State, i: u64) -> bool { s.list_w() >= NAMES_W || TABS[i] == s.tab }
+/// Where tab `i` stands among those that are out; the ones that are not come after them all.
+priv fn State.tab_rank(s: State, i: u64) -> u64 { s.layout.tabs.find_index({ k => k == TABS[i] }) ?? 10 + i }
+pub fn State.tab_out(s: State, i: u64) -> bool { s.layout.tabs.contains(TABS[i]) }
+pub fn State.tab_ahead(s: State, i: u64, j: u64) -> bool { s.tab_rank(i) < s.tab_rank(j) }
+
+/// The narrowest list where every tab can show its name with room to breathe.
+pub fn State.names_w(s: State) -> f32 {
+    let w = TAB_X + 16.0 - TAB_GAP
+    for i in 0..6u64 { if s.tab_out(i) { w += TAB_NAMES[i] + TAB_GAP } }
+    w
+}
+
+/// Whether tab `i` shows its name. Where they would not all fit, only the chosen one does.
+pub fn State.tab_named(s: State, i: u64) -> bool { TABS[i] == s.tab || s.list_w() >= s.names_w() }
 
 /// How wide a tab is when it is `open` this far, from 0 for its icon to 1 for its name.
 pub fn tab_width(i: u64, open: f32) -> f32 { TAB_ICON + (TAB_NAMES[i] - TAB_ICON) * open }
 
-/// Where each tab starts, in points from the list's edge, with even space between them, and where the last one's space ends.
-pub fn State.tab_spread(s: State, open: [f32; 6]) -> [f32; 7] {
-    let all = 0.0f32
-    for i in 0..6u64 { all += tab_width(i, open[i]) }
-    let gap = std.num.clamp((s.list_w() - TAB_X - 16.0 - all) / 5.0, 8.0, TAB_GAP)
-    let out: [f32; 7] = [TAB_X; 7]
-    for i in 0..6u64 { out[i + 1] = out[i] + tab_width(i, open[i]) + gap }
-    out
+/// Where each tab starts, in points from the list's edge, and the even space between them. `out` says how
+/// much each is there, and `ahead[i * 6 + j]` how much `i` comes before `j`: in between, they are passing.
+pub fn State.tab_spread(s: State, open: [f32; 6], out: [f32; 6], ahead: [f32; 36]) -> ([f32; 6], f32) {
+    let (all, n) = (0.0f32, 0.0f32)
+    for i in 0..6u64 { all += tab_width(i, open[i]) * out[i]; n += out[i] }
+    let gap = std.num.clamp((s.list_w() - TAB_X - 16.0 - all) / std.num.max(n - 1.0, 1.0), 8.0, TAB_GAP)
+    let x: [f32; 6] = [TAB_X; 6]
+    for i in 0..6u64 { for j in 0..6u64 { if i != j { x[j] += ahead[i * 6 + j] * out[i] * (tab_width(i, open[i]) + gap) } } }
+    (x, gap)
+}
+
+/// The same while nothing is pointed at or moving.
+priv fn State.tab_still(s: State) -> ([f32; 6], f32) {
+    let (open, out, ahead): ([f32; 6], [f32; 6], [f32; 36]) = ([0.0; 6], [0.0; 6], [0.0; 36])
+    for i in 0..6u64 {
+        if s.tab_named(i) { open[i] = 1.0 }
+        if s.tab_out(i) { out[i] = 1.0 }
+        for j in 0..6u64 { if s.tab_ahead(i, j) { ahead[i * 6 + j] = 1.0 } }
+    }
+    s.tab_spread(open, out, ahead)
 }
 
 /// Where tab `i` starts while nothing is pointed at. Clicks and drops are aimed here, so that a tab
 /// opening under the pointer cannot push the next one out from under it.
-pub fn State.tab_edge(s: State, i: u64) -> f32 {
-    let rest: [f32; 6] = [0.0; 6]
-    for t in 0..6u64 { if s.tab_named(t) { rest[t] = 1.0 } }
-    s.tab_spread(rest)[i]
-}
+pub fn State.tab_edge(s: State, i: u64) -> f32 { s.tab_still().0[i] }
+
+/// How wide the area is that answers for tab `i`: itself and the space after it.
+pub fn State.tab_room(s: State, i: u64) -> f32 { tab_width(i, if s.tab_named(i) { 1.0 } else { 0.0 }) + s.tab_still().1 }
 
 priv fn State.tab_slot(s: State, x: f32) -> Option<u64> {
-    for i in 0..6u64 { if x >= s.tab_edge(i) && x < s.tab_edge(i + 1) { return .Some(i) } }
+    let (at, gap) = s.tab_still()
+    for i in 0..6u64 { if s.tab_out(i) && x >= at[i] && x < at[i] + tab_width(i, if s.tab_named(i) { 1.0 } else { 0.0 }) + gap { return .Some(i) } }
     .None
 }
 
 /// The tab being pointed at, by the pointer or by mail held over it.
 pub fn State.tab_over(s: State) -> Option<u64> {
     if s.drag is .Some(d) && d.live { let kind = d.tab ?? return .None; return TABS[..].find_index({ t => t == kind }) }
-    if !s.tabbed() || s.tab_rest is .Some(_) { return .None }
+    if !s.tabbed() || s.moving() || s.tab_rest is .Some(_) { return .None }
     s.tab_slot(s.tab_x ?? return .None)
 }
 
@@ -479,33 +523,32 @@ pub fn State.held(s: State) -> Option<Split> { match s.split { .Some(x) => .Some
 
 /// Where the open conversation goes, if one is: x, y, width, height.
 pub fn State.reader_place(s: State) -> Option<(f32, f32, f32, f32)> {
-    // It starts past the divider's strip, which has to stay in reach.
-    let x = if s.narrow() { 0.0 } else { s.side() + s.list_w() + GRIP }
+    // It keeps clear of the dividers' strips, which have to stay in reach. The same on both sides, so that
+    // the message is not laid out anew when its pane moves.
+    let (x, w): (f32, f32) = if s.narrow() { (0.0, s.w) } else { (s.pane_x(.Reader) + GRIP, s.pane_w(.Reader) - GRIP * 2.0) }
     if s.compose is .Some(c) {
         let top = HEAD_H + c.lines() * LINE_H
         let foot = FOOT_H + (if c.files.len() > 0 || c.waiting { FILES_H } else { 0.0 }) + (if c.error.is_empty() { 0.0 } else { ERROR_H })
-        return .Some((x, top, s.w - x, std.num.max(s.h - top - foot, 1.0)))
+        return .Some((x, top, w, std.num.max(s.h - top - foot, 1.0)))
     }
     if s.items.len() == 0 || (s.narrow() && !s.reading) { return .None }
-    .Some((x, HEAD_H, s.w - x, s.h - HEAD_H))
+    .Some((x, HEAD_H, w, s.h - HEAD_H))
 }
 
 pub fn State.spots(s: State) -> Vec<Spot> {
     let out: Vec<Spot> = []
     let y: f32 = 0.0
-    for x in [("Inbox", "tray", Place.Role("inbox")), ("Starred", "star", Place.Starred), ("Snoozed", "clock", Place.Snoozed), ("Drafts", "pencil", Place.Drafts), ("Sent", "paperplane", Place.Role("sent")), ("Archive", "square.and.arrow.up", Place.Role("archive")), ("Junk", "exclamationmark.triangle", Place.Role("junk")), ("Bin", "trash", Place.Role("trash"))] {
-        out.push(Spot { label: x.0.clone(), icon: x.1.clone(), place: .Some(x.2.clone()), y, h: 28.0, unread: if x.0 == "Inbox" { s.waiting } else { 0 } })
-        y += 29.0
+    for p in s.layout.side {
+        let x = s.line(p) ?? continue
+        // Away from its account, an inbox goes by the address.
+        if p is .Folder(id) && s.role_of(id) == "inbox" { x.label = s.address(x.account) }
+        out.push(Spot { y, ..x.clone() })
+        y += SPOT_H
     }
     for a in s.accounts {
-        let many = s.accounts.len() > 1
         out.push(Spot { label: a.email.clone(), y, h: 38.0, account: a.id })
         y += 38.0
-        for f in s.folders {
-            if f.account_id != a.id || !(f.role.is_empty() || (many && f.role == "inbox")) { continue }
-            out.push(Spot { label: f.name.clone(), icon: if f.role == "inbox" { "tray" } else { "folder" }, place: .Some(.Folder(f.id)), y, h: 28.0, unread: s.unread.lookup(f.id) ?? 0, account: a.id })
-            y += 29.0
-        }
+        for id in s.labels(a.id) { if s.line(.Folder(id)) is .Some(x) { out.push(Spot { y, ..x.clone() }); y += SPOT_H } }
     }
     if s.accounts.len() > 0 { out.push(Spot { label: "Add account", icon: "plus", y: y + 10.0, h: 28.0, add: true }) }
     out
@@ -513,20 +556,21 @@ pub fn State.spots(s: State) -> Vec<Spot> {
 
 /// The sidebar line under a window point, if something can be dropped there.
 priv fn State.spot_at(s: State, x: f32, y: f32) -> Option<u64> {
-    if s.narrow() || x >= s.side() || y < SIDE_Y { return .None }
+    if s.narrow() || x < s.pane_x(.Side) || x >= s.pane_x(.Side) + s.side() || y < SIDE_Y { return .None }
     let at = y - SIDE_Y + s.side_top
     let all = s.spots()
     for i in 0..all.len() {
         if at < all[i].y || at >= all[i].y + all[i].h { continue }
-        return match all[i].place { .Some(.Drafts) | .Some(.Role("sent")) | .None => .None, .Some(p) => if p == s.place { .None } else { .Some(i) } }
+        return match all[i].place { .Some(.Drafts) | .Some(.Role("sent")) | .Some(.Kind(-1)) | .None => .None, .Some(p) => if p == s.place { .None } else { .Some(i) } }
     }
     .None
 }
 
 /// The inbox tab under a window point. The first tab is "All", which sorts nothing.
 priv fn State.tab_at(s: State, x: f32, y: f32) -> Option<i64> {
-    if !s.tabbed() || s.narrow() || y < HEAD_H || y >= HEAD_H + TABS_H || x < s.side() || x >= s.side() + s.list_w() { return .None }
-    match s.tab_slot(x - s.side()) { .Some(0) | .None => .None, .Some(i) => .Some(TABS[i]) }
+    let left = s.pane_x(.List)
+    if !s.tabbed() || s.narrow() || y < HEAD_H || y >= HEAD_H + TABS_H || x < left || x >= left + s.list_w() { return .None }
+    match s.tab_slot(x - left) { .Some(0) | .None => .None, .Some(i) => .Some(TABS[i]) }
 }
 
 // ---------------------------------------------------------------- loading
@@ -541,22 +585,26 @@ pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } 
     s.accent = bloodmail.tint.read(bloodmail.store.setting("accent")?) ?? bloodmail.tint.BLOOD
     s.news = std.num.min(std.text.parse_u64(bloodmail.store.setting("news")?) ?? 1, 2)
     s.undo = std.num.clamp(std.text.parse_i64(bloodmail.store.setting("undo")?) ?? 6, 6, 30)
+    s.inboxes = std.num.min(std.text.parse_u64(bloodmail.store.setting("inboxes")?) ?? 0, 2)
     s.load_keys()?
     s.ask = bloodmail.store.setting("pictures")? == "ask"
     s.zoom = std.text.parse_i64(bloodmail.store.setting("zoom")?) ?? 100
     s.side_w = (std.text.parse_u64(bloodmail.store.setting("side")?) ?? SIDE_W.to_u64()).to_f32()
     s.mid_w = (std.text.parse_u64(bloodmail.store.setting("list")?) ?? LIST_W.to_u64()).to_f32()
+    s.layout = Layout.read(bloodmail.store.setting("layout")?)
+    s.tab = s.first_tab()
+    s.place = s.inbox_of(0)
     s.stale = true
     s.settle()?
     if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}) }
 }
 
-priv fn State.keep_widths(s: State) needs { sql.Db } fails { sql.Error } {
+pub fn State.keep_widths(s: State) needs { sql.Db } fails { sql.Error } {
     bloodmail.store.set("side", "${s.side_w.to_u64()}")?
     bloodmail.store.set("list", "${s.mid_w.to_u64()}")?
 }
 
-pub fn State.new() -> State needs { std.sys.Random } { State { mail: bloodmail.mailbox.Mailbox.open() } }
+pub fn State.new() -> State needs { std.sys.Random } { State { mail: bloodmail.mailbox.Mailbox.open(), layout: Layout.read("") } }
 
 priv fn State.clock(mut s: State) needs { std.sys.Clock } {
     let t = std.sys.Clock.wall()
@@ -569,6 +617,9 @@ priv fn State.fill_mail(mut s: State) needs { sql.Db, std.sys.Random } fails { s
     for m in move bloodmail.store.messages()? { s.mail.put(move m) }
     for z in bloodmail.store.snoozes()? { if s.mail.lookup(z.account_id, z.thread) is .Some(t) { s.mail.sleep(t, z.until) } }
     s.people = []
+    // These point into the mailbox that was just replaced.
+    s.entries = []
+    s.picked = Set.new()
 }
 
 /// Reads messages again after a worker or an action changed them.
@@ -591,6 +642,7 @@ pub fn State.here(s: State) -> Vec<i64> {
     let out: Vec<i64> = []
     match s.place {
         .Role(r) => for f in s.folders { if f.role == r { out.push(f.id) } }
+        .Kind(_) => for f in s.folders { if f.role == "inbox" { out.push(f.id) } }
         .Folder(id) => out.push(id)
         _ => {}
     }
@@ -613,10 +665,16 @@ priv fn first_name(name: str, addr: str) -> str {
     if n.contains(",") || !n.contains(" ") { n } else { n.split(" ").get(0) ?? n }
 }
 
+/// The one kind of mail the list is held to, if it is.
+priv fn State.kind_here(s: State) -> Option<i64> {
+    let k = match s.place { .Kind(k) => k, _ => if s.tabbed() { s.tab } else { -1 } }
+    if k >= 0 { .Some(k) } else { .None }
+}
+
 /// Rebuilds the list for the current place, keeping the same conversation selected.
 priv fn State.arrange(mut s: State) needs { sql.Db } fails { sql.Error } {
     let keep = s.current()
-    let f = bloodmail.mailbox.Filter { starred: s.place == .Starred, asleep: s.place == .Snoozed, awake_only: s.at_inbox(), kind: if s.tabbed() && s.tab >= 0 { .Some(s.tab) } else { .None } }
+    let f = bloodmail.mailbox.Filter { starred: s.place == .Starred, asleep: s.place == .Snoozed, awake_only: s.at_inbox() || s.place is .Kind(_), kind: s.kind_here() }
     for x in s.folders { if x.role == "trash" || x.role == "junk" { let _ = f.binned.insert(x.id) } }
     for id in s.here() { let _ = f.here.insert(id) }
     if s.place == .Found { f.found = .Some(s.hits.clone()) }
@@ -627,11 +685,14 @@ priv fn State.arrange(mut s: State) needs { sql.Db } fails { sql.Error } {
     s.unread = s.mail.unread()
     // An inbox counts only what is in Primary. A conversation never spans accounts, so they add up.
     s.waiting = 0
+    s.kinds = [0; 5]
     for x in s.folders {
         if x.role != "inbox" { continue }
         let inbox = bloodmail.mailbox.Filter { awake_only: true }
         let _ = inbox.here.insert(x.id)
-        let n = s.mail.list(inbox).unread[0]
+        let each = s.mail.list(inbox).unread
+        for i in 0..5u64 { s.kinds[i] += each[i] }
+        let n = each[0]
         s.unread.insert(x.id, n)
         s.waiting += n
     }
@@ -797,7 +858,7 @@ priv fn State.fill(mut s: State, i: u64) needs { sql.Db } fails { sql.Error } {
 pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     match move e {
         .Rows(ids) => s.reload(ids)?
-        .Folders => { s.folders = bloodmail.store.folders()?; s.digging = Set.new(); s.stale = true }
+        .Folders => { s.folders = bloodmail.store.folders()?; s.prune()?; s.mend_place(); s.digging = Set.new(); s.stale = true }
         .Status { account, state, text } => {
             // A connection that dropped took its questions with it.
             if state == .Offline { s.digging = Set.new(); s.awaited = Set.new() }
@@ -812,8 +873,8 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
                 // Promotions and social noise can wait until you look.
                 if m.kind == 0 || s.news == 2 || (s.news == 1 && m.kind != 2 && m.kind != 4) { news.push(m.clone()) }
             }
-            if !s.focused && news.len() > 3 { s.effects.push(.Notify { title: "${news.len()} new messages", subtitle: "", body: "From ${sender(news[0])} and others", thread: "$account ${news[0].thread}" }) }
-            else if !s.focused { for m in news { s.effects.push(announce(sender(m), m)) } }
+            if !s.focused && news.len() > 3 { s.effects.push(.Notify { title: "${news.len()} new messages", subtitle: "", body: "${s.sent_to(account)}From ${sender(news[0])} and others", thread: "$account ${news[0].thread}" }) }
+            else if !s.focused { for m in news { s.effects.push(s.announce(sender(m), m)) } }
         }
         .Trouble { text, draft } => { s.stale = true; s.toast = .Some(Toast { text, bad: true, draft, until: bloodmail.store.now_ms() + 12_000 }) }
         .Done(text) => s.say(text)
@@ -839,24 +900,35 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
     s.settle()?
 }
 
+/// Which of your addresses mail came to, as the first line of a notification. With one there is no question.
+priv fn State.sent_to(s: State, account: i64) -> str { if s.accounts.len() > 1 { "To ${s.address(account)}\n" } else { "" } }
+
 /// A notification about one message: a heading, the subject, and how the message starts.
-priv fn announce(title: str, m: bloodmail.store.Message) -> Effect {
+priv fn State.announce(s: State, title: str, m: bloodmail.store.Message) -> Effect {
     let subject = if m.subject.trim_view().is_empty() { "No subject" } else { m.subject.clone() }
     let thread = "${m.account_id} ${m.thread}"
     // With no words yet, or none at all, the subject takes their place.
-    if m.preview.is_empty() { .Notify { title: title.clone(), subtitle: "", body: subject, thread } } else { .Notify { title: title.clone(), subtitle: subject, body: m.preview.clone(), thread } }
+    let to = s.sent_to(m.account_id)
+    if m.preview.is_empty() { .Notify { title: title.clone(), subtitle: "", body: "$to$subject", thread } } else { .Notify { title: title.clone(), subtitle: subject, body: "$to${m.preview}", thread } }
 }
 
 priv fn sender(m: bloodmail.store.Message) -> str { if m.from_name.is_empty() { m.from_addr.clone() } else { m.from_name.clone() } }
 
 /// Call after accounts change outside `update`.
 pub fn State.accounts_changed(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let was = s.current() ?? Row {}
     s.accounts = bloodmail.store.accounts()?
     s.folders = bloodmail.store.folders()?
+    s.prune()?
+    s.mend_place()
     s.fill_mail()?
     s.health.retain { h => s.accounts.any({ a => a.id == h.account }) }
+    s.sel = 0
     s.stale = true
     s.settle()?
+    // Back to the message you were on, if it is still here.
+    let t = s.mail.lookup(was.account, was.thread)
+    if (if was.draft > 0 { s.drafts.find_index({ r => r.draft == was.draft }) } else { s.entries.find_index({ e => t is .Some(x) && x == e.thread }) }) is .Some(i) && i > 0 { s.sel = i; s.reveal(); s.show()?; s.dress() }
     if s.accounts.len() == 0 { s.sheet = .Setup(Setup {}) }
 }
 
@@ -1132,16 +1204,16 @@ pub fn State.commands(s: State) -> Vec<Command> {
         ] { all.push(c.clone()) }
         if s.items.any({ x => x.message.leave }) { all.push(Command { name: "Unsubscribe", hint: "", msg: .Leave }) }
     }
-    for p in [("Inbox", Place.Role("inbox")), ("Starred", Place.Starred), ("Snoozed", Place.Snoozed), ("Drafts", Place.Drafts), ("Sent", Place.Role("sent")), ("Archive", Place.Role("archive")), ("Junk", Place.Role("junk")), ("Bin", Place.Role("trash"))] {
-        all.push(Command { name: "Go to ${p.0}", hint: "", msg: .Go(p.1.clone()) })
-    }
+    for p in lines() { all.push(Command { name: "Go to ${p.0}", hint: "", msg: .Go(p.2.clone()) }) }
+    for k in TABS { all.push(Command { name: "Go to ${if k < 0 { "all mail" } else { kind_name(k) }}", hint: "", msg: .Go(.Kind(k)) }) }
+    if s.accounts.len() > 1 { for f in s.folders { if f.role == "inbox" { all.push(Command { name: "Go to inbox of ${s.address(f.account_id)}", hint: "", msg: .Go(.Folder(f.id)) }) } } }
     for f in s.folders { if f.role.is_empty() { all.push(Command { name: "Go to ${f.name}", hint: "", msg: .Go(.Folder(f.id)) }) } }
     all.push(Command { name: "Check for new mail", hint: s.key_name("refresh"), msg: .Refresh })
     all.push(Command { name: "Mark everything here as read", hint: "", msg: .ReadAll })
     if s.items.len() > 0 { for c in [Command { name: "Find in message", hint: s.key_name("find"), msg: .Find }, Command { name: "Print", hint: s.key_name("print"), msg: .Print }, Command { name: "Bigger message text", hint: s.key_name("bigger"), msg: .Zoom(1) }, Command { name: "Smaller message text", hint: s.key_name("smaller"), msg: .Zoom(-1) }, Command { name: "Usual message text", hint: s.key_name("usual"), msg: .Zoom(0) }] { all.push(c.clone()) } }
     for f in s.folders { if f.role == "trash" || f.role == "junk" { all.push(s.emptying(f)) } }
     all.push(Command { name: "Settings", hint: chord(","), msg: .Settings(.General) })
-    for x in [Section.Appearance, Section.Hotkeys, Section.Accounts, Section.Help] { all.push(Command { name: "Settings: ${x.name()}", hint: if x == .Hotkeys { s.key_name("help") } else { "" }, msg: .Settings(x) }) }
+    for x in [Section.Appearance, Section.Layout, Section.Hotkeys, Section.Accounts, Section.Help] { all.push(Command { name: "Settings: ${x.name()}", hint: if x == .Hotkeys { s.key_name("help") } else { "" }, msg: .Settings(x) }) }
     all.push(Command { name: "Add account", hint: "", msg: .AddAccount })
     for a in s.accounts { all.push(Command { name: if s.accounts.len() > 1 { "Signature for ${a.email}" } else { "Signature" }, hint: "", msg: .Signature(a.id) }) }
     for c in s.setting_commands() { all.push(c.clone()) }
@@ -1199,13 +1271,12 @@ priv fn State.spot_menu(s: State, x: Spot) -> Vec<Command> {
     let noun = s.noun(x.account)
     match x.place {
         .None => [Command { name: "New $noun", hint: "", msg: .Choose(.NewLabel(x.account)) }, Command { name: "Sign in again", hint: "", msg: .SignInAgain(x.account) }, Command { name: "Remove account", hint: "", msg: .RemoveAccount(x.account) }]
-        .Some(.Folder(id)) => if s.role_of(id).is_empty() {
-            [Command { name: "Rename $noun", hint: "", msg: .Choose(.RenameLabel(id)) }, Command { name: "Delete $noun", hint: "", msg: .Choose(.RemoveLabel(id)) }, Command { name: "New $noun", hint: "", msg: .Choose(.NewLabel(x.account)) }]
-        } else { [Command { name: "Check for new mail", hint: "", msg: .Refresh }] }
         .Some(p) => {
-            let out: Vec<Command> = [Command { name: "Mark everything as read", hint: "", msg: .ReadIn(p.clone()) }]
+            let out: Vec<Command> = if p is .Folder(id) && s.role_of(id).is_empty() {
+                [Command { name: "Rename $noun", hint: "", msg: .Choose(.RenameLabel(id)) }, Command { name: "Delete $noun", hint: "", msg: .Choose(.RemoveLabel(id)) }, Command { name: "New $noun", hint: "", msg: .Choose(.NewLabel(x.account)) }]
+            } else { [Command { name: "Mark everything as read", hint: "", msg: .ReadIn(p.clone()) }, Command { name: "Check for new mail", hint: "", msg: .Refresh }] }
             if p is .Role(r) && (r == "trash" || r == "junk") { for f in s.folders { if f.role == r { out.push(s.emptying(f)) } } }
-            out.push(Command { name: "Check for new mail", hint: "", msg: .Refresh })
+            if !s.narrow() { for c in s.move_menu(p) { out.push(c.clone()) } }
             out
         }
     }
@@ -1269,7 +1340,29 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
     if r is .Err(e) { s.toast = .Some(Toast { text: "The mail store on this device failed: $e", bad: true, until: bloodmail.store.now_ms() + 12_000 }) }
 }
 
-priv fn State.go(mut s: State, place: Place) {
+/// Goes to where all of an account's inbox is listed, whatever its kind.
+priv fn State.everything(mut s: State, account: i64) {
+    if s.layout.side.contains(.Kind(-1)) && s.layout.tabs.len() > 0 { s.go(.Kind(-1)) } else { s.go(s.inbox_of(account)); s.tab = -1 }
+}
+
+/// Moves on from an inbox or a label that is no longer there.
+priv fn State.mend_place(mut s: State) { if (s.place is .Folder(_) || s.place == .Role("inbox")) && s.line(s.place) is .None { s.go(.Role("inbox")) } }
+
+/// Whether each account has an inbox of its own and there is no shared one.
+pub fn State.apart(s: State) -> bool { s.inboxes == 1 && s.accounts.len() > 1 }
+
+/// The account of the folder on screen, or 0 where they are together.
+pub fn State.account_here(s: State) -> i64 { let .Folder(id) = s.place else { return 0 }; (s.folders.find({ f => f.id == id }) ?? return 0).account_id }
+
+/// The inbox to show for an account; 0 is for whichever comes first.
+pub fn State.inbox_of(s: State, account: i64) -> Place {
+    if s.apart() { for a in s.accounts { if account == 0 || a.id == account { for f in s.folders { if f.account_id == a.id && f.role == "inbox" { return .Folder(f.id) } } } } }
+    .Role("inbox")
+}
+
+pub fn State.go(mut s: State, want: Place) {
+    // With separate inboxes, the one of the account you are in.
+    let place = if want == .Role("inbox") { s.inbox_of(s.account_here()) } else { want.clone() }
     if s.spots().find({ x => x.place is .Some(p) && p == s.place }) is .Some(x) { s.last_y = x.y }
     s.place = place.clone()
     s.sel = 0
@@ -1312,7 +1405,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             }
         }
         .Window(i) => { s.w = i.w; s.h = i.h; if i.focused && !s.focused { for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Glance }) } }; s.focused = i.focused; s.top = std.num.clamp(s.top, 0.0, s.max_top()) }
-        .Go(p) => { s.sheet = .None; s.go(p) }
+        .Go(p) => { s.sheet = .None; if p is .Kind(k) && s.layout.tabs.contains(k) { s.go(.Role("inbox")); s.tab = k } else { s.go(p) } }
         .Pick(i) => {
             s.sel = std.num.min(i, std.num.max(s.len(), 1) - 1)
             s.reading = true
@@ -1348,6 +1441,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             let all = s.spots()
             let goal = all[i].place.clone() ?? return
             match goal {
+                .Kind(k) => return s.react(.SortAs(k), mut cmds)?
                 .Role(r) => s.apply(match r { "archive" => .Archive, "trash" => .Trash, "junk" => .Junk, _ => .Inbox })?
                 .Folder(id) => s.apply(.Move(id))?
                 .Starred => s.apply(.Star)?
@@ -1355,17 +1449,21 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
                 _ => {}
             }
         }
-        .SideScroll(dy) => { let all = s.spots(); let end = if all.len() > 0 { all[all.len() - 1].y + 40.0 } else { 0.0 }; s.side_top = std.num.clamp(s.side_top + dy, 0.0, std.num.max(end - (s.h - SIDE_Y - 40.0), 0.0)) }
+        .SideScroll(dy) => { s.side_glide = false; s.scroll_side(dy) }
         .Near(x) => s.near = x
         .OverTabs(x) => {
             s.tab_x = x
+            s.head = .None
+            s.handle = false
             if s.tab_rest is .Some(r) { if x is .Some(now) && std.f32.abs(now - r) < 12.0 {} else { s.tab_rest = .None } }
         }
-        .Grab { split, x } => s.split = .Some((split, x - (if split == .Side { s.side() } else { s.side() + s.list_w() })))
+        .Grab { split, x } => { s.side_glide = false; s.split = .Some((split, x - s.edge(split))) }
         .Widen(x) => if s.split is .Some(g) {
-            let at = x - g.1
+            let (at, p) = (x - g.1, g.0.pane())
+            // The edge away from the message stays where it is.
+            let w = if s.ahead(p, .Reader) { at - s.pane_x(p) } else { s.pane_x(p) + s.pane_w(p) - at }
             // Kept to what fits, so dragging back answers at once instead of unwinding the excess.
-            if g.0 == .Side { s.side_w = at; s.side_w = s.side() } else { s.mid_w = at - s.side(); s.mid_w = s.list_w() }
+            if g.0 == .Side { s.side_w = w; s.side_w = s.side() } else { s.mid_w = w; s.mid_w = s.list_w() }
         }
         .LetGo => if s.split is .Some(_) { s.split = .None; s.keep_widths()? }
         .Even(x) => { s.split = .None; if x == .Side { s.side_w = SIDE_W } else { s.mid_w = LIST_W }; s.keep_widths()? }
@@ -1375,8 +1473,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             let t = s.mail.lookup(std.text.parse_i64(name[..cut].clone()) ?? 0, name[cut + 1..].clone()) ?? return
             s.sheet = .None
             s.park()?
-            s.go(.Role("inbox"))
-            s.tab = -1
+            s.everything(std.text.parse_i64(name[..cut].clone()) ?? 0)
             s.arrange()?
             // Archived since it arrived, or snoozed: there is no row to open.
             s.sel = s.entries.find_index({ e => e.thread == t }) ?? return
@@ -1393,10 +1490,10 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         }
         .Enter => { s.reading = true; s.open_selected()? }
         .Back => {
-            if s.context is .Some(_) { s.context = .None } else if s.menu { s.menu = false } else if s.picked.len() > 0 { s.picked = Set.new() } else if s.reading && s.narrow() { s.reading = false } else if s.searching {
+            if s.moving() { let _ = s.land(false)? } else if s.context is .Some(_) { s.context = .None } else if s.menu { s.menu = false } else if s.picked.len() > 0 { s.picked = Set.new() } else if s.reading && s.narrow() { s.reading = false } else if s.searching {
                 // Back to the inbox, still on the message you found if it is there.
                 let was = s.current()
-                s.go(.Role("inbox"))
+                s.go(match was { .Some(r) if s.place == .Found => s.inbox_of(r.account), _ => .Role("inbox") })
                 s.arrange()?
                 s.sel = if was is .Some(r) { s.entries.find_index({ e => e.thread == r.index }) ?? 0 } else { 0 }
                 s.reveal()
@@ -1513,7 +1610,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Post(at) => s.send(at)?
         .Park => s.park()?
         .Close => {
-            if !(s.sheet is .None) {
+            if s.moving() { let _ = s.land(false)? } else if !(s.sheet is .None) {
                 if s.sheet is .Setup(u) && u.step == .Browser { s.effects.push(.CancelBrowser) }
                 // Escape takes back one thing at a time.
                 if s.sheet is .Settings(p) && !p.record.is_empty() { s.with_panel { mut p => p.record = ""; p.clash = .None; p.refused = "" }; cmds.focus(settings_field()) }
@@ -1544,6 +1641,14 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Unfind => { s.with_panel { mut p => p.query = ui.TextField {} }; s.first_setting(); cmds.focus(settings_field()) }
         .Accent(c) => s.paint(c)?
         .Hue(h) => { s.with_panel { mut p => p.dragging = h is .Some(_) }; if h is .Some(x) { s.paint(bloodmail.tint.hue(x))? } }
+        .Inboxes(n) => {
+            s.inboxes = n
+            s.shut()
+            bloodmail.store.set("inboxes", "$n")?
+            s.side_glide = true
+            // The inbox on screen may be one that is no longer listed.
+            s.mend_place()
+        }
         .News(n) => { s.news = n; s.shut(); bloodmail.store.set("news", "$n")? }
         .UndoFor(n) => { s.undo = n; s.shut(); bloodmail.store.set("undo", "$n")? }
         .EditName(id) => cmds.focus(name_field(id))
@@ -1595,7 +1700,21 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             s.stale = true
             s.say("Mail from $from goes to ${bloodmail.sort.Kind.from_number(k).label()}")
         }
-        .Tab(k) => if s.tabbed() { s.tab = k; s.tab_rest = s.tab_x; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
+        .Lift { what, x, y, dx, dy, tab } => { s.context = .None; s.carry = .Some(Carry { what, from_x: x, from_y: y, x, y, dx, dy: std.num.clamp(dy, 0.0, 28.0), tab, was: s.layout.clone() }) }
+        .Haul { x, y } => s.haul(x, y)
+        .Land => if s.land(true)? is .Some(m) { return s.react(m.clone(), mut cmds)? }
+        .LetBack => { let _ = s.land(false)? }
+        .OverHead { pane, handle } => { s.head = pane; s.handle = handle }
+        .PaneMenu { pane, x, y } => s.context = .Some(Context { x, y, items: s.pane_menu(pane) })
+        .TabMenu { kind, x, y } => s.context = .Some(Context { x, y, items: s.move_menu(.Kind(kind)) })
+        .Nudge { place, by } => s.nudge(place, by)?
+        .PutPlace { place, home } => {
+            s.place_at(place, home)?
+            if home == .Hidden && s.sheet is .None { s.say("Hidden. Settings, Layout brings it back.") }
+        }
+        .PutPane { pane, at } => s.put_pane(pane, at)?
+        .ResetLayout => { s.shut(); s.reset_layout()? }
+        .Tab(k) => if s.tabbed() && s.layout.tabs.contains(k) { s.tab = k; s.tab_rest = s.tab_x; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
         .Leave => s.leave_list()?
         .Mark => if s.current() is .Some(r) && r.draft == 0 { if s.picked.contains(r.index) { let _ = s.picked.remove(r.index) } else { let _ = s.picked.insert(r.index) } }
         .Stretch(d) => if s.current() is .Some(r) && r.draft == 0 {
@@ -1676,9 +1795,9 @@ priv fn State.paint(mut s: State, c: u32) needs { sql.Db } fails { sql.Error } {
 
 /// Where the view puts the fields that take focus, from the window's root down.
 pub fn at(path: str) -> ui.Id { let id = ui.key("root"); for p in path.split(" ") { id = id.child(p) }; id }
-pub fn search_field() -> ui.Id { at("panes list search search-field") }
+pub fn search_field() -> ui.Id { at("panes list in body search search-field") }
 pub fn palette_field() -> ui.Id { at("palette-lay palette palette-top palette-field") }
-pub fn compose_field(name: str) -> ui.Id { at("panes reader compose-$name-line compose-$name") }
+pub fn compose_field(name: str) -> ui.Id { at("panes reader in body compose-$name-line compose-$name") }
 pub fn setup_field(name: str) -> ui.Id { at("setup-lay setup in setup-$name") }
 
 /// Where typing should go when a step of signing in appears.
@@ -1821,7 +1940,7 @@ priv fn State.wake(mut s: State, now: i64) needs { sql.Db, std.sys.Clock } fails
         bloodmail.store.snooze(m.account_id, m.thread, 0)?
         s.reload(bloodmail.store.act(m.account_id, m.thread, .Unread, [])?.touched)?
         s.effects.push(.Tell { account: m.account_id, cmd: .Kick })
-        s.effects.push(announce("Back in your inbox", m))
+        s.effects.push(s.announce("Back in your inbox", m))
     }
 }
 
@@ -1901,7 +2020,7 @@ priv fn State.type_in(mut s: State, slot: Slot, change: ui.FieldChange) needs { 
             let _ = s.query.apply_change(change)
             let q = s.query.value.trim()
             s.hits = Set.new()
-            if q.is_empty() { s.place = .Role("inbox") } else {
+            if q.is_empty() { s.place = s.inbox_of(0) } else {
                 s.place = .Found
                 for id in bloodmail.store.search(q, 2000)? { let _ = s.hits.insert(id) }
             }

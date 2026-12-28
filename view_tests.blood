@@ -223,12 +223,13 @@ test "tabs keep room between them at any width, and a drop lands on the one it i
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
         assert s.tab == 0 && bloodmail.app.TABS[0] == -1
-        for width in [330.0f32, 353.0, 440.0, bloodmail.app.NAMES_W, 520.0] {
+        assert s.names_w() == 441.0
+        for width in [330.0f32, 353.0, 440.0, 441.0, 520.0] {
             s.mid_w = width
             for tab in bloodmail.app.TABS {
                 s.tab = tab
-                assert s.tab_named(1) == (width >= bloodmail.app.NAMES_W || tab == 0)
-                for i in 0..6u64 { assert s.tab_edge(i + 1) - s.tab_edge(i) >= bloodmail.app.TAB_ICON + 20.0 }
+                assert s.tab_named(1) == (width >= 441.0 || tab == 0)
+                for i in 0..5u64 { assert s.tab_edge(i + 1) - s.tab_edge(i) >= bloodmail.app.TAB_ICON + 20.0 }
                 // The last one ends inside the list.
                 assert s.tab_edge(5) + (if s.tab_named(5) { 49.0 } else { bloodmail.app.TAB_ICON }) <= width - 8.0
             }
@@ -679,6 +680,286 @@ test "both dividers can be dragged, stop where a pane would get too small, and a
     }
 }
 
+/// Lets everything that is moving arrive.
+priv fn rest(mut s: bloodmail.app.State, mut w: ui.Scene<bloodmail.app.Msg>, mut sh: ui.FakeShell) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    for _ in 0..50u64 { send(mut s, mut w, mut sh, .Tick { now_ns: w.now_ns + 16_000_000 }) }
+}
+priv fn order(s: bloodmail.app.State) -> str { let l = s.layout.write(); l[..l.find("|") ?? 0].clone() }
+/// The names down the sidebar, without accounts.
+priv fn down(s: bloodmail.app.State) -> str { let out: Vec<str> = []; for x in s.spots() { if x.place is .Some(_) { out.push(x.label.clone()) } }; std.text.join(out, " ") }
+priv fn along(s: bloodmail.app.State) -> str { let out: Vec<str> = []; for k in s.layout.tabs { out.push(bloodmail.app.kind_name(k)) }; std.text.join(out, " ") }
+/// The middle of a sidebar line and of a tab, in the window.
+priv fn spot_xy(s: bloodmail.app.State, name: str) -> (f32, f32) fails { std.NotFound } { let x = s.spots().find({ x => x.label == name }) ?? fail std.NotFound {}; (s.pane_x(.Side) + 60.0, bloodmail.app.SIDE_Y + x.y + 14.0 - s.side_top) }
+priv fn tab_xy(s: bloodmail.app.State, i: u64) -> (f32, f32) { (s.pane_x(.List) + s.tab_edge(i) + 9.0, bloodmail.app.HEAD_H + 15.0) }
+priv fn grip_xy(s: bloodmail.app.State, p: bloodmail.app.Pane) -> (f32, f32) { (s.pane_x(p) + s.pane_w(p) / 2.0, 7.0) }
+priv fn pane_rect(w: ui.Scene<bloodmail.app.Msg>, name: str) -> ui.Rect fails { std.NotFound } { w.rect_of(bloodmail.app.at("panes $name in")) ?? fail std.NotFound {} }
+
+test "panes are dragged into any order by their handles, and everything goes on working there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        assert order(s) == "sidebar list message"
+        // The handle is only one while the pointer is on it.
+        let g = grip_xy(s, .Reader)
+        send(mut s, mut w, mut sh, .Move { x: g.0, y: 30.0 })
+        assert s.head == .Some(.Reader) && !s.handle
+        send(mut s, mut w, mut sh, .Move { x: g.0, y: g.1 })
+        assert s.handle
+        // Held over another place, the others have made room before it is let go.
+        at(mut s, mut w, mut sh, g, (g.0 - 620.0, 20.0))
+        assert order(s) == "message sidebar list" && s.moving()
+        rest(mut s, mut w, mut sh)
+        assert std.f32.abs(pane_rect(w, "side")?.x - s.pane_w(.Reader)) < 0.6 && pane_rect(w, "reader")?.x == 0.0
+        // Escape puts it back, whatever the pointer does next.
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert order(s) == "sidebar list message" && !s.moving()
+        send(mut s, mut w, mut sh, .Move { x: 100.0, y: 20.0 })
+        send(mut s, mut w, mut sh, .Up { x: 100.0, y: 20.0 })
+        rest(mut s, mut w, mut sh)
+        assert order(s) == "sidebar list message" && std.f32.abs(pane_rect(w, "reader")?.x - s.pane_x(.Reader)) < 0.6
+        // Every order there is can be reached, and is what is drawn, remembered and used.
+        for go in [(bloodmail.app.Pane.Reader, 0.0f32, "message sidebar list"), (.List, 0.0, "list message sidebar"), (.Side, 400.0, "list sidebar message"), (.Reader, 300.0, "list message sidebar"), (.List, 900.0, "message sidebar list"), (.Side, 1000.0, "message list sidebar"), (.Side, 0.0, "sidebar message list")] {
+            let g = grip_xy(s, go.0)
+            let left = s.pane_x(go.0)
+            at(mut s, mut w, mut sh, g, (go.1 + (g.0 - left), 12.0))
+            send(mut s, mut w, mut sh, .Up { x: go.1 + (g.0 - left), y: 12.0 })
+            rest(mut s, mut w, mut sh)
+            assert order(s) == go.2
+            for p in bloodmail.app.PANES {
+                let r = pane_rect(w, match p { .Side => "side", .List => "list", .Reader => "reader" })?
+                assert std.f32.abs(r.x - s.pane_x(p)) < 0.6 && std.f32.abs(r.w - s.pane_w(p)) < 0.6
+            }
+            let page = s.reader_place() ?? fail std.NotFound {}
+            assert page.0 >= s.pane_x(.Reader) && page.0 + page.2 <= s.pane_x(.Reader) + s.pane_w(.Reader)
+            let again = bloodmail.app.State.new()
+            again.load()?
+            assert order(again) == go.2
+            // The dividers still widen what they belong to, whichever side of it they are on.
+            for x in [bloodmail.app.Split.Side, .List] {
+                let (e, had) = (s.edge(x), s.pane_w(x.pane()))
+                let by = if s.ahead(x.pane(), .Reader) { 24.0f32 } else { -24.0f32 }
+                at(mut s, mut w, mut sh, (e, 500.0), (e + by, 500.0))
+                send(mut s, mut w, mut sh, .Up { x: e + by, y: 500.0 })
+                assert std.f32.abs(s.pane_w(x.pane()) - had - 24.0) < 0.6
+                act(mut s, mut w, mut sh, [.Even(x)])
+            }
+            // Mail can still be dropped on a line and on a tab.
+            let row = (s.pane_x(.List) + 150.0, bloodmail.app.HEAD_H + bloodmail.app.TABS_H + 20.0)
+            at(mut s, mut w, mut sh, row, spot_xy(s, "Bin")?)
+            assert s.drag is .Some(d) && (d.spot is .Some(i) && s.spots()[i].label == "Bin")
+            at(mut s, mut w, mut sh, row, tab_xy(s, 3))
+            assert s.drag is .Some(d) && d.tab == .Some(2)
+            send(mut s, mut w, mut sh, .Move { x: row.0, y: row.1 })
+            send(mut s, mut w, mut sh, .Up { x: row.0, y: row.1 })
+            // Fields still get the keyboard.
+            press(mut s, mut w, mut sh, "/", ui.Mods {})
+            assert w.eph.focus == bloodmail.app.search_field()
+            send(mut s, mut w, mut sh, .Key { key: .Escape })
+        }
+        // A press that goes nowhere asks what to do instead.
+        let g = grip_xy(s, .Reader)
+        for i in [ui.Input.Move { x: g.0, y: g.1 }, ui.Input.Down { x: g.0, y: g.1 }, ui.Input.Up { x: g.0, y: g.1 }] { send(mut s, mut w, mut sh, i) }
+        assert s.context is .Some(c) && c.items.len() == 3 && c.items[2].name == "Reset layout"
+        act(mut s, mut w, mut sh, [.Pop(2)])
+        assert order(s) == "sidebar list message" && s.layout.write() == bloodmail.app.Layout.read("").write()
+    }
+}
+
+test "a moving pane goes in small steps, and stays with the pointer while it is held" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        rest(mut s, mut w, mut sh)
+        // At rest no pane reaches over another, or a screen reader finds only the topmost.
+        for p in ["side", "list", "reader"] { let (box, pane) = (w.rect_of(bloodmail.app.at("panes $p")) ?? fail std.NotFound {}, pane_rect(w, p)?); assert box.x == pane.x && box.w == pane.w }
+        act(mut s, mut w, mut sh, [.PutPane { pane: .Side, at: 2 }])
+        let (last, steps) = ([pane_rect(w, "side")?.x, pane_rect(w, "list")?.x, pane_rect(w, "reader")?.x], 0u64)
+        for _ in 0..40u64 {
+            send(mut s, mut w, mut sh, .Tick { now_ns: w.now_ns + 16_000_000 })
+            let now = [pane_rect(w, "side")?.x, pane_rect(w, "list")?.x, pane_rect(w, "reader")?.x]
+            // The sidebar has the whole window to cross.
+            for i in 0..3u64 { assert std.f32.abs(now[i] - last[i]) < (if i == 0 { 210.0 } else { 50.0 }) }
+            if now[1] != last[1] { steps += 1 }
+            // The two that make room keep touching.
+            assert std.f32.abs(now[1] + s.pane_w(.List) - now[2]) < 0.6
+            last = now
+        }
+        assert steps >= 8 && last[1] == 0.0
+        let g = grip_xy(s, .List)
+        at(mut s, mut w, mut sh, g, (g.0 + 300.0, 20.0))
+        rest(mut s, mut w, mut sh)
+        for x in [310.0f32, 500.0, 420.0] {
+            send(mut s, mut w, mut sh, .Move { x: g.0 + x, y: 25.0 })
+            assert std.f32.abs(pane_rect(w, "list")?.x - x) < 1.0
+        }
+        // Nor can it leave the window.
+        send(mut s, mut w, mut sh, .Move { x: 3000.0, y: 25.0 })
+        assert std.f32.abs(pane_rect(w, "list")?.x + s.pane_w(.List) - 1180.0) < 1.0
+        send(mut s, mut w, mut sh, .Cancel)
+        assert order(s) == "list message sidebar"
+    }
+}
+
+test "sidebar lines are dragged into any order, and a click still opens" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let a = s.accounts[0].id
+        for n in ["Old", "Receipts", "Travel"] { let _ = sql"INSERT INTO folders(account_id, path, name, role) VALUES($a, $n, $n, '')".exec()? }
+        s.hear(.Folders)?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        assert down(s) == "Inbox Starred Snoozed Drafts Sent Archive Junk Bin Old Receipts Travel"
+        let sent = spot_xy(s, "Sent")?
+        for i in [ui.Input.Move { x: sent.0, y: sent.1 }, ui.Input.Down { x: sent.0, y: sent.1 }, ui.Input.Up { x: sent.0 + 2.0, y: sent.1 }] { send(mut s, mut w, mut sh, i) }
+        assert s.place == .Role("sent") && s.carry is .None
+        // Up between two others.
+        let to = spot_xy(s, "Starred")?
+        at(mut s, mut w, mut sh, sent, to)
+        assert down(s) == "Inbox Sent Starred Snoozed Drafts Archive Junk Bin Old Receipts Travel"
+        send(mut s, mut w, mut sh, .Up { x: to.0, y: to.1 })
+        rest(mut s, mut w, mut sh)
+        assert !s.moving() && s.place == .Role("sent")
+        // Over the message it would land nowhere, so it goes back.
+        let bin = spot_xy(s, "Bin")?
+        at(mut s, mut w, mut sh, bin, (900.0, 100.0))
+        send(mut s, mut w, mut sh, .Up { x: 900.0, y: 100.0 })
+        rest(mut s, mut w, mut sh)
+        assert down(s) == "Inbox Sent Starred Snoozed Drafts Archive Junk Bin Old Receipts Travel"
+        // A label moves within its account, up to the top, and back again. Others stay out of the accounts.
+        let (old, travel) = (spot_xy(s, "Old")?, spot_xy(s, "Travel")?)
+        at(mut s, mut w, mut sh, travel, old)
+        send(mut s, mut w, mut sh, .Up { x: old.0, y: old.1 })
+        rest(mut s, mut w, mut sh)
+        assert down(s) == "Inbox Sent Starred Snoozed Drafts Archive Junk Bin Travel Old Receipts"
+        let first = spot_xy(s, "Sent")?
+        at(mut s, mut w, mut sh, spot_xy(s, "Receipts")?, first)
+        send(mut s, mut w, mut sh, .Up { x: first.0, y: first.1 })
+        rest(mut s, mut w, mut sh)
+        assert down(s) == "Inbox Receipts Sent Starred Snoozed Drafts Archive Junk Bin Travel Old"
+        let bottom = spot_xy(s, "Old")?
+        at(mut s, mut w, mut sh, spot_xy(s, "Starred")?, bottom)
+        send(mut s, mut w, mut sh, .Up { x: bottom.0, y: bottom.1 })
+        rest(mut s, mut w, mut sh)
+        assert down(s) == "Inbox Receipts Sent Snoozed Drafts Archive Junk Bin Starred Travel Old"
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert down(again) == down(s)
+        at(mut s, mut w, mut sh, spot_xy(s, "Receipts")?, spot_xy(s, "Old")?)
+        send(mut s, mut w, mut sh, .Up { x: 60.0, y: 400.0 })
+        rest(mut s, mut w, mut sh)
+        assert down(s).ends_with("Bin Starred Travel Old Receipts") || down(s).ends_with("Bin Starred Travel Receipts Old")
+        // By menu: one step at a time, and out of sight. The label that is gone is forgotten.
+        act(mut s, mut w, mut sh, [.Nudge { place: .Role("trash"), by: -1 }, .PutPlace { place: .Snoozed, home: .Hidden }, .PutPlace { place: .Role("inbox"), home: .Hidden }])
+        assert down(s).starts_with("Inbox Sent Drafts Archive Bin Junk Starred")
+        let id = (s.folders.find({ f => f.name == "Travel" }) ?? fail std.NotFound {}).id
+        act(mut s, mut w, mut sh, [.PutPlace { place: .Folder(id), home: .Hidden }])
+        assert !down(s).contains("Travel") && s.layout.write().contains("folder:$id")
+        let _ = sql"DELETE FROM folders WHERE id = $id".exec()?
+        s.hear(.Folders)?
+        assert !s.layout.write().contains("folder:$id")
+        act(mut s, mut w, mut sh, [.PutPlace { place: .Snoozed, home: .Side }])
+        assert down(s).starts_with("Inbox Snoozed Sent Drafts")
+    }
+}
+
+test "a tab goes to the sidebar and back, and what it shows goes with it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        // One of the two letters is from a business.
+        act(mut s, mut w, mut sh, [.SortAs(1)])
+        assert s.len() == 0
+        act(mut s, mut w, mut sh, [.Tab(1)])
+        assert s.len() == 2 && along(s) == "All Primary Business Promotions Social Updates"
+        // Along the tabs first.
+        let (business, last) = (tab_xy(s, 2), tab_xy(s, 5))
+        at(mut s, mut w, mut sh, business, (last.0 + 40.0, last.1))
+        assert along(s) == "All Primary Promotions Social Updates Business"
+        // Then, in the same drag, into the sidebar: a line of its own, with the mail that is waiting there.
+        let to = spot_xy(s, "Starred")?
+        send(mut s, mut w, mut sh, .Move { x: to.0, y: to.1 })
+        assert along(s) == "All Primary Promotions Social Updates" && down(s).starts_with("Inbox Business Starred")
+        send(mut s, mut w, mut sh, .Up { x: to.0, y: to.1 })
+        rest(mut s, mut w, mut sh)
+        assert s.place == .Kind(1) && s.len() == 2 && s.tab == 0 && !s.tabbed() && s.spots()[1].unread == 1
+        // The number keys follow what is there.
+        act(mut s, mut w, mut sh, [.Go(.Role("inbox"))])
+        assert s.len() == 0 && s.tabbed()
+        press(mut s, mut w, mut sh, "3", ui.Mods {})
+        assert s.tab == 2
+        press(mut s, mut w, mut sh, "6", ui.Mods {})
+        assert s.tab == 2
+        click(mut s, mut w, mut sh, "Business")?
+        assert s.place == .Kind(1) && s.len() == 2
+        // Mail dropped on the line teaches the sorter just as the tab did.
+        act(mut s, mut w, mut sh, [.SortAs(0), .Go(.Role("inbox")), .Tab(0)])
+        assert s.len() == 2
+        at(mut s, mut w, mut sh, (s.pane_x(.List) + 150.0, 110.0), spot_xy(s, "Business")?)
+        send(mut s, mut w, mut sh, .Up { x: 60.0, y: spot_xy(s, "Business")?.1 })
+        rest(mut s, mut w, mut sh)
+        assert s.len() == 0 && s.kinds[1] == 1
+        // Back among the tabs, from a place that has none: they come out to receive it.
+        act(mut s, mut w, mut sh, [.Go(.Role("sent"))])
+        assert !s.strip()
+        at(mut s, mut w, mut sh, spot_xy(s, "Business")?, (s.pane_x(.List) + 24.0, bloodmail.app.HEAD_H + 15.0))
+        assert s.strip() && along(s).starts_with("Business All Primary")
+        send(mut s, mut w, mut sh, .Up { x: s.pane_x(.List) + 24.0, y: bloodmail.app.HEAD_H + 15.0 })
+        rest(mut s, mut w, mut sh)
+        assert s.place == .Role("inbox") && s.tab == 1 && s.len() == 2 && !down(s).contains("Business") && along(s).starts_with("Business All Primary")
+        // Hidden, its mail is still in All, which can move but not hide.
+        act(mut s, mut w, mut sh, [.PutPlace { place: .Kind(1), home: .Hidden }, .PutPlace { place: .Kind(-1), home: .Hidden }])
+        assert s.tab == 0 && along(s) == "All Primary Promotions Social Updates"
+        act(mut s, mut w, mut sh, [.PutPlace { place: .Kind(-1), home: .Side }])
+        click(mut s, mut w, mut sh, "All")?
+        assert s.place == .Kind(-1) && s.len() == 2
+        // A notification finds its message there too.
+        act(mut s, mut w, mut sh, [.Go(.Role("inbox")), .Show("${s.accounts[0].id} ${s.mail.messages[0].thread}")])
+        assert s.items.len() > 0 && s.place == .Kind(-1)
+        // With every tab gone the inbox is everything again.
+        for k in s.layout.tabs.clone() { act(mut s, mut w, mut sh, [.PutPlace { place: .Kind(k), home: .Hidden }]) }
+        act(mut s, mut w, mut sh, [.Go(.Role("inbox"))])
+        assert !s.tabbed() && s.len() == 2
+        // Settings shows how things are, and puts it all back.
+        act(mut s, mut w, mut sh, [.Settings(.Layout)])
+        click(mut s, mut w, mut sh, "Primary, Tab")?
+        assert along(s) == "Primary" && s.sheet is .Settings(_)
+        click(mut s, mut w, mut sh, "Sidebar, Right")?
+        assert order(s) == "list message sidebar"
+        act(mut s, mut w, mut sh, [.ResetLayout])
+        assert along(s) == "All Primary Business Promotions Social Updates" && s.place == .Role("inbox") && s.sheet is .Settings(_)
+    }
+}
+
+test "tabs make way for each other without a jump" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        s.mid_w = 353.0
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        rest(mut s, mut w, mut sh)
+        let line = red_line(w) ?? fail std.NotFound {}
+        // Primary, which is open, is taken past two others; its line goes along.
+        act(mut s, mut w, mut sh, [.Nudge { place: .Kind(0), by: 1 }, .Nudge { place: .Kind(0), by: 1 }])
+        let at = line.0
+        for _ in 0..40u64 {
+            send(mut s, mut w, mut sh, .Tick { now_ns: w.now_ns + 16_000_000 })
+            let now = red_line(w) ?? fail std.NotFound {}
+            assert now.0 >= at - 0.6 && now.0 - at < 24.0 && std.f32.abs(now.1 - line.1) < 1.0
+            at = now.0
+        }
+        assert along(s) == "All Business Promotions Primary Social Updates"
+        assert std.f32.abs(at - s.pane_x(.List) - s.tab_edge(1)) < 1.0 && at > line.0 + 60.0
+    }
+}
+
 test "suggested addresses float over the fields and move nothing" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let s = small_box()?
@@ -813,7 +1094,7 @@ test "settings can be walked by key alone, and every row reached is on screen" {
         press(mut s, mut w, mut sh, ",", ui.Mods { cmd: true })
         assert w.eph.focus == bloodmail.app.settings_field() && picked(s)? == "Notifications"
         // Across the sections and back, stopping at the ends.
-        for want in [bloodmail.app.Section.Appearance, .Hotkeys, .Accounts, .Help, .Help] { send(mut s, mut w, mut sh, named(.Right)); assert panel(s)?.section == want }
+        for want in [bloodmail.app.Section.Appearance, .Layout, .Hotkeys, .Accounts, .Help, .Help] { send(mut s, mut w, mut sh, named(.Right)); assert panel(s)?.section == want }
         for want in [bloodmail.app.Section.Accounts, .Hotkeys] { send(mut s, mut w, mut sh, named(.Left)); assert panel(s)?.section == want }
         // Down the longest list to its end, then up again.
         for way in [ui.KeyIn.Down, .Up] {
@@ -828,7 +1109,7 @@ test "settings can be walked by key alone, and every row reached is on screen" {
             assert picked(s)? == (if way == .Down { "Put every hotkey back" } else { "Next conversation" })
         }
         // Return acts: a switch flips, a choice goes on to the next.
-        send(mut s, mut w, mut sh, named(.Left))
+        for _ in 0..2u64 { send(mut s, mut w, mut sh, named(.Left)) }
         assert picked(s)? == "Theme" && s.look == .Dark
         send(mut s, mut w, mut sh, named(.Enter))
         assert s.look == .Auto && s.sheet is .Settings(_)
@@ -1169,6 +1450,87 @@ test "a dropped file starts a message or joins the open one" {
         assert s.effects.any({ e => e is .AttachFiles { draft, paths } && draft == id && paths == ["/Users/me/a b.pdf"] })
         s.update(.Dropped("/Users/me/c.pdf"), mut c)
         assert s.compose is .Some(d) && d.id == id
+    }
+}
+
+/// A second account, with one letter in its inbox.
+priv fn second(mut s: bloodmail.app.State) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let b = bloodmail.store.save_account(bloodmail.store.Account { email: "work@y.org", name: "Me", username: "work", imap_host: "h", smtp_host: "h" })?
+    let m = bloodmail.mime.Mail { message_id: "w@y", subject: "Contract", date: 9, from: bloodmail.mime.Addr { name: "Bo", addr: "bo@y.org" }, to: [bloodmail.mime.Addr { name: "Me", addr: "work@y.org" }] }
+    if bloodmail.store.add(b, bloodmail.store.role_folder(b, "inbox")?, bloodmail.store.Arrival { uid: 1, size: 9, seen: false, flagged: false, mail: m.clone() })? is .Some(x) { bloodmail.store.save_body(x.id, m, "Please sign")? }
+    s.accounts_changed()?
+    b
+}
+
+test "several accounts share one inbox, or have one each, or both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        assert !s.section(.Accounts).any({ x => x.key == "inboxes" })
+        let b = second(mut s)?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        // Merged to begin with: one inbox, holding everything.
+        assert s.place == .Role("inbox") && s.len() == 3 && s.spots().filter({ x => x.label == "Inbox" }).len() == 1
+        click(mut s, mut w, mut sh, "Settings")?
+        click(mut s, mut w, mut sh, "Accounts")?
+        click(mut s, mut w, mut sh, "Inboxes, Separate")?
+        // Now one under each account, with tabs of its own, and nothing of the other's in it.
+        assert s.sheet is .Settings(_) && s.place is .Folder(_) && s.len() == 2 && s.tabbed()
+        assert s.spots()[0].label == "Starred" && s.spots().filter({ x => x.label == "Inbox" }).len() == 2
+        act(mut s, mut w, mut sh, [.Close])
+        let work = s.inbox_of(b)
+        act(mut s, mut w, mut sh, [.Go(work.clone())])
+        assert s.len() == 1 && s.shown[0].subject == "Contract"
+        // Home is the inbox of the account you are in, wherever you ask for it from.
+        act(mut s, mut w, mut sh, [.Go(.Role("inbox"))])
+        assert s.place == work
+        act(mut s, mut w, mut sh, [.Search])
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert s.place == work && s.len() == 1
+        // Found in the other account, a message is shown in that one's inbox.
+        act(mut s, mut w, mut sh, [.Search])
+        send(mut s, mut w, mut sh, .Commit { text: "Letter" })
+        assert s.len() == 2
+        send(mut s, mut w, mut sh, .Key { key: .Escape })
+        assert s.place != work && s.place is .Folder(_) && s.len() == 2
+        // A notification opens the inbox it came to.
+        let t = s.mail.messages.find({ m => m.account_id == b }) ?? fail std.NotFound {}
+        act(mut s, mut w, mut sh, [.Show("$b ${t.thread}")])
+        assert s.place == work && s.items.len() == 1
+        // It starts that way next time, and going back to one inbox shows one again.
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert again.apart() && again.place is .Folder(_) && again.len() == 2
+        act(mut s, mut w, mut sh, [.Inboxes(2)])
+        assert s.place == work && s.spots().filter({ x => x.label == "Inbox" }).len() == 3
+        act(mut s, mut w, mut sh, [.Inboxes(0)])
+        assert s.place == .Role("inbox") && s.len() == 3 && s.spots().filter({ x => x.label == "Inbox" }).len() == 1
+        // With one account left there is nothing to keep apart.
+        act(mut s, mut w, mut sh, [.Inboxes(1), .Go(work.clone())])
+        bloodmail.store.remove_account(b)?
+        s.accounts_changed()?
+        assert s.place == .Role("inbox") && s.len() == 2 && s.spots()[0].label == "Inbox"
+    }
+}
+
+test "with several accounts a notification says which address the mail came to" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let b = second(mut s)?
+        let m = s.mail.messages.find({ m => m.account_id == b }) ?? fail std.NotFound {}
+        let id = m.id
+        s.effects.clear()
+        s.hear(.Fresh { account: b, messages: [id] })?
+        assert s.effects.any({ e => e is .Notify { title, subtitle, body, .. } && title == "Bo" && subtitle == "Contract" && body == "To work@y.org\nPlease sign" })
+        // Many at once are told together, and still say where they came to.
+        for i in 2..5u32 { let _ = bloodmail.store.add(b, bloodmail.store.role_folder(b, "inbox")?, bloodmail.store.Arrival { uid: i, size: 9, seen: false, flagged: false, mail: bloodmail.mime.Mail { message_id: "w$i@y", subject: "More $i", date: 9, from: bloodmail.mime.Addr { name: "Bo", addr: "bo@y.org" }, to: [] } })? }
+        s.accounts_changed()?
+        let all: Vec<i64> = []
+        for x in s.mail.messages { if x.account_id == b { all.push(x.id) } }
+        s.effects.clear()
+        s.hear(.Fresh { account: b, messages: all })?
+        assert s.effects.any({ e => e is .Notify { title, body, .. } && title == "4 new messages" && body == "To work@y.org\nFrom Bo and others" })
     }
 }
 

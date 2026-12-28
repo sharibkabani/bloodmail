@@ -1,0 +1,34 @@
+namespace bloodmail.app
+
+/// Every pane, kind and line is somewhere, once, and what must be in reach is.
+priv fn sound(l: Layout) -> bool {
+    let all = " ${l.write().replace("|", " | ")} "
+    for w in ["sidebar", "list", "message", "inbox", "starred", "snoozed", "drafts", "sent", "archive", "junk", "trash", "kind:-1", "kind:0", "kind:1", "kind:2", "kind:3", "kind:4"] { if all.split(" $w ").len() != 2 { return false } }
+    l.panes.len() == 3 && l.home(.Role("inbox")) == .Side && l.home(.Kind(-1)) != .Hidden && Layout.read(l.write()).write() == l.write()
+}
+
+test "whatever was stored, the layout read back can be used" {
+    assert Layout.read("").write() == "sidebar list message|inbox starred snoozed drafts sent archive junk trash|kind:-1 kind:0 kind:1 kind:2 kind:4 kind:3||"
+    let mine = "message list sidebar|kind:1 inbox folder:12 starred snoozed drafts sent archive trash|kind:0 kind:-1 kind:3|junk kind:2 kind:4 folder:9|7 3"
+    assert Layout.read(mine).write() == mine
+    for t in ["|||", "list", "list list list|inbox inbox|kind:9 kind:x kind:0 kind:0|inbox kind:-1|a b", "a|b|c|d|e|f", "message|trash kind:0|kind:0|trash kind:0", mine.replace(" ", "  "), "||kind:2|", "\n|\0"] { assert sound(Layout.read(t)) }
+}
+
+test "no stored text at all can lose a place" (seed: u64, mut random: std.Tape) {
+    let words = ["sidebar", "list", "message", "inbox", "trash", "sent", "kind:0", "kind:-1", "kind:3", "kind:77", "folder:5", "folder:", "folder:-1", "12", "|", "|", " ", " ", " "]
+    let text = ""
+    for _i in 0..random.pick(60) { text.push(words[random.pick(words.len())]); if random.pick(4) > 0 { text.push(" ") } }
+    assert sound(Layout.read(text))
+}
+
+test "things put somewhere by name go where they usually are" {
+    let l = Layout.read("")
+    l.put(.Kind(1), .Side)
+    l.put(.Role("sent"), .Hidden)
+    l.put(.Kind(0), .Hidden)
+    assert l.write() == "sidebar list message|inbox kind:1 starred snoozed drafts archive junk trash|kind:-1 kind:2 kind:4 kind:3|sent kind:0|"
+    l.put(.Role("sent"), .Side)
+    l.put(.Kind(0), .Tabs)
+    l.put(.Kind(1), .Tabs)
+    assert l.write() == Layout.read("").write()
+}

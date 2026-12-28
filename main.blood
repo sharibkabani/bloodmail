@@ -200,6 +200,9 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
     let rx = std.bytes.Bytes.new()
     let opened: u64 = 0
     let cursor = ui.PointerCursor.Default
+    // How far the open message is from its place while its pane moves, as last drawn.
+    let shift = 0.0f32
+    let still = false
     while r.next(mut state,
         { s, mut sh =>
             sh.window_with(.Main, "Bloodmail", ui.app.WindowSpec {
@@ -213,7 +216,7 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
             sh.every("tick", std.time.millis(500), .Tick)
             if s.intro < bloodmail.app.INTRO { sh.frame() }
         },
-        { _, s, mut v => bloodmail.view.draw(s, mut v) },
+        { _, s, mut v => shift = bloodmail.view.paint(s, mut v) },
         { mut s, move m, mut c => s.update(move m, mut c) }) {
         if state.letter.is_none() { let _ = r.with_window(.Main) { mut w => state.letter = bloodmail.mac.letter(mut w) } }
         if state.intro < bloodmail.app.INTRO {
@@ -241,8 +244,10 @@ priv fn window(mut state: bloodmail.app.State, ear: std.os.Fd, bell: std.os.Fd, 
         if todo { r.invalidate_all() }
         let shape = if state.held() is .Some(_) { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default }
         if shape != cursor { cursor = shape; let _ = r.with_window(.Main) { mut w => let _ = w.set_cursor(shape) } }
+        // On a handle, a drag moves the pane and not the window.
+        if state.handle != still { still = state.handle; bloodmail.mac.Sys.still(if still { 1 } else { 0 }) }
         let at = state.reader_place() ?? (0.0, 0.0, 0.0, 0.0)
-        bloodmail.mac.Sys.place(at.0.to_f64(), at.1.to_f64(), at.2.to_f64(), at.3.to_f64(), if at.2 > 0.0 { 1 } else { 0 })
+        bloodmail.mac.Sys.place((at.0 + shift).to_f64(), at.1.to_f64(), at.2.to_f64(), at.3.to_f64(), if at.2 > 0.0 { 1 } else { 0 })
     }
 }
 

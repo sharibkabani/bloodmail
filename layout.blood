@@ -1,0 +1,412 @@
+/// Where everything sits, and how a pane, a tab or a sidebar line is picked up and put somewhere else.
+/// Things move between fixed places only, so every layout there is can be used.
+namespace bloodmail.app
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Side, List, Reader }
+pub const PANES: [Pane; 3] = [.Side, .List, .Reader]
+
+pub fn Pane.at(p: Pane) -> u64 { match p { .Side => 0, .List => 1, .Reader => 2 } }
+pub fn Pane.name(p: Pane) -> str { match p { .Side => "sidebar", .List => "list", .Reader => "message" } }
+
+/// Where a tab or a line can be.
+@derive(Copy, Eq, Show)
+pub enum Home { Tabs, Side, Hidden }
+
+pub struct Layout {
+    /// From left to right.
+    pub panes: Vec<Pane> = []
+    /// The top of the sidebar. A label that is here has left the part under its account.
+    pub side: Vec<Place> = []
+    /// Kinds of mail, as in `TABS`.
+    pub tabs: Vec<i64> = []
+    pub hidden: Vec<Place> = []
+    /// Labels under their accounts, once any has been moved. Others follow in the server's order.
+    pub labels: Vec<i64> = []
+}
+
+/// What can be picked up. A tab and its line in the sidebar are the same thing in two places.
+pub enum Thing { Pane(Pane), Line(Place) }
+
+/// Something being moved, and until it has glided home, the last thing that was.
+pub struct Carry {
+    pub what: Thing
+    pub from_x: f32
+    pub from_y: f32
+    pub x: f32
+    pub y: f32
+    /// How far into the thing the pointer took hold.
+    pub dx: f32
+    pub dy: f32
+    /// The pointer has moved far enough to mean it.
+    pub live: bool = false
+    /// False once let go.
+    pub held: bool = true
+    /// It was picked up from the tabs.
+    pub tab: bool = false
+    /// How everything was before, for Escape and for letting go over nothing.
+    pub was: Layout
+}
+
+/// The lines every mailbox has: name, picture and place, in their usual order.
+pub fn lines() -> Vec<(str, str, Place)> {
+    [("Inbox", "tray", .Role("inbox")), ("Starred", "star", .Starred), ("Snoozed", "clock", .Snoozed), ("Drafts", "pencil", .Drafts), ("Sent", "paperplane", .Role("sent")), ("Archive", "square.and.arrow.up", .Role("archive")), ("Junk", "exclamationmark.triangle", .Role("junk")), ("Bin", "trash", .Role("trash"))]
+}
+
+/// One word for a place, to store it under.
+priv fn word(p: Place) -> str { match p { .Role(r) => r.clone(), .Starred => "starred", .Snoozed => "snoozed", .Drafts => "drafts", .Kind(k) => "kind:$k", .Folder(id) => "folder:$id", .Found => "" } }
+
+priv fn read_word(w: str) -> Option<Place> {
+    for x in lines() { if word(x.2) == w { return .Some(x.2.clone()) } }
+    if w.starts_with("kind:") { let k = std.text.parse_i64(w[5..].clone()) ?? return .None; return if TABS[..].find_index({ t => t == k }) is .Some(_) { .Some(.Kind(k)) } else { .None } }
+    if w.starts_with("folder:") { let id = std.text.parse_i64(w[7..].clone()) ?? return .None; return .Some(.Folder(id)) }
+    .None
+}
+
+/// A number of its own for every place, so that a line keeps its identity while it moves.
+pub fn Place.key(p: Place) -> u64 {
+    match p { .Folder(id) => 1000 + id.to_u64(), .Kind(k) => 100 + (k + 1).to_u64(), _ => lines().find_index({ x => x.2 == p }) ?? 99 }
+}
+
+pub fn kind_name(kind: i64) -> str { if kind < 0 { "All" } else { bloodmail.sort.Kind.from_number(kind).label() } }
+
+/// Where a line belongs among the others when nobody has said.
+priv fn usual(p: Place) -> u64 {
+    match p {
+        .Role("inbox") => 0
+        .Kind(k) => 1 + (TABS[..].find_index({ t => t == k }) ?? 0)
+        .Folder(_) => 1000
+        _ => 10 + p.key()
+    }
+}
+
+priv fn joined(all: Vec<Place>) -> str { let out: Vec<str> = []; for p in all { out.push(word(p)) }; std.text.join(out, " ") }
+
+pub fn Layout.write(l: Layout) -> str {
+    let (panes, tabs, labels): (Vec<str>, Vec<Place>, Vec<str>) = ([], [], [])
+    for p in l.panes { panes.push(p.name()) }
+    for k in l.tabs { tabs.push(.Kind(k)) }
+    for id in l.labels { labels.push("$id") }
+    "${std.text.join(panes, " ")}|${joined(l.side)}|${joined(tabs)}|${joined(l.hidden)}|${std.text.join(labels, " ")}"
+}
+
+/// Reads a layout back. Whatever it leaves out, names twice or gets wrong goes to its usual place, so
+/// nothing can be lost and nothing at all is the usual layout.
+pub fn Layout.read(text: str) -> Layout {
+    let l = Layout {}
+    let part = text.split("|")
+    for w in (part.get(0) ?? "").split(" ") { for p in PANES { if p.name() == w && !l.panes.contains(p) { l.panes.push(p) } } }
+    for p in PANES { if !l.panes.contains(p) { l.panes.push(p) } }
+    for w in (part.get(1) ?? "").split(" ") { if read_word(w) is .Some(p) && !l.has(p) { l.side.push(p.clone()) } }
+    for w in (part.get(2) ?? "").split(" ") { if read_word(w) is .Some(.Kind(k)) && !l.has(.Kind(k)) { l.tabs.push(k) } }
+    // The inbox and the tab with everything can move but not hide: no mail is ever out of reach.
+    for w in (part.get(3) ?? "").split(" ") { if read_word(w) is .Some(p) && !l.has(p) && p.hides() { l.hidden.push(p.clone()) } }
+    for w in (part.get(4) ?? "").split(" ") { let n: Option<i64> = try std.text.parse_i64(w); if n is .Some(id) && !l.labels.contains(id) { l.labels.push(id) } }
+    for x in lines() { if !l.has(x.2) { l.put(x.2, .Side) } }
+    for k in TABS { if !l.has(.Kind(k)) { l.put(.Kind(k), .Tabs) } }
+    l
+}
+
+priv fn Layout.has(l: Layout, p: Place) -> bool { l.side.contains(p) || l.hidden.contains(p) || (p is .Kind(k) && l.tabs.contains(k)) }
+
+pub fn Place.hides(p: Place) -> bool { p != .Role("inbox") && p != .Kind(-1) && p != .Found }
+
+pub fn Layout.home(l: Layout, p: Place) -> Home { if p is .Kind(k) && l.tabs.contains(k) { .Tabs } else if l.hidden.contains(p) { .Hidden } else { .Side } }
+
+/// Takes a place out of wherever it is. A label is then back under its account.
+priv fn Layout.take(mut l: Layout, p: Place) {
+    l.side.retain { x => x != p }
+    l.hidden.retain { x => x != p }
+    if p is .Kind(k) { l.tabs.retain { x => x != k } }
+}
+
+/// Puts a place where it usually goes in one of its homes.
+pub fn Layout.put(mut l: Layout, p: Place, home: Home) {
+    l.take(p)
+    match home {
+        .Tabs => if p is .Kind(k) { let i = l.tabs.find_index({ t => usual(.Kind(t)) > usual(p) }) ?? l.tabs.len(); slip(mut l.tabs, i, k) }
+        .Side => if !(p is .Folder(_)) { let i = l.side.find_index({ x => usual(x) > usual(p) }) ?? l.side.len(); slip(mut l.side, i, p.clone()) }
+        .Hidden => l.hidden.push(p.clone())
+    }
+}
+
+priv fn slip<T>(mut all: Vec<T>, i: u64, move x: T) { let _ = try all.insert(std.num.min(i, all.len()), move x) }
+
+// ---------------------------------------------------------------- panes
+
+pub fn State.pane_w(s: State, p: Pane) -> f32 { match p { .Side => s.side(), .List => s.list_w(), .Reader => s.w - s.side() - s.list_w() } }
+
+/// Where a pane starts, in points from the window's left.
+pub fn State.pane_x(s: State, p: Pane) -> f32 {
+    let x = 0.0f32
+    if s.narrow() { return x }
+    for q in s.layout.panes { if q == p { break }; x += s.pane_w(q) }
+    x
+}
+
+/// Whether one pane is anywhere to the left of another.
+pub fn State.ahead(s: State, a: Pane, b: Pane) -> bool {
+    for q in s.layout.panes { if q == a { return a != b }; if q == b { return false } }
+    false
+}
+
+/// Where a divider is. The sidebar and the list each have one, on the side that faces the message.
+pub fn State.edge(s: State, x: Split) -> f32 {
+    let p = x.pane()
+    s.pane_x(p) + (if s.ahead(p, .Reader) { s.pane_w(p) } else { 0.0 })
+}
+
+pub fn Split.pane(x: Split) -> Pane { if x == .Side { .Side } else { .List } }
+
+/// The panes with `p` where its left edge is nearest to `left`.
+priv fn State.panes_with(s: State, p: Pane, left: f32) -> Vec<Pane> {
+    let rest = s.layout.panes.filter { q => q != p }
+    let (best, miss, x) = (0u64, 1.0e9f32, 0.0f32)
+    for i in 0..3u64 {
+        let d = std.f32.abs(x - left)
+        if d < miss { best = i; miss = d }
+        if i < 2 { x += s.pane_w(rest[i]) }
+    }
+    slip(mut rest, best, p)
+    rest
+}
+
+// ---------------------------------------------------------------- sidebar lines
+
+/// One line of the sidebar, or nothing for a label that is gone.
+pub fn State.line(s: State, p: Place) -> Option<Spot> {
+    match p {
+        .Kind(k) => {
+            let i = TABS[..].find_index({ t => t == k }) ?? return .None
+            let n = 0u64
+            for x in 0..5u64 { if k < 0 || x == k.to_u64() { n += s.kinds[x] } }
+            .Some(Spot { label: kind_name(k), icon: TAB_ICONS[i], place: .Some(p.clone()), y: 0.0, h: 28.0, unread: n })
+        }
+        .Folder(id) => {
+            let f = s.folders.find({ f => f.id == id }) ?? return .None
+            // An account's own inbox is listed unless they are merged into one.
+            if f.role == "inbox" && (s.accounts.len() < 2 || s.inboxes == 0) { return .None }
+            .Some(Spot { label: f.name.clone(), icon: if f.role == "inbox" { "tray" } else { "folder" }, place: .Some(p.clone()), y: 0.0, h: 28.0, unread: s.unread.lookup(id) ?? 0, account: f.account_id })
+        }
+        .Role("inbox") if s.apart() => .None
+        _ => {
+            let all = lines()
+            let x = all.find({ x => x.2 == p }) ?? return .None
+            .Some(Spot { label: x.0.clone(), icon: x.1.clone(), place: .Some(p.clone()), y: 0.0, h: 28.0, unread: if x.0 == "Inbox" { s.waiting } else { 0 } })
+        }
+    }
+}
+
+/// The labels under an account, in order, without those that moved to the top or are hidden.
+pub fn State.labels(s: State, account: i64) -> Vec<i64> {
+    let many = s.accounts.len() > 1 && s.inboxes > 0
+    let out: Vec<(u64, i64)> = []
+    for i in 0..s.folders.len() {
+        let f = s.folders[i]
+        if f.account_id != account || !(f.role.is_empty() || (many && f.role == "inbox")) || s.layout.has(.Folder(f.id)) { continue }
+        out.push((s.layout.labels.find_index({ x => x == f.id }) ?? (100_000 + i), f.id))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    let ids: Vec<i64> = []
+    for x in out { ids.push(x.1) }
+    ids
+}
+
+/// Keeps this order for one account's labels.
+priv fn Layout.order(mut l: Layout, ids: Vec<i64>) { l.labels.retain { x => !ids.contains(x) }; for id in ids { l.labels.push(id) } }
+
+/// The gap in the sidebar nearest to a line held at `y`, with the line in it.
+priv fn State.into_side(mut s: State, p: Place, y: f32) {
+    s.layout.take(p)
+    let all = s.spots()
+    let (best, miss) = (0u64, 1.0e9f32)
+    // Down the top part, then, for a label, down the part it came from.
+    let top: Vec<u64> = []
+    for i in 0..s.layout.side.len() { if s.line(s.layout.side[i]) is .Some(_) { top.push(i) } }
+    for i in 0..top.len() + 1 { let d = std.f32.abs(i.to_f32() * SPOT_H - y); if d < miss { best = i; miss = d } }
+    if p is .Folder(id) {
+        let account = (s.line(p) ?? return).account
+        let ids = s.labels(account).filter { x => x != id }
+        let start = (all.find({ x => x.place is .None && x.account == account && !x.add }) ?? return).y + 38.0
+        for j in 0..ids.len() + 1 { let d = std.f32.abs(start + j.to_f32() * SPOT_H - y); if d < miss { best = 1000 + j; miss = d } }
+        if best >= 1000 { slip(mut ids, best - 1000, id); s.layout.order(ids); return }
+    }
+    slip(mut s.layout.side, if best < top.len() { top[best] } else { s.layout.side.len() }, p.clone())
+}
+
+/// The gap between the tabs nearest to a tab held at `x`, in points from the list's edge.
+priv fn State.into_tabs(mut s: State, k: i64, x: f32) {
+    s.layout.take(.Kind(k))
+    let at = 0u64
+    for t in s.layout.tabs { let i = TABS[..].find_index({ y => y == t }) ?? 0; if s.tab_edge(i) + tab_width(i, if s.tab_named(i) { 1.0 } else { 0.0 }) / 2.0 < x { at += 1 } }
+    slip(mut s.layout.tabs, at, k)
+}
+
+// ---------------------------------------------------------------- moving things
+
+/// Whether this is off its place: in hand, or on its way home.
+pub fn State.lifted(s: State, p: Place) -> bool { s.carry is .Some(c) && c.live && (c.what is .Line(q) && q == p) }
+pub fn State.lifted_pane(s: State, p: Pane) -> bool { s.carry is .Some(c) && c.live && (c.what is .Pane(q) && q == p) }
+pub fn State.moving(s: State) -> bool { s.carry is .Some(c) && c.live && c.held }
+/// The tabs stay out while there is a kind of mail in hand to put among them.
+pub fn State.strip(s: State) -> bool { s.tabbed() || (s.carry is .Some(c) && c.live && c.held && (c.what is .Line(.Kind(_)))) }
+
+/// Follows the pointer with whatever is in hand, making room for it wherever it could go.
+pub fn State.haul(mut s: State, x: f32, y: f32) {
+    let c = std.mem.take(mut s.carry) ?? return
+    if !c.held { s.carry = .Some(move c); return }
+    c.x = x
+    c.y = y
+    c.live = !s.narrow() && (c.live || std.num.max(std.f32.abs(x - c.from_x), std.f32.abs(y - c.from_y)) > 5.0)
+    if c.live {
+        s.layout = c.was.clone()
+        s.glide = false
+        s.side_glide = c.what is .Line(_)
+        match c.what {
+            .Pane(p) => s.layout.panes = s.panes_with(p, std.num.clamp(x - c.dx, 0.0, s.w - s.pane_w(p)))
+            .Line(p) => {
+                let (side, list) = (s.pane_x(.Side), s.pane_x(.List))
+                if p is .Kind(k) && y >= HEAD_H - 14.0 && y < HEAD_H + TABS_H + 14.0 && x >= list && x < list + s.list_w() { s.into_tabs(k, x - list) }
+                else if x >= side && x < side + s.side() {
+                    // Held near an end, a long sidebar scrolls to show what is beyond it.
+                    if y < SIDE_Y + 14.0 { s.scroll_side(-8.0) } else if y > s.h - 50.0 { s.scroll_side(8.0) }
+                    s.into_side(p, y - c.dy - SIDE_Y + s.side_top)
+                }
+            }
+        }
+    }
+    s.carry = .Some(move c)
+}
+
+pub fn State.scroll_side(mut s: State, by: f32) {
+    let all = s.spots()
+    let end = if all.len() > 0 { all[all.len() - 1].y + 40.0 } else { 0.0 }
+    s.side_top = std.num.clamp(s.side_top + by, 0.0, std.num.max(end - (s.h - SIDE_Y - 40.0), 0.0))
+}
+
+/// Lets go: over nothing, or with `keep` false, everything goes back to how it was. Answers with what
+/// was only clicked.
+pub fn State.land(mut s: State, keep: bool) -> Option<Msg> needs { sql.Db } fails { sql.Error } {
+    let c = std.mem.take(mut s.carry) ?? return .None
+    if !c.held { s.carry = .Some(move c); return .None }
+    if !c.live {
+        if !keep { return .None }
+        return match c.what {
+            .Line(.Kind(k)) => .Some(if c.tab { .Tab(k) } else { .Go(.Kind(k)) })
+            .Line(p) => .Some(.Go(p.clone()))
+            .Pane(p) => .Some(.PaneMenu { pane: p, x: c.x, y: c.y })
+        }
+    }
+    if !keep { s.layout = c.was.clone() }
+    c.held = false
+    let what: Option<Place> = match c.what { .Line(p) => .Some(p.clone()), .Pane(_) => .None }
+    s.carry = .Some(move c)
+    if keep {
+        if what is .Some(p) {
+            // Put among the tabs from somewhere else, it is shown there.
+            if p is .Kind(k) && s.layout.tabs.contains(k) && !s.tabbed() { s.go(.Role("inbox")); s.tab = k }
+            s.follow(p)
+        }
+        s.keep_layout()?
+    }
+    .None
+}
+
+/// The tab an inbox opens on.
+pub fn State.first_tab(s: State) -> i64 { if s.layout.tabs.contains(0) { 0 } else { s.layout.tabs.get(0) ?? -1 } }
+
+/// What is on screen stays there when the tab or line it was opened from has moved.
+priv fn State.follow(mut s: State, p: Place) {
+    let .Kind(k) = p else { if s.layout.hidden.contains(p) && s.place == p { s.go(.Role("inbox")) }; return }
+    let home = s.layout.home(p)
+    if s.place == p && home != .Side { s.place = s.inbox_of(0); s.tab = if home == .Tabs { k } else { s.first_tab() } }
+    else if home != .Tabs && s.tab == k { if home == .Side && s.tabbed() { s.place = p.clone() }; s.tab = s.first_tab() }
+    else if !s.layout.tabs.contains(s.tab) { s.tab = s.first_tab() }
+    s.stale = true
+    s.moved = false
+}
+
+pub fn State.keep_layout(s: State) needs { sql.Db } fails { sql.Error } { bloodmail.store.set("layout", s.layout.write())? }
+
+/// Forgets labels that no longer exist, because their numbers are used again.
+pub fn State.prune(mut s: State) needs { sql.Db } fails { sql.Error } {
+    let was = s.layout.write()
+    let ids: Set<i64> = Set.new()
+    for f in s.folders { let _ = ids.insert(f.id) }
+    s.layout.side.retain { p => match p { .Folder(id) => ids.contains(id), _ => true } }
+    s.layout.hidden.retain { p => match p { .Folder(id) => ids.contains(id), _ => true } }
+    s.layout.labels.retain { id => ids.contains(id) }
+    if s.layout.write() != was { s.keep_layout()? }
+}
+
+/// Moves something at once, from a menu or from Settings.
+pub fn State.place_at(mut s: State, p: Place, home: Home) needs { sql.Db } fails { sql.Error } {
+    if home == .Hidden && !p.hides() { return }
+    s.side_glide = true
+    s.layout.put(p, home)
+    s.follow(p)
+    s.keep_layout()?
+}
+
+/// Moves a tab or a line one step. A label steps between its account's part and the top.
+pub fn State.nudge(mut s: State, p: Place, by: i64) needs { sql.Db } fails { sql.Error } {
+    s.side_glide = true
+    if p is .Kind(k) && s.layout.tabs.find_index({ t => t == k }) is .Some(i) {
+        if step(i, by, s.layout.tabs.len()) is .Some(j) { s.layout.tabs.swap(i, j) }
+    } else if s.layout.side.find_index({ x => x == p }) is .Some(i) {
+        if step(i, by, s.layout.side.len()) is .Some(j) { s.layout.side.swap(i, j) }
+        else if by > 0 && p is .Folder(id) {
+            s.layout.take(p)
+            let ids = s.labels((s.line(p) ?? return).account).filter { x => x != id }
+            slip(mut ids, 0, id)
+            s.layout.order(ids)
+        }
+    } else if p is .Folder(id) {
+        let ids = s.labels((s.line(p) ?? return).account)
+        let i = ids.find_index({ x => x == id }) ?? return
+        if step(i, by, ids.len()) is .Some(j) { ids.swap(i, j); s.layout.order(ids) } else if by < 0 { s.layout.side.push(p.clone()) }
+    }
+    s.keep_layout()?
+}
+
+priv fn step(i: u64, by: i64, n: u64) -> Option<u64> { let j = i.to_i64() + by; if j < 0 || j >= n.to_i64() { .None } else { .Some(j.to_u64()) } }
+
+/// Puts a pane first, second or third.
+pub fn State.put_pane(mut s: State, p: Pane, at: u64) needs { sql.Db } fails { sql.Error } {
+    s.glide = false
+    s.side_glide = false
+    s.layout.panes.retain { q => q != p }
+    slip(mut s.layout.panes, at, p)
+    s.keep_layout()?
+}
+
+pub fn State.reset_layout(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.layout = Layout.read("")
+    s.side_w = SIDE_W
+    s.mid_w = LIST_W
+    s.side_top = 0.0
+    s.glide = false
+    s.side_glide = true
+    if s.place is .Kind(k) { s.follow(.Kind(k)) }
+    s.stale = true
+    s.keep_widths()?
+    s.keep_layout()?
+}
+
+/// How a tab or a line can be moved without dragging it.
+pub fn State.move_menu(s: State, p: Place) -> Vec<Command> {
+    let tab = s.layout.home(p) == .Tabs
+    let out: Vec<Command> = [Command { name: if tab { "Move left" } else { "Move up" }, hint: "", msg: .Nudge { place: p.clone(), by: -1 } }, Command { name: if tab { "Move right" } else { "Move down" }, hint: "", msg: .Nudge { place: p.clone(), by: 1 } }]
+    if p is .Kind(_) { out.push(Command { name: if tab { "Move to the sidebar" } else { "Move to the tabs" }, hint: "", msg: .PutPlace { place: p.clone(), home: if tab { .Side } else { .Tabs } } }) }
+    if p.hides() { out.push(Command { name: "Hide", hint: "", msg: .PutPlace { place: p.clone(), home: .Hidden } }) }
+    out
+}
+
+pub fn State.pane_menu(s: State, p: Pane) -> Vec<Command> {
+    let i = s.layout.panes.find_index({ q => q == p }) ?? 0
+    let out: Vec<Command> = []
+    if i > 0 { out.push(Command { name: "Move left", hint: "", msg: .PutPane { pane: p, at: i - 1 } }) }
+    if i < 2 { out.push(Command { name: "Move right", hint: "", msg: .PutPane { pane: p, at: i + 1 } }) }
+    out.push(Command { name: "Reset layout", hint: "", msg: .ResetLayout })
+    out
+}

@@ -9,6 +9,8 @@ pub extern service Sys {
     /// Lines of "title<tab>name<tab>1 to stay in the background"; an empty line is a divider.
     fn dock(lines: [u8]) = "bloodmail_mac_dock"
     fn place(x: f64, y: f64, w: f64, h: f64, shown: i32) = "bloodmail_mac_place"
+    /// Whether a drag at the top leaves the window where it is.
+    fn still(on: i32) = "bloodmail_mac_still"
     /// Shows a conversation, as `bloodmail.reader.page` describes it.
     fn show(json: [u8]) = "bloodmail_mac_show"
     /// Calls one of the page's own functions, giving it the keyboard first if `focus` is not 0.

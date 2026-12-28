@@ -6,11 +6,13 @@ pub const VERSION: str = "0.1.0"
 const REPORTS: str = "https://github.com/sharibkabani/bloodmail/issues/new"
 
 @derive(Copy, Eq, Show)
-pub enum Section { General, Appearance, Hotkeys, Accounts, Help }
+pub enum Section { General, Appearance, Layout, Hotkeys, Accounts, Help }
 
-pub const SECTIONS: [Section; 5] = [.General, .Appearance, .Hotkeys, .Accounts, .Help]
+pub const SECTIONS: [Section; 6] = [.General, .Appearance, .Layout, .Hotkeys, .Accounts, .Help]
+/// The page of what was found, after those of the sections.
+pub const FOUND: u64 = 6
 
-pub fn Section.name(x: Section) -> str { match x { .General => "General", .Appearance => "Appearance", .Hotkeys => "Hotkeys", .Accounts => "Accounts", .Help => "Help" } }
+pub fn Section.name(x: Section) -> str { match x { .General => "General", .Appearance => "Appearance", .Layout => "Layout", .Hotkeys => "Hotkeys", .Accounts => "Accounts", .Help => "Help" } }
 pub fn Section.at(x: Section) -> u64 { SECTIONS[..].find_index({ y => y == x }) ?? 0 }
 
 pub struct Panel {
@@ -19,7 +21,7 @@ pub struct Panel {
     /// The row that Return acts on.
     pub pick: u64 = 0
     /// How far each section is scrolled, and what was found; `hops` counts the scrolls that must not glide.
-    pub tops: [f32; 6] = [0.0; 6]
+    pub tops: [f32; 7] = [0.0; 7]
     pub hops: u64 = 0
     /// The action waiting for a new key, a key that another action has, and why a key was refused.
     pub record: str = ""
@@ -106,6 +108,25 @@ pub fn State.section(s: State, x: Section) -> Vec<Setting> {
             out.push(Setting { section: x, key: "size", name: "Message text size", words: "zoom font bigger smaller", control: .Step { label: "${s.zoom}%", less: .Zoom(-1), more: .Zoom(1) } })
             out.push(Setting { section: x, key: "motion", name: "Animations", note: "Off, everything changes at once.", words: "animation reduce motion", control: .Switch { on: !s.calm, msg: .Calm } })
         }
+        .Layout => {
+            let spots: Vec<str> = ["Left", "Middle", "Right"]
+            out.push(Setting { section: x, key: "h1", name: "Panes", control: .Heading })
+            for p in [(Pane.Side, "Sidebar", "Or drag any pane by the handle at its top."), (Pane.Reader, "Message", "")] {
+                out.push(Setting { section: x, key: "pane-${p.1}", name: p.1.clone(), note: p.2.clone(), words: "pane order side move drag", control: .OneOf { names: spots.clone(), at: s.layout.panes.find_index({ q => q == p.0 }) ?? 0, msgs: [.PutPane { pane: p.0, at: 0 }, .PutPane { pane: p.0, at: 1 }, .PutPane { pane: p.0, at: 2 }] } })
+            }
+            out.push(Setting { section: x, key: "h2", name: "Kinds of mail. Drag them in the window to change their order.", control: .Heading })
+            for k in TABS {
+                let p = Place.Kind(k)
+                let (names, msgs): (Vec<str>, Vec<Msg>) = (["Tab", "Sidebar"], [.PutPlace { place: p.clone(), home: .Tabs }, .PutPlace { place: p.clone(), home: .Side }])
+                if p.hides() { names.push("Hidden"); msgs.push(.PutPlace { place: p.clone(), home: .Hidden }) }
+                out.push(Setting { section: x, key: "kind$k", name: kind_name(k), words: "tab inbox category sidebar hide show", control: .OneOf { names, at: match s.layout.home(p) { .Tabs => 0, .Side => 1, .Hidden => 2 }, msgs } })
+            }
+            out.push(Setting { section: x, key: "h3", name: "In the sidebar", control: .Heading })
+            for l in lines() { if l.2.hides() { out.push(s.shown_setting(l.0, l.2)) } }
+            for f in s.folders { if f.role.is_empty() { out.push(s.shown_setting(f.name, .Folder(f.id))) } }
+            out.push(Setting { section: x, key: "h4", name: "Start over", control: .Heading })
+            out.push(Setting { section: x, key: "layout", name: "Reset layout", note: "Panes, tabs and the sidebar go back to how they were.", words: "default restore", control: .Press { label: "Reset", msg: .ResetLayout } })
+        }
         .Hotkeys => {
             let group = ""
             for a in bloodmail.hotkeys.actions() {
@@ -118,6 +139,10 @@ pub fn State.section(s: State, x: Section) -> Vec<Setting> {
             out.push(Setting { section: x, key: "reset", name: "Put every hotkey back", words: "reset default shortcut", control: .Press { label: "Reset all", msg: .ResetKeys } })
         }
         .Accounts => {
+            if s.accounts.len() > 1 {
+                out.push(Setting { section: x, key: "h0", name: "All accounts", control: .Heading })
+                out.push(Setting { section: x, key: "inboxes", name: "Inboxes", note: match s.inboxes { 0 => "One inbox with the mail of every account.", 1 => "Each account has an inbox of its own.", _ => "One inbox for all, and one for each account." }, words: "merged merge separate unified combined together split layout", control: .OneOf { names: ["Merged", "Separate", "Both"], at: s.inboxes, msgs: [.Inboxes(0), .Inboxes(1), .Inboxes(2)] } })
+            }
             for a in s.accounts {
                 let bad = s.health.any({ h => h.account == a.id && h.state is .SignIn })
                 out.push(Setting { section: x, key: "h${a.id}", name: a.email.clone(), control: .Heading })
@@ -147,13 +172,18 @@ pub fn State.section(s: State, x: Section) -> Vec<Setting> {
     out
 }
 
+priv fn State.shown_setting(s: State, name: str, p: Place) -> Setting {
+    let on = s.layout.home(p) != .Hidden
+    Setting { section: .Layout, key: "show${p.key()}", name: "Show $name", words: "sidebar hide folder label", control: .Switch { on, msg: .PutPlace { place: p.clone(), home: if on { .Hidden } else { .Side } } } }
+}
+
 pub const UNDO: [i64; 4] = [6, 10, 20, 30]
 
 priv fn State.leaving(s: State) -> i64 { match s.sheet { .Settings(p) => p.leaving, _ => 0 } }
 
 pub fn Panel.searching(p: Panel) -> bool { !p.query.value.trim_view().is_empty() }
 /// Which of the scroll positions is in use: the section's own, or the one for what was found.
-pub fn Panel.page(p: Panel) -> u64 { if p.searching() { 5 } else { p.section.at() } }
+pub fn Panel.page(p: Panel) -> u64 { if p.searching() { FOUND } else { p.section.at() } }
 
 /// The rows on show: a section, or every setting with all the words typed.
 pub fn State.settings(s: State, p: Panel) -> Vec<Setting> {

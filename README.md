@@ -62,7 +62,7 @@ Press `?` for the list and `⌘K` for every command. Every key below except the 
 | `/` | Search |
 | `⌘F` `⌘P` | Find in the message, print it |
 | `⌘+` `⌘-` `⌘0` | Message text size |
-| `1`–`6` | All, Primary, Business, Promotions, Social, Updates |
+| `1`–`6` | The inbox tabs, from the left |
 | `Space` | Read on |
 | `⌘Return` | Send |
 | `⌘,` | Settings |
@@ -75,7 +75,17 @@ Click an attachment to look at it, or the arrow beside it to save it. To mark a 
 
 The red button only hides the window: mail keeps arriving, and the Dock icon brings it back. `⌘Q` quits.
 
-Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back. Widen the list to see the names of all six tabs; until then only the chosen one has its name.
+Drag the lines between the sidebar, the list and the message to resize them. Double-click one to put it back. Where the names of the tabs don't all fit, only the chosen one has its name.
+
+## Make it yours
+
+Everything moves by dragging, and what is in the way makes room.
+
+- **Panes**: point at the top of the sidebar, the list or the message, and drag the handle that shows. Any order works.
+- **Tabs**: drag one along the row, or into the sidebar, where it becomes a line of its own. Drag it back the same way.
+- **Sidebar**: drag a line up or down. A label can go to the top, and back under its account.
+
+Escape, or letting go over nothing, puts it back. Right-click a tab or a line to move or hide it without dragging. Settings, Layout does all of this too, brings back what you have hidden, and has **Reset layout**. The inbox and the tab with all mail can move but not hide, so no mail is ever out of reach.
 
 ## Settings
 
@@ -83,8 +93,9 @@ Drag the lines between the sidebar, the list and the message to resize them. Dou
 
 - **General**: what may notify you, how long sending can be undone, pictures, open at login, default mail app.
 - **Appearance**: light, dark or match the Mac, the accent color (nine of them, or any hue), message text size, animations. Every accent is adjusted until it can be read on black and on white.
+- **Layout**: where the panes are, which kinds of mail are tabs, sidebar lines or hidden, and Reset layout.
 - **Hotkeys**: click an action and press its new key. If another action has that key, it asks first.
-- **Accounts**: the name people see, signature, sign in again, remove, add.
+- **Accounts**: the name people see, signature, sign in again, remove, add. With more than one, merge their inboxes, keep them separate, or have both. Notifications then say which address the mail came to.
 - **Help**: report a bug, suggest an idea.
 
 ## The inbox

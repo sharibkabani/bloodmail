@@ -1,8 +1,9 @@
 /// Draws Settings. What moves does so on the same spring, and follows whatever it belongs to.
 namespace bloodmail.view
 
-const WIDE: f32 = 720.0
-const ICONS: [str; 5] = ["gearshape", "paintpalette", "keyboard", "person.crop.circle", "questionmark.circle"]
+const WIDE: f32 = 780.0
+const N: u64 = 6
+const ICONS: [str; 6] = ["gearshape", "paintpalette", "sidebar.left", "keyboard", "person.crop.circle", "questionmark.circle"]
 
 /// How much each of `n` things is the chosen one. Together they always make one, so what is placed by
 /// them glides straight from the old to the new.
@@ -39,7 +40,7 @@ pub fn settings(s: bloodmail.app.State, p: bloodmail.app.Panel, mut v: ui.View<b
             if !p.searching() {
                 let at = p.section.at()
                 if at > 0 { v.on_key(.Left, ui.Mods {}, .Settings(bloodmail.app.SECTIONS[at - 1])) }
-                if at < 4 { v.on_key(.Right, ui.Mods {}, .Settings(bloodmail.app.SECTIONS[at + 1])) }
+                if at + 1 < N { v.on_key(.Right, ui.Mods {}, .Settings(bloodmail.app.SECTIONS[at + 1])) }
             }
         }
         let rule = v.style(ui.Style { bg: .Some(k.line) })
@@ -47,12 +48,12 @@ pub fn settings(s: bloodmail.app.State, p: bloodmail.app.Panel, mut v: ui.View<b
         let clip = v.style(ui.Style { clip_children: true, snap_children: true })
         v.stack("body", ui.Box { h: .Fixed(room), style: clip }) { mut v =>
             let on = p.page()
-            let share = shares(mut v, "page", 6, on)
+            let share = shares(mut v, "page", N + 1, on)
             // The section being left goes the other way from the one arriving.
             let old = on
-            for i in 0..6u64 { if i != on && share[i] > 0.01 && (old == on || share[i] > share[old]) { old = i } }
+            for i in 0..N + 1 { if i != on && share[i] > 0.01 && (old == on || share[i] > share[old]) { old = i } }
             let way = if old < on { 1.0f32 } else { -1.0f32 }
-            if old != on && old < 5 { page(s, p, s.section(bloodmail.app.SECTIONS[old]), "gone", old, w, room, share[old], 0.0 - way, mut v, k) }
+            if old != on && old < N { page(s, p, s.section(bloodmail.app.SECTIONS[old]), "gone", old, w, room, share[old], 0.0 - way, mut v, k) }
             page(s, p, s.settings(p), "live", on, w, room, if old == on { 1.0 } else { share[on] }, way, mut v, k)
         }
         v.rect("rule2", ui.Box { h: .Fixed(1.0), style: rule })
@@ -67,20 +68,20 @@ pub fn settings(s: bloodmail.app.State, p: bloodmail.app.Panel, mut v: ui.View<b
 
 priv fn first_char(s: str) -> Option<u32> { for c in s.chars() { return .Some(c) }; .None }
 
-/// The five sections across the top, with one line that glides under them.
+/// The sections across the top, with one line that glides under them.
 priv fn sections(p: bloodmail.app.Panel, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
     let f = font(12.5, ui.FACE_MEDIUM)
-    let x: [f32; 6] = [0.0; 6]
-    for i in 0..5u64 { x[i + 1] = x[i] + 18.0 + 6.0 + v.measure_text(bloodmail.app.SECTIONS[i].name(), f) + 22.0 }
+    let x: [f32; 7] = [0.0; 7]
+    for i in 0..N { x[i + 1] = x[i] + 18.0 + 6.0 + v.measure_text(bloodmail.app.SECTIONS[i].name(), f) + 22.0 }
     let on = p.section.at()
     let still = v.style(ui.Style { snap_children: true })
-    v.stack("sections", ui.Box { w: .Fixed(x[5]), h: .Fill, style: still }) { mut v =>
-        let share = shares(mut v, "s", 5, on)
+    v.stack("sections", ui.Box { w: .Fixed(x[N]), h: .Fill, style: still }) { mut v =>
+        let share = shares(mut v, "s", N, on)
         // Under a search it steps back, because what is shown comes from all of them.
         let here = v.spring("here", if p.searching() { 0.0 } else { 1.0 }, MOVE)
         v.row("names", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.decorative()
-            for i in 0..5u64 {
+            for i in 0..N {
                 v.row_ix(i, ui.Box { w: .Fixed(x[i + 1] - x[i]), h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                     let much = std.num.clamp(share[i], 0.0, 1.0) * here
                     v.spacer("in", .Fixed(2.0), .Fill)
@@ -91,7 +92,7 @@ priv fn sections(p: bloodmail.app.Panel, mut v: ui.View<bloodmail.app.Msg>, k: I
             }
         }
         let (from, wide) = (0.0f32, 0.0f32)
-        for i in 0..5u64 { from += (x[i] + 2.0) * share[i]; wide += (x[i + 1] - x[i] - 18.0) * share[i] }
+        for i in 0..N { from += (x[i] + 2.0) * share[i]; wide += (x[i + 1] - x[i] - 18.0) * share[i] }
         v.col("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
             v.decorative()
             v.row("r", ui.Box { h: .Fixed(2.0) }) { mut v =>
@@ -101,13 +102,13 @@ priv fn sections(p: bloodmail.app.Panel, mut v: ui.View<bloodmail.app.Msg>, k: I
             }
         }
         v.row("press", ui.Box { h: .Fill }) { mut v =>
-            for i in 0..5u64 { v.button_box("b$i", bloodmail.app.SECTIONS[i].name(), .Fixed(x[i + 1] - x[i]), .Fill, unseen(mut v), .Settings(bloodmail.app.SECTIONS[i])) }
+            for i in 0..N { v.button_box("b$i", bloodmail.app.SECTIONS[i].name(), .Fixed(x[i + 1] - x[i]), .Fill, unseen(mut v), .Settings(bloodmail.app.SECTIONS[i])) }
         }
     }
 }
 
 /// A button that is only an area: the drawing is somebody else's.
-priv fn unseen(mut v: ui.View<bloodmail.app.Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() }) }
+pub fn unseen(mut v: ui.View<bloodmail.app.Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() }) }
 
 /// One section's rows, `share` of the way in from the side `way` points to.
 priv fn page(s: bloodmail.app.State, p: bloodmail.app.Panel, all: Vec<bloodmail.app.Setting>, key: str, at: u64, w: f32, room: f32, share: f32, way: f32, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
