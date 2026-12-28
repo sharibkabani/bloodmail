@@ -16,6 +16,7 @@ stop() { echo "$1" >&2; exit 1; }
 SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | awk '/Developer ID Application/ { print $2; exit }')}
 [ -n "$SIGN_ID" ] || stop "No Developer ID on this Mac"
 if [ -z "${REHEARSE:-}" ]; then
+  [ -z "${KEY_FILE:-}" ] || stop "KEY_FILE is only for rehearsals"
   [ -z "$(git status --porcelain)" ] || stop "Commit everything first"
   git fetch -q origin && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || stop "Push first, so the release matches the code"
   ! gh release view "v$version" >/dev/null 2>&1 || stop "$version is out already. Raise the version."

@@ -36,21 +36,23 @@ Still missing, most important first.
 
 ## Stage 5: ship it
 
-- **Opens on any Mac.** Notarized by Apple, one download for Apple silicon and Intel, tested on macOS 15 and later.
-- **Updates.** "Check for Updates…" in the Bloodmail menu and a quiet daily check, using Sparkle, which most Mac apps outside the App Store use. One command publishes a new version, and only updates signed with our key install.
+Done: one app for Apple silicon and Intel; updates with Sparkle, by themselves once a day or from the Bloodmail menu;
+one command that builds, notarizes and publishes; Gmail's app password explained step by step; a privacy page and release notes.
+
+Still open:
+
+- **Apple's approval.** The release script asks for it, but needs the owner's sign-in saved once. Not tried yet.
+- **macOS 15 and 26.** Built for them, only run on 27. The Intel half has only run on Apple silicon, translated.
 - **Outlook sign-in** with a button, using one registration of ours instead of one per person.
-- **Bug reports for everyone.** They open a GitHub issue in this repository, which only its owner can see while it is private. Point them at the public one, and offer an email for people without GitHub.
-- **VoiceOver**: pointing at things in Settings, or while a notice is showing, finds the window and not the thing. Moving with the keyboard works.
-- **First run**: a short welcome, and Gmail's app password explained step by step.
-- **Download page**: a link that always gives the newest version, a privacy page, and release notes.
+- **Bug reports without GitHub**: an email address for people who have no account there.
+- **VoiceOver**: pointing at Settings where it covers an open message finds the message. Moving with the keyboard works.
 - **A trial with 5 to 10 people** before the link goes public.
 
 ## Needed from the owner
 
 - Notarizing: an app-specific password from the Apple account, saved once on this Mac.
 - Outlook: a free app registration in Microsoft Entra.
-- A public repository for downloads, updates and bug reports, while this one is private.
-- Before going open source: a license.
+- The key that signs updates is in the keychain of the Mac that releases. Without a copy of it, nobody can update the app again.
 
 ## Later
 

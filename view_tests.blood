@@ -603,7 +603,7 @@ test "every button made of words can be pressed" {
         s.hear(.Found(bloodmail.setup.known("ada@gmail.com") ?? fail std.NotFound {}))?
         act(mut s, mut w, mut sh, [.Begin])
         assert w.eph.focus == bloodmail.app.setup_field("password")
-        click(mut s, mut w, mut sh, "Make one at Google ↗")?
+        click(mut s, mut w, mut sh, "Open Google's page ↗")?
         assert s.effects.any({ e => e is .Open(url) && url == "https://myaccount.google.com/apppasswords" })
         click(mut s, mut w, mut sh, "Use another address")?
         assert s.sheet is .Setup(u) && u.step == .Email

@@ -4,7 +4,9 @@ A fast, quiet mail app for the Mac, written in [Blood](https://github.com/anomal
 
 ![The inbox](assets/screenshot.png)
 
-9.1 MB. With 20,000 messages on an M-series Mac the mailbox loads in about 23 ms, a search key takes 2 ms, and archiving takes 6 ms (`bench.blood`). Mail itself is drawn by WebKit, the engine in Safari, which macOS already has.
+**[Download](https://github.com/sharibkabani/bloodmail/releases)** for macOS 15 or later, on Apple silicon and Intel. Open it, drag Bloodmail to Applications, and it keeps itself up to date from there. [What is new](CHANGELOG.md) · [Privacy](PRIVACY.md)
+
+A 13 MB download. With 20,000 messages on an M-series Mac the mailbox loads in about 23 ms, a search key takes 2 ms, and archiving takes 6 ms (`bench.blood`). Mail itself is drawn by WebKit, the engine in Safari, which macOS already has.
 
 ## Build
 
@@ -123,10 +125,7 @@ Deleting a label in Gmail leaves its mail in Archive. On other servers, deleting
 
 ## Privacy
 
-- Sorting happens on this Mac, or by Google if it is a Gmail account. Nothing about your mail goes to anyone but your own provider.
-- Scripts in mail never run, and nothing it loads can store cookies.
-- Pictures load by themselves, and a sender can tell from that when you opened something. One-pixel trackers are always removed, and pictures in Junk always wait. To be asked first everywhere, turn off "Show pictures in mail" in Settings.
-- To find an unknown provider's servers, the part of your address after the @ is looked up with public services.
+No servers of ours, no accounts, no analytics. [PRIVACY.md](PRIVACY.md) lists everything Bloodmail connects to, and what it keeps on your Mac.
 
 ## Limits
 
@@ -149,3 +148,5 @@ blood test *_tests.blood
 Before every install, go through [test/DAILY.md](test/DAILY.md) by hand.
 
 `sh test/mac/run.sh` clicks every kind of link in the message view, searches it, writes a message with real keys and pastes, and connects to a dozen real mail servers without signing in. `test/server/run.sh` starts a throwaway mail server in Docker, and `blood run bloodmail.live.main` then plays two people writing to each other through it. `blood run bloodmail.demo.main -- OUT_DIR` draws every screen to a file, except the message itself, which only WebKit can draw.
+
+To release: raise the version in `package.blood` and `settings.blood`, say what is new in `CHANGELOG.md`, commit, push, and run `sh scripts/release.sh`. It builds for both kinds of Mac, has Apple notarize the result, signs the update and publishes it. `REHEARSE=1` stops before Apple and GitHub.

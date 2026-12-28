@@ -239,6 +239,19 @@ static NSMenu *dock_menu(id self, SEL _cmd, NSApplication *app) {
 
 static NSString *text(const uint8_t *p, uint64_t n) { return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @""; }
 
+// What VoiceOver finds under the pointer. The toolkit answers with the topmost box, which may be one that only
+// arranges others and lies over the whole window. This looks through those to what can be read or pressed, and
+// answers with the button instead of the words on it, which do nothing when pressed.
+static BOOL only_shows(id e) { return [@[NSAccessibilityStaticTextRole, NSAccessibilityImageRole, NSAccessibilityGroupRole] containsObject:[e accessibilityRole]]; }
+static id pointed_at(id self, SEL _cmd, NSPoint p) {
+    for (id kid in [[self accessibilityChildren] reverseObjectEnumerator]) {
+        id hit = [kid accessibilityHitTest:p];
+        if (hit) return [[self accessibilityRole] isEqualToString:NSAccessibilityButtonRole] && only_shows(hit) ? self : hit;
+    }
+    if ([[self accessibilityRole] isEqualToString:NSAccessibilityGroupRole] && ![[self accessibilityLabel] length]) return nil;
+    return NSPointInRect(p, [self accessibilityFrame]) ? self : nil;
+}
+
 // The red button and Command-W put the app away; mail keeps arriving. Command-Q still quits.
 static BOOL close_hides(id self, SEL _cmd, NSWindow *w) { [NSApp hide:nil]; return NO; }
 
@@ -259,6 +272,7 @@ void bloodmail_mac_start(int32_t bell) {
     (void)watching; // Held for as long as the app runs.
     // The toolkit has made its own menus by the time the app says it has launched.
     [NSNotificationCenter.defaultCenter addObserver:g_helper selector:@selector(menus:) name:NSApplicationDidFinishLaunchingNotification object:nil];
+    method_setImplementation(class_getInstanceMethod(NSClassFromString(@"UiA11yElement"), @selector(accessibilityHitTest:)), (IMP)pointed_at);
     Class d = NSClassFromString(@"UiAppDelegate");
     class_addMethod(d, @selector(applicationDockMenu:), (IMP)dock_menu, "@@:@");
     class_addMethod(d, @selector(application:openURLs:), (IMP)open_urls, "v@:@@");

@@ -93,6 +93,9 @@ pub struct Compose {
 /// Lines above the message: who it is for, and the subject.
 pub fn Compose.lines(c: Compose) -> f32 { if c.signing { 0.0 } else if c.show_cc { 4.0 } else { 2.0 } }
 
+/// What to do before typing the password, while that is what is asked.
+pub fn Setup.steps(u: Setup) -> Vec<str> { if (u.step == .Password || u.step == .Checking) && u.plan is .Some(p) { p.steps.clone() } else { [] } }
+
 @derive(Copy, Eq, Show)
 pub enum Step { Email, Looking, Password, Servers, Client, Browser, Checking }
 
@@ -1936,7 +1939,8 @@ priv fn State.open_draft(mut s: State, id: i64) needs { sql.Db, std.sys.Clock, s
     s.park()?
     // One that was to be sent later must not go out while you change it.
     match bloodmail.store.recall(id)? { .None => return s.say("Too late, it is being sent"), .Some(was) => if was { s.say("No longer scheduled. Send it again when it is ready.") } }
-    let row = sql"UPDATE drafts SET held = 1 WHERE id = $id RETURNING id, json AS name, account_id AS size".query_opt<FileRow>()? ?? return
+    let row = sql"SELECT id, json AS name, account_id AS size FROM drafts WHERE id = $id".query_opt<FileRow>()? ?? return
+    let _ = sql"UPDATE drafts SET held = 1 WHERE id = $id".exec()?
     s.edit_draft(id, row.size, std.json.decode<Saved>(row.name) ?? Saved {}, false)?
     s.stale = true
 }

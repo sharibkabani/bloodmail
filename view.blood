@@ -1076,7 +1076,7 @@ priv fn palette(s: bloodmail.app.State, p: bloodmail.app.Palette, mut v: ui.View
 priv fn setup(s: bloodmail.app.State, u: bloodmail.app.Setup, mut v: ui.View<bloodmail.app.Msg>, k: Ink) {
     let first = s.accounts.len() == 0
     if first { shore(s, mut v, k) }
-    sheet(s, mut v, k, "setup", 420.0, std.num.max(if !first { s.h * 0.16 } else if u.step == .Servers { s.h * 0.5 - 320.0 } else { s.h * 0.5 - 250.0 }, 36.0), !first) { mut v =>
+    sheet(s, mut v, k, "setup", 420.0, std.num.max(if !first { s.h * 0.16 } else if u.step == .Servers || u.steps().len() > 0 { s.h * 0.5 - 320.0 } else { s.h * 0.5 - 250.0 }, 36.0), !first) { mut v =>
         let pad = v.style(ui.Style { pad: ui.Insets.all(28.0) })
         v.col("in", ui.Box { gap: 12.0, align: .Center, style: pad }) { mut v =>
             let big = if first && (u.step == .Email || u.step == .Looking) { 46.0f32 } else { 26.0f32 }
@@ -1089,7 +1089,7 @@ priv fn setup(s: bloodmail.app.State, u: bloodmail.app.Setup, mut v: ui.View<blo
             let again = s.accounts.any({ a => a.email == u.email.value })
             let (title, note) = match u.step {
                 .Email | .Looking => if again { ("Sign in again", u.email.value.clone()) } else { (if first { "Bloodmail" } else { "Add an account" }, if first { "Fast, quiet mail." } else { "It gets its own inbox, and joins the shared one." }) }
-                .Password | .Checking => ("Enter your password", match plan { .Some(p) => p.hint.clone(), .None => "" })
+                .Password | .Checking => (if u.steps().len() > 0 { "Make an app password" } else { "Enter your password" }, match plan { .Some(p) => p.hint.clone(), .None => "" })
                 .Servers => ("Mail servers", "Bloodmail could not find these on its own. Your provider lists them under IMAP and SMTP.")
                 .Client => ("Connect to $brand", "$brand only lets registered apps sign in. Paste the client ID from your own free registration. The README has the steps.")
                 .Browser => ("Finish in your browser", "Approve access there and come back. This window will continue by itself.")
@@ -1098,9 +1098,25 @@ priv fn setup(s: bloodmail.app.State, u: bloodmail.app.Setup, mut v: ui.View<blo
             v.text("title", title, ts)
             v.describe_heading()
             if !note.is_empty() { let ns = v.style(ui.Style { color: .Some(k.muted), text_align: .Some(.Center), font: ui.Font { line_height: 21.0, ..font(if big > 40.0 { 15.0 } else { 13.5 }, ui.FACE_REGULAR) } }); v.text_box("note", note, .Fixed(330.0), .Hug, ns) }
+            if u.steps().len() > 0 {
+                v.col("steps", ui.Box { w: .Fixed(330.0), gap: 7.0 }) { mut v =>
+                    let steps = u.steps()
+                    for i in 0..steps.len() {
+                        v.row("s$i", ui.Box { gap: 10.0 }) { mut v =>
+                            let ns = v.style(ui.Style { color: .Some(k.vein), font: ui.Font { line_height: 19.0, ..font(13.0, ui.FACE_SEMIBOLD) } })
+                            v.text("n", "${i + 1}", ns)
+                            let ls = v.style(ui.Style { color: .Some(k.text), font: ui.Font { line_height: 19.0, ..font(13.0, ui.FACE_REGULAR) } })
+                            v.text_box("t", steps[i], .Fill, .Hug, ls)
+                        }
+                    }
+                }
+            }
             if u.step == .Password && plan is .Some(p) && !p.link.is_empty() {
-                let who = if provider == "google" { "Google" } else { "your account page" }
-                small_button(mut v, "link", "Make one at $who ↗", .Link(p.link.clone()), k.vein, .Some(k.sel), k.line)
+                let google = provider == "google"
+                v.row("links", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    small_button(mut v, "link", if google { "Open Google's page ↗" } else { "Make one at your account page ↗" }, .Link(p.link.clone()), k.vein, .Some(k.sel), k.line)
+                    if google { small_button(mut v, "two", "2-Step Verification ↗", .Link("https://myaccount.google.com/signinoptions/twosv"), k.muted, .Some(k.sel), k.line) }
+                }
             }
             v.spacer("g", .Fill, .Fixed(if big > 40.0 { 18.0 } else { 4.0 }))
             match u.step {

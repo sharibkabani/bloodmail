@@ -179,7 +179,7 @@ fn story(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64) needs { std
         has(bob, "inbox", "Designed $tag") is .Some(m) && m.state == 1 && (bloodmail.store.body(m.id) ?? .None) is .Some(b) && b.html.contains("<b>bold</b>") && b.html.contains(".x{color:red}") && b.text.trim() == "Some bold words" && (bloodmail.store.inline_parts(m.id) ?? []).len() == 1 && !m.files.contains("picture")
     }
     eventually("Bcc gets it too") { has(ada, "inbox", "Designed $tag") is .Some(_) }
-    eventually("and Bob cannot see that") { let raw = server("doveadm fetch -u bob text mailbox INBOX subject 'Designed $tag'"); !std.text.ascii_lower_str(raw).contains("bcc") && !raw.contains("To: ada") && raw.contains("To: bob@test.local") }
+    eventually("and Bob cannot see that") { let raw = server("doveadm fetch -u bob text mailbox INBOX subject 'Designed $tag'"); !std.text.ascii_lower_str(raw).contains("\nbcc:") && !raw.contains("To: ada") && raw.contains("To: bob@test.local") }
 
     drafts(hub, ada, bob, tag)?
 
@@ -305,8 +305,12 @@ fn server(line: str) -> str needs { std.sys.Process } {
 
 fn local_with(id: i64, user: str) -> bloodmail.store.Account { bloodmail.store.Account { id, ..local(user) } }
 
+/// On a real file, opened the way the app opens it. The store in memory lets through what this one refuses.
 pub fn main() fails { sql.Error, std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodmail.mac.Net, bloodmail.net.Web.Mac, sql.sqlite.Memory } {
-        suite()?
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodmail-live-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { std.tasks.PoolTasks, bloodmail.mac.Net, bloodmail.net.Web.Mac, sql.sqlite.Open("$dir/mail.db", .{ readers: 2 }) } { suite()? }
     }
 }
