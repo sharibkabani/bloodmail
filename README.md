@@ -150,3 +150,7 @@ Before every install, go through [test/DAILY.md](test/DAILY.md) by hand.
 `sh test/mac/run.sh` clicks every kind of link in the message view, searches it, writes a message with real keys and pastes, and connects to a dozen real mail servers without signing in. `test/server/run.sh` starts a throwaway mail server in Docker, and `blood run bloodmail.live.main` then plays two people writing to each other through it. `blood run bloodmail.demo.main -- OUT_DIR` draws every screen to a file, except the message itself, which only WebKit can draw.
 
 To release: raise the version in `package.blood` and `settings.blood`, say what is new in `CHANGELOG.md`, commit, push, and run `sh scripts/release.sh`. It builds for both kinds of Mac, has Apple notarize the result, signs the update and publishes it. `REHEARSE=1` stops before Apple and GitHub.
+
+## License
+
+[MIT](LICENSE). The app also carries [Sparkle](https://sparkle-project.org), which installs its updates, and parts of Blood; their licenses are inside it, in `Licenses.txt`.
