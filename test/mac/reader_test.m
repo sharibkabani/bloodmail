@@ -234,6 +234,17 @@ static void writing(void) {
     has(@"another sender, another signature", @[@"<div>Hello</div>", @"Ada at work"], @[@"at home"]);
     open_draft(@{ @"sign": @"" });
     has(@"or none", @[@"<div>Hello</div>"], @[@"gmail_signature"]);
+    // A draft from another device is a whole page. Opening and closing it is no change; writing or another signature is.
+    NSDictionary *there = @{ @"html": @"<!doctype html><html><head><style>p{margin:0}</style><script>alert(1)</script></head><body><div dir='ltr'>From the phone</div></body></html>" };
+    open_draft(nil); open_draft(there);
+    check(heard(@"wrote ") == nil, @"a draft from elsewhere opens as it is", @"it was reported as written");
+    run(@"ask('close'); return 1");
+    has(@"closing it says what is there", @[@"<div dir=\"ltr\">From the phone</div>"], @[@"<body", @"alert"]);
+    run(@"ask('close'); return 1");
+    check([heard(@"wrote ") containsString:@"\"touched\":false"], @"and that nobody changed it", @"it says it was changed");
+    NSMutableDictionary *signedThere = [there mutableCopy]; signedThere[@"sign"] = @"<div>Ada at work</div>";
+    open_draft(signedThere);
+    check([heard(@"wrote ") containsString:@"\"touched\":true"], @"another signature is a change", @"it says nothing changed");
     // Keys that belong to the app.
     [win makeFirstResponder:web]; run(@"typeHere(); return 1"); spin(0.2); while (news()) {}
     type(@"\r", NSEventModifierFlagCommand);

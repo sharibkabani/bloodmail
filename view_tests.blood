@@ -446,6 +446,52 @@ test "send later waits in drafts and is not hurried out when the app closes" {
         assert bloodmail.store.leaving()? == 0
         s.update(.Go(.Drafts), mut c)
         assert s.len() == 1 && s.shown[0].when.starts_with("Sends ")
+        // Opened again or discarded, it must not leave on its own.
+        s.update(.Enter, mut c)
+        assert s.compose is .Some(_) && sql"SELECT count(*) FROM ops".scalar<i64>()? == 0 && s.toast is .Some(t) && t.text.starts_with("No longer scheduled")
+        s.update(.Post(bloodmail.store.now_ms() + 86_400_000), mut c)
+        s.update(.Go(.Drafts), mut c)
+        s.update(.Do(.Trash), mut c)
+        assert s.len() == 0 && sql"SELECT count(*) FROM ops WHERE length(raw) > 0".scalar<i64>()? == 0
+    }
+}
+
+test "discarding a draft can be undone, from the list and from the window it was open in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Compose, mut c)
+        s.update(wrote(s, "<div>words</div>"), mut c)
+        s.update(.Discard, mut c)
+        assert s.compose is .None
+        s.update(.Undo, mut c)
+        assert s.compose is .Some(d) && d.html == "<div>words</div>"
+        s.update(.Park, mut c)
+        s.update(.Go(.Drafts), mut c)
+        s.update(.Do(.Trash), mut c)
+        assert s.len() == 0
+        s.update(.Undo, mut c)
+        assert s.len() == 1 && s.compose is .None && s.toast is .None
+    }
+}
+
+test "opening and closing a draft without a change does not save it again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.Compose, mut c)
+        s.update(wrote(s, "<div>words</div>"), mut c)
+        s.update(.Park, mut c)
+        let _ = sql"UPDATE drafts SET uid = 5, pushed = updated".exec()?
+        s.update(.Go(.Drafts), mut c)
+        s.update(.Enter, mut c)
+        s.update(.Wrote(bloodmail.app.Written { id: (s.compose.clone() ?? fail std.NotFound {}).id, html: "<div>words, tidied</div>" }), mut c)
+        s.update(.Park, mut c)
+        assert bloodmail.draft.unsaved()? == 0
+        s.update(.Enter, mut c)
+        s.update(wrote(s, "<div>words and more</div>"), mut c)
+        s.update(.Tick, mut c)
+        assert bloodmail.draft.unsaved()? == 1 && s.effects.any({ e => e is .Tell { cmd: .Kick, .. } })
     }
 }
 

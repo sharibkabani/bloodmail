@@ -439,7 +439,7 @@ function write(w) {
   if (w && desk.hidden && !still) desk.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'ease-out' })
   desk.hidden = !w
   if (!w) { if (pen) { clearTimeout(pen.timer); pen = null; scrollTo(0, kept); app('done') } return }
-  if (pen && pen.id === w.id) { skin(w); if (w.sign !== pen.sign) { sign(w.sign); report() } return }
+  if (pen && pen.id === w.id) { skin(w); if (w.sign !== pen.sign) { sign(w.sign); pen.touched ||= pen.old; report() } return }
   if (pen) clearTimeout(pen.timer); else { kept = scrollY; closeFind() }
   shutLink()
   const d = sheet.contentDocument
@@ -447,7 +447,7 @@ function write(w) {
   d.write(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https:; font-src https: data:; img-src data:${w.pictures ? ' https:' : ''}; upgrade-insecure-requests"><meta name="referrer" content="no-referrer"><style></style></head><body contenteditable="true" spellcheck="true" role="textbox" aria-multiline="true" aria-label="Message"></body></html>`)
   d.close()
   app('typing 1') // Until this closes, every key that reaches the page is for the page.
-  pen = { id: w.id, d, sign: w.sign, signing: w.signing, timer: 0, touched: false }
+  pen = { id: w.id, d, sign: w.sign, signing: w.signing, timer: 0, touched: false, old: !!w.html }
   skin(w)
   const b = d.body
   if (w.html) { const doc = clean(w.html, w.inlines); theirs(doc); b.append(...doc.body.childNodes) }

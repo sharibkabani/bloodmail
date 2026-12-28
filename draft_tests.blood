@@ -1,0 +1,142 @@
+namespace bloodmail.draft
+
+/// An account with a Drafts folder, and one draft of ours that the server has as number 5.
+priv fn desk() -> (i64, i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    bloodmail.store.migrate()?
+    let a = bloodmail.store.save_account(bloodmail.store.Account { email: "me@x.org", name: "Me", username: "me", imap_host: "h", smtp_host: "h" })?
+    bloodmail.store.save_folders(a, [bloodmail.imap.Folder { path: "INBOX", name: "Inbox", role: "inbox" }, bloodmail.imap.Folder { path: "Drafts", name: "Drafts", role: "drafts" }])?
+    let id = sql"INSERT INTO drafts(account_id, json, updated, held) VALUES($a, '{}', 1, 2) RETURNING id".returning_one<bloodmail.store.Id>()?.id
+    assert keep(id, a, said("Mine", "<div>first</div>"), false)?
+    let _ = close(id)?
+    if copy(id, bloodmail.store.account(a)? ?? return (a, id))? is .Some(c) { landed(c, a, 5)? }
+    (a, id)
+}
+
+priv fn said(subject: str, html: str) -> str { std.json.encode(bloodmail.app.Saved { to: "Ada Byron <ada@x.org>, \"Doe, Jo\" <jo@x.org>", bcc: "b@x.org", subject: subject.clone(), html: html.clone(), refs: ["r1@x", "r2@x"] }) }
+
+priv fn letter(mid: str, subject: str) -> Vec<u8> { std.bytes.of_str("Message-ID: <$mid>\r\nFrom: me@x.org\r\nTo: Ada <ada@x.org>\r\nBcc: Hidden <h@x.org>\r\nSubject: $subject\r\n\r\nWritten on the phone\r\n") }
+
+priv fn numbers(v: Vec<i64>) -> Set<i64> { let s: Set<i64> = Set.new(); for n in v { let _ = s.insert(n) }; s }
+
+/// Subject and server number of every draft, in the order they were made.
+priv fn shelf() -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in sql"SELECT ${sql.frag(COLS)} FROM drafts ORDER BY id".query_as<Row>()? { out.push("${(std.json.decode<bloodmail.app.Saved>(r.json) ?? bloodmail.app.Saved {}).subject}:${r.uid}") }
+    std.text.join(out, " ")
+}
+
+/// The numbers waiting to be taken off the server.
+priv fn leaving(a: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE account_id = $a ORDER BY id".query_as<bloodmail.store.Queued>()? { for u in (std.json.decode<bloodmail.store.Op>(q.payload) ?? bloodmail.store.Op { kind: "" }).ids { out.push(u) } }
+    out
+}
+
+test "a draft saved on the server reads back the same, hidden recipients and files included" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, id) = desk()?
+        let html = "<div>See <b>this</b></div><img src=\"cid:p@x\">"
+        for f in [("notes.txt", ""), ("p@x", "p@x"), ("old@x", "old@x")] { let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES($id, ${f.0}, 'image/png', ${std.bytes.of_str("some bytes of it")}, ${f.1})".exec()? }
+        assert keep(id, a, said("Two", html), false)? && due(a)?.len() == 1
+        let .Some(c) = copy(id, bloodmail.store.account(a)? ?? return)? else { assert false; return }
+        landed(c, a, 6)?
+        assert shelf()? == "Two:6" && leaving(a)? == [5] && due(a)?.len() == 0
+        // As another device would see it.
+        let b = bloodmail.store.save_account(bloodmail.store.Account { email: "other@x.org", name: "Me", username: "me", imap_host: "h", smtp_host: "h" })?
+        take(b, 6, 1_700_000_000, c.raw.view_of(), numbers([6]))?
+        let there = sql"SELECT ${sql.frag(COLS)} FROM drafts WHERE account_id = $b".query_one<Row>()?
+        let j = std.json.decode<bloodmail.app.Saved>(there.json) ?? bloodmail.app.Saved {}
+        assert j.to == "Ada Byron <ada@x.org>, \"Doe, Jo\" <jo@x.org>" && j.bcc == "b@x.org" && j.subject == "Two" && j.refs == ["r1@x", "r2@x"] && j.html.contains(html)
+        // The picture nobody refers to any more stayed behind.
+        assert files(there.id, j.html)?.len() == 2 && bloodmail.app.draft_files(there.id)?.len() == 1 && due(b)?.len() == 0
+    }
+}
+
+test "drafts from elsewhere appear, change and go" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, _id) = desk()?
+        assert unknown(a, numbers([5, 8, 7]))? == [7u32, 8]
+        take(a, 7, 1_700_000_000, letter("p1@x", "Phone").view_of(), numbers([5, 7]))?
+        vanish(a, numbers([5, 7]))?
+        assert shelf()? == "Mine:5 Phone:7" && due(a)?.len() == 0
+        // Edited there under the same name, then under a new one, as mail services differ.
+        take(a, 8, 1_700_000_001, letter("p1@x", "Phone again").view_of(), numbers([5, 8]))?
+        vanish(a, numbers([5, 8]))?
+        assert shelf()? == "Mine:5 Phone again:8"
+        take(a, 9, 1_700_000_002, letter("p2@x", "Phone once more").view_of(), numbers([5, 9]))?
+        vanish(a, numbers([5, 9]))?
+        assert shelf()? == "Mine:5 Phone once more:9"
+        // Sent or discarded there.
+        vanish(a, numbers([5]))?
+        assert shelf()? == "Mine:5" && leaving(a)?.len() == 0
+    }
+}
+
+test "a draft changed in two places is kept twice, and an open one never changes under your hands" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, id) = desk()?
+        let mid = (row(id)? ?? return).mid
+        assert keep(id, a, said("Here", "<div>second</div>"), false)?
+        take(a, 6, 1_700_000_000, letter(mid, "There").view_of(), numbers([6]))?
+        vanish(a, numbers([6]))?
+        assert shelf()? == "Here:0 There:6" && leaving(a)?.len() == 0
+        let _ = close(id)?
+        assert shelf()? == "Here:0 There:6" && due(a)?.len() == 1
+        // Open here without a change while it goes elsewhere: it stays until it is closed.
+        let two = sql"SELECT id FROM drafts WHERE uid = 6".scalar<i64>()?
+        let _ = sql"UPDATE drafts SET held = 1 WHERE id = $two".exec()?
+        vanish(a, numbers([]))?
+        assert shelf()? == "Here:0 There:0"
+        assert !close(two)? && shelf()? == "Here:0"
+    }
+}
+
+test "a save whose answer never came is recognised instead of doubled" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, id) = desk()?
+        assert keep(id, a, said("Mine", "<div>second</div>"), false)?
+        let .Some(c) = copy(id, bloodmail.store.account(a)? ?? return)? else { assert false; return }
+        assert unknown(a, numbers([5, 6]))? == [6u32]
+        take(a, 6, 1_700_000_000, c.raw.view_of(), numbers([5, 6]))?
+        vanish(a, numbers([5, 6]))?
+        assert shelf()? == "Mine:6" && leaving(a)? == [5]
+        // The old copy is on its way out, so it is not news.
+        assert unknown(a, numbers([5, 6]))?.len() == 0
+    }
+}
+
+test "a draft sent or discarded while it was being saved leaves nothing on the server" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, id) = desk()?
+        assert keep(id, a, said("Mine", "<div>second</div>"), false)?
+        let .Some(c) = copy(id, bloodmail.store.account(a)? ?? return)? else { assert false; return }
+        let _ = sql"UPDATE drafts SET sending = 1 WHERE id = $id".exec()?
+        landed(c, a, 6)?
+        assert shelf()? == "Mine:5" && leaving(a)? == [6]
+        drop(id)?
+        assert shelf()? == "" && leaving(a)? == [6, 5]
+    }
+}
+
+test "a renumbered folder loses no draft" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, id) = desk()?
+        let mid = (row(id)? ?? return).mid
+        take(a, 7, 1_700_000_000, letter("p1@x", "Phone").view_of(), numbers([5, 7]))?
+        renumbered(a)?
+        take(a, 1, 1_700_000_000, letter(mid, "Mine").view_of(), numbers([1]))?
+        vanish(a, numbers([1]))?
+        // The one that is not there may have been lost with the old folder, so it is saved again.
+        assert shelf()? == "Mine:1 Phone:0" && due(a)?.len() == 1
+    }
+}
+
+test "an untouched message leaves nothing behind when the app closes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (a, _id) = desk()?
+        let _ = sql"INSERT INTO drafts(account_id, json, updated, held) VALUES($a, '{}', 1, 2)".exec()?
+        assert due(a)?.len() == 0
+        tidy()?
+        assert shelf()? == "Mine:5"
+    }
+}

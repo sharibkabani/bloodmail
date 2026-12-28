@@ -228,6 +228,8 @@ pub struct Session {
     priv caps: Vec<str> = []
     /// How long to wait for an answer before calling the connection dead.
     pub patience: u64 = bloodmail.net.REPLY_NS
+    /// The number the server gave the last message it copied or was handed, or 0 when it did not say.
+    priv given: u32 = 0
 }
 
 pub struct Folder {
@@ -249,6 +251,7 @@ pub struct Fetched {
     pub seen: bool = false
     pub flagged: bool = false
     pub deleted: bool = false
+    pub draft: bool = false
     pub size: u64 = 0
     /// When the server got it, for mail that does not say when it was sent.
     pub arrived: i64 = 0
@@ -335,6 +338,7 @@ priv fn Session.finish(mut s: Session, mut p: bloodmail.net.Port, tag: str, on: 
         let end = s.next(mut p)?
         let v = items(s.link.rx.view_of(), 0, end)
         let first = if v.len() > 0 { v[0].atom() } else { "" }
+        if v.len() > 2 && (v[2].atom().starts_with("[APPENDUID ") || v[2].atom().starts_with("[COPYUID ")) { let n = v[2].atom().replace("]", "").split(" "); s.given = (std.text.parse_u64(n[n.len() - 1]) ?? 0).to_u32() }
         if first == tag {
             let status = if v.len() > 1 { std.text.ascii_upper_str(v[1].atom()) } else { "" }
             let said = std.text.from_utf8_lossy(s.link.rx.view_of()[0..end]).trim()
@@ -500,7 +504,7 @@ pub fn Session.fetch(mut s: Session, mut p: bloodmail.net.Port, set: str, what: 
                 else if key == "INTERNALDATE" { m.arrived = arrival(f[i + 1].text(buf)) }
                 else if key == "FLAGS" {
                     m.has_flags = true
-                    if f[i + 1] is .List(fs) { for x in fs { match std.text.ascii_lower_str(x.atom()) { "\\seen" => m.seen = true, "\\flagged" => m.flagged = true, "\\deleted" => m.deleted = true, _ => {} } } }
+                    if f[i + 1] is .List(fs) { for x in fs { match std.text.ascii_lower_str(x.atom()) { "\\seen" => m.seen = true, "\\flagged" => m.flagged = true, "\\deleted" => m.deleted = true, "\\draft" => m.draft = true, _ => {} } } }
                 }
                 else if key.starts_with("BODY[") { if f[i + 1] is .Text { from, to } { m.body = .Some((from, to)) } }
                 i += 2
@@ -520,11 +524,14 @@ pub fn Session.duplicate(mut s: Session, mut p: bloodmail.net.Port, set: str, to
     s.run(mut p, "UID COPY $set ${quote(to)?}", { _, _ => () })?
 }
 
-/// Moves messages out of the selected folder.
-pub fn Session.shift(mut s: Session, mut p: bloodmail.net.Port, set: str, to: str) needs { Wire } fails { bloodmail.net.Error } {
-    if s.has("MOVE") { s.run(mut p, "UID MOVE $set ${quote(to)?}", { _, _ => () })?; return }
+/// Moves messages out of the selected folder. For a single one, returns its number there, or 0 if the server did not say.
+pub fn Session.shift(mut s: Session, mut p: bloodmail.net.Port, set: str, to: str) -> u32 needs { Wire } fails { bloodmail.net.Error } {
+    s.given = 0
+    if s.has("MOVE") { s.run(mut p, "UID MOVE $set ${quote(to)?}", { _, _ => () })?; return s.given }
     s.duplicate(mut p, set, to)?
+    let at = s.given
     s.erase(mut p, set)?
+    at
 }
 
 /// Deletes for good. Without UIDPLUS a plain EXPUNGE could also remove messages another client
@@ -547,13 +554,16 @@ pub fn Session.remove(mut s: Session, mut p: bloodmail.net.Port, path: str) need
     s.run(mut p, "DELETE ${quote(path)?}", { _, _ => () })?
 }
 
-pub fn Session.append(mut s: Session, mut p: bloodmail.net.Port, path: str, raw: [u8]) needs { Wire } fails { bloodmail.net.Error } {
-    let tag = s.send(mut p, "APPEND ${quote(path)?} (\\Seen) {${raw.len()}}")?
+/// Hands the server a message. Returns its number there, or 0 if the server did not say.
+pub fn Session.append(mut s: Session, mut p: bloodmail.net.Port, path: str, flags: str, raw: [u8]) -> u32 needs { Wire } fails { bloodmail.net.Error } {
+    s.given = 0
+    let tag = s.send(mut p, "APPEND ${quote(path)?} ($flags) {${raw.len()}}")?
     if s.go_ahead(mut p, tag)? {
         s.link.write(mut p, raw)?
         s.link.write(mut p, b"\r\n")?
     }
     s.finish(mut p, tag, { _, _ => () })?
+    s.given
 }
 
 /// Waits for news in the selected folder. True when the server reported a change.

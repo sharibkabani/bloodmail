@@ -38,6 +38,8 @@ pub enum Cmd {
     Bodies(Vec<i64>)
     /// Save attachment `index` of a message to `path`.
     Save { message: i64, index: u64, path: str, look: bool }
+    /// See what became of the drafts on the server.
+    Drafts
     /// Copy a message's attachments onto a draft being forwarded.
     Attach { message: i64, draft: i64 }
     /// Search the server, in every folder but the bin and junk. Takes the place of a search still waiting.
@@ -66,6 +68,8 @@ pub enum Event {
     Done(str)
     Saved { path: str, look: bool }
     Attached(i64)
+    /// Drafts came, changed or went.
+    Drafts
     /// Messages the server says a search for `text` finds, now stored here.
     Hits { text: str, ids: Vec<i64> }
     /// That was all of them, unless there are `more` to ask for.
@@ -140,7 +144,7 @@ pub fn tell(hub: Shared<Mutex<Hub>>, bell: std.os.Fd, move e: Event) needs { std
 }
 
 @derive(Copy, Eq)
-priv enum Job { Sync { folder: i64, full: bool }, Older(i64), Bodies, Look(i64), Looked }
+priv enum Job { Sync { folder: i64, full: bool }, Older(i64), Bodies, Look(i64), Looked, Drafts }
 
 priv struct Worker {
     account: bloodmail.store.Account
@@ -160,6 +164,14 @@ priv struct Worker {
     sought: bloodmail.query.Query = bloodmail.query.Query {}
     sought_text: str = ""
     sought_more: bool = false
+    /// How the drafts folder was when last read, so an unchanged one is not read again.
+    shelf: Option<bloodmail.imap.Mailbox> = .None
+    /// Drafts asked for since connecting. One the server will not hand over is not asked for twice.
+    asked: Set<i64> = Set.new()
+    /// Versions of drafts, by id and time, that did not get to the server. They wait for a change or the next full look.
+    balked: Vec<(i64, i64)> = []
+    /// You were told that drafts cannot be saved.
+    owned_up: bool = false
     /// Google sorts this inbox, and has shown it knows how.
     smart: bool = false
     stop: bool = false
@@ -260,6 +272,8 @@ priv fn Worker.connected(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd
     misses = 0
     w.selected = 0
     w.jobs = []
+    w.shelf = .None
+    w.asked = Set.new()
     let r: Result<(), bloodmail.net.Error> = try w.live(hub, bell, app, mut p, mut s)
     s.close(mut p)
     if r is .Err(e) { fail e.clone() }
@@ -295,6 +309,7 @@ priv fn Worker.live(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, app
                 .Look(folder) => w.look(hub, bell, mut p, mut s, folder)?
                 .Looked => { tell(hub, bell, .Looked { account: id, text: w.sought_text.clone(), more: w.sought_more }); w.jobs.push(.Bodies) }
                 .Bodies => if w.bodies(hub, bell, mut p, mut s)? { w.jobs.push(.Bodies) }
+                .Drafts => w.drafts(hub, bell, mut p, mut s)?
             }
             continue
         }
@@ -307,18 +322,25 @@ priv fn Worker.live(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, app
 
 priv fn Worker.schedule(mut w: Worker) {
     for f in w.watched { w.jobs.push(.Sync { folder: f, full: true }) }
+    w.jobs.push(.Drafts)
     w.jobs.push(.Bodies)
 }
 
 /// Sleeps in IDLE on the inbox until there is news, a command, a queued change or a poll due.
 priv fn Worker.wait(mut w: Worker, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session) needs { bloodmail.imap.Wire, sql.Db } fails { bloodmail.net.Error } {
     let now = std.sys.Clock.now()
-    if now - w.polled_at >= POLL_NS { w.polled_at = now; w.schedule(); return }
+    if now - w.polled_at >= POLL_NS { w.polled_at = now; w.balked = []; w.schedule(); return }
     let left = std.num.min(POLL_NS - (now - w.polled_at), w.ask_ns)
     if (bloodmail.store.next_op(w.account.id) ?? .None) is .Some(q) {
         let due = q.run_at - bloodmail.store.now_ms()
         if due <= 0 { return }
         left = std.num.min(left, due.to_u64() * 1_000_000)
+    }
+    for d in bloodmail.draft.due(w.account.id) ?? [] {
+        if w.balks(d) { continue }
+        let wait = d.at - bloodmail.store.now_ms()
+        if wait <= 0 { w.jobs.push(.Drafts); return }
+        left = std.num.min(left, wait.to_u64() * 1_000_000)
     }
     let .Some(f) = bloodmail.store.folder(w.inbox) ?? .None else { p.rest(left); return }
     let m = try { s.select(mut p, f.path)? } catch { e => {
@@ -354,9 +376,11 @@ priv fn Worker.obey(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
             try { bloodmail.store.save_folders(w.account.id, list)? } catch { e => fail db(e) }
             tell(hub, bell, .Folders)
             w.polled_at = std.sys.Clock.now()
+            w.balked = []
             w.schedule()
         }
-        .Glance => { w.jobs.insert(0, .Sync { folder: w.inbox, full: false }) ?? (); w.jobs.push(.Bodies) }
+        .Glance => { w.jobs.insert(0, .Sync { folder: w.inbox, full: false }) ?? (); w.jobs.push(.Drafts); w.jobs.push(.Bodies) }
+        .Drafts => if !w.jobs.contains(.Drafts) { w.jobs.insert(0, .Drafts) ?? () }
         .Open(f) => {
             if !w.watched.contains(f) { w.watched.push(f) }
             // Ahead of background work: someone is waiting to see it.
@@ -388,6 +412,8 @@ priv fn Worker.obey(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
                         let _ = try sql"INSERT INTO draft_files(draft_id, name, mime, data) VALUES($draft, ${a.name}, ${a.mime}, ${data.into_vec()})".exec()
                     }
                 }
+                // Someone may have started writing before these came.
+                let _ = try sql"UPDATE drafts SET updated = updated + 1 WHERE id = $draft AND held < 2".exec()
             }
             tell(hub, bell, .Attached(draft))
         }
@@ -405,7 +431,7 @@ priv fn Worker.pick(mut w: Worker, mut p: bloodmail.net.Port, mut s: bloodmail.i
         .Ok(m) => {
             // Renumbered since we last looked: every stored UID now names some other message, so
             // nothing queued may touch it. The sync queued here starts the folder over.
-            if f.validity != 0 && m.validity != 0 && f.validity != m.validity.to_i64() { w.jobs.push(.Sync { folder, full: true }); return false }
+            if f.validity != 0 && m.validity != 0 && f.validity != m.validity.to_i64() { w.jobs.push(if f.role == "drafts" { Job.Drafts } else { .Sync { folder, full: true } }); return false }
             w.selected = folder
             true
         }
@@ -452,11 +478,13 @@ priv fn Worker.sync(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
     // A push only re-checks the recent end; the regular poll covers the whole window.
     let from = low
     if !full && known.len() > WINDOW { from = std.num.max(low, known[known.len() - WINDOW].uid) }
+    // Google keeps drafts among all mail too. They have a list of their own.
+    let own = w.account.provider == "google" && f.role == "archive"
     let there: Map<i64, (bool, bool)> = Map.new()
     if m.exists > 0 {
         let set = "$from:*"
         if full { for k in known { if k.uid < low { set.push(",${k.uid}") } } }
-        s.fetch(mut p, set, "(UID FLAGS)", { x, _ => if !x.deleted && x.has_flags { there.insert(x.uid.to_i64(), (x.seen, x.flagged)) } })?
+        s.fetch(mut p, set, "(UID FLAGS)", { x, _ => if !x.deleted && x.has_flags && !(own && x.draft) { there.insert(x.uid.to_i64(), (x.seen, x.flagged)) } })?
     }
     let changed: Vec<i64> = []
     let gone: Vec<i64> = []
@@ -496,8 +524,9 @@ priv fn Worker.fetch_heads(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.
         let batch = bloodmail.imap.uid_set(uids.slice(start, end))
         let sorted = w.smart && folder == w.inbox
         let of: Map<i64, i64> = if sorted { w.categories(mut p, mut s, batch)? } else { Map.new() }
+        let own = w.account.provider == "google" && (bloodmail.store.folder(folder) ?? .None) is .Some(f) && f.role == "archive"
         s.fetch(mut p, batch, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])", { x, buf =>
-            if x.body is .Some((a, b)) {
+            if x.body is .Some((a, b)) && !(own && x.draft) {
                 let mail = bloodmail.mime.parse_head(buf[a..b])
                 // Some senders give no date, or one centuries away, which would sit on top for good.
                 if mail.date <= 0 || mail.date > x.arrived + 86400 && x.arrived > 0 { mail.date = x.arrived }
@@ -543,7 +572,7 @@ priv fn Worker.tidy(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
                 if w.account.provider != "google" && w.pick(mut p, mut s, folder)? && s.search(mut p, "ALL")?.len() > 0 {
                     let bin = (bloodmail.store.folder(bloodmail.store.role_folder(w.account.id, "trash") ?? 0) ?? .None) ?? fail bloodmail.net.refused("There is no bin to move its mail to.")
                     if !bin.remote { s.create(mut p, bin.path)? }
-                    s.shift(mut p, "1:*", bin.path)?
+                    let _ = s.shift(mut p, "1:*", bin.path)?
                 }
                 // A server may refuse to remove the folder that is open.
                 let _ = w.pick(mut p, mut s, w.inbox)?
@@ -660,7 +689,7 @@ priv fn Worker.look(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
     if !w.pick(mut p, mut s, folder)? { return }
     let ask: Vec<bloodmail.query.Key> = if w.account.provider == "google" {
         // What is in the inbox or sent is found there.
-        [.Say("X-GM-RAW"), .Text("${w.sought.google()}${if f.role == "archive" { " -in:inbox -in:sent" } else { "" }}")]
+        [.Say("X-GM-RAW"), .Text("${w.sought.google()}${if f.role == "archive" { " -in:inbox -in:sent -in:drafts" } else { "" }}")]
     } else { w.sought.imap() }
     let found = try { s.find(mut p, ask)? } catch { e => { if e.fault == .Refused { return }; fail e } }
     let here = try { bloodmail.store.known(folder)? } catch { e => fail db(e) }
@@ -682,6 +711,114 @@ priv fn Worker.look(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
     }
 }
 
+// ---------------------------------------------------------------- drafts
+
+/// Drafts bigger than this stay where they are. No server would take the message either.
+const DRAFT_BYTES: u64 = 34_000_000
+/// How many to fetch before looking at anything else that has to be done.
+const DRAFTS_AT_ONCE: u64 = 10
+
+priv fn Worker.balks(w: Worker, d: bloodmail.draft.Due) -> bool { w.balked.any({ b => b.0 == d.id && b.1 == d.updated }) }
+
+/// Takes in what other devices did to the drafts, then saves the ones changed here. In that order, so a
+/// draft changed in both places is noticed before one version replaces the other.
+priv fn Worker.drafts(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session)
+    needs { bloodmail.imap.Wire, sql.Db } fails { bloodmail.net.Error } {
+    let id = w.account.id
+    let all = try { bloodmail.store.folders()? } catch { e => fail db(e) }
+    if all.find({ f => f.account_id == id && f.role == "drafts" && f.remote }) is .Some(f) {
+        w.selected = 0
+        let m = try { s.select(mut p, f.path)? } catch { e => { if e.fault == .Refused { return }; fail e } }
+        w.selected = f.id
+        if m.validity.to_i64() != f.validity {
+            try { bloodmail.draft.renumbered(id)?; let _ = sql"UPDATE folders SET validity = ${m.validity} WHERE id = ${f.id}".exec()? } catch { e => fail db(e) }
+            w.shelf = .None
+            w.asked = Set.new()
+        }
+        if !(w.shelf is .Some(x) && x == m) {
+            let (there, heavy): (Set<i64>, Set<i64>) = (Set.new(), Set.new())
+            if m.exists > 0 { s.fetch(mut p, "1:*", "(UID FLAGS RFC822.SIZE)", { x, _ => if !x.deleted { let _ = there.insert(x.uid.to_i64()); if x.size > DRAFT_BYTES { let _ = heavy.insert(x.uid.to_i64()) } } })? }
+            let new = (try { bloodmail.draft.unknown(id, there)? } catch { e => fail db(e) }).filter { u => !heavy.contains(u.to_i64()) && !w.asked.contains(u.to_i64()) }
+            // shortcut: only the newest 300, enough until somebody keeps more unsent mail than that.
+            if new.len() > WINDOW { new = new.slice(new.len() - WINDOW, new.len()) }
+            let some = new.slice(new.len() - std.num.min(new.len(), DRAFTS_AT_ONCE), new.len())
+            for u in some { let _ = w.asked.insert(u.to_i64()) }
+            let trouble: Option<sql.Error> = .None
+            s.fetch(mut p, bloodmail.imap.uid_set(some), "(UID INTERNALDATE BODY.PEEK[])", { x, buf =>
+                if x.body is .Some((a, b)) {
+                    let took: Result<(), sql.Error> = try bloodmail.draft.take(id, x.uid.to_i64(), x.arrived, buf[a..b], there)
+                    if took is .Err(e) { trouble = .Some(e.clone()) }
+                }
+            })?
+            if trouble is .Some(e) { fail db(e.clone()) }
+            if new.len() > some.len() { w.jobs.push(.Drafts) } else {
+                try { bloodmail.draft.vanish(id, there)? } catch { e => fail db(e) }
+                w.shelf = .Some(m)
+            }
+            tell(hub, bell, .Drafts)
+            if new.len() > some.len() { return }
+        }
+    }
+    for d in (try { bloodmail.draft.due(id)? } catch { e => fail db(e) }) {
+        if d.at > bloodmail.store.now_ms() || w.balks(d) { continue }
+        w.balked.retain { b => b.0 != d.id }
+        // Noted first: if this breaks the connection, trying again at once would only break the next one.
+        w.balked.push((d.id, d.updated))
+        let made = try { bloodmail.draft.copy(d.id, w.account)? } catch { e => fail db(e) }
+        let .Some(c) = made else { continue }
+        if c.raw.len() > DRAFT_BYTES { continue }
+        let .Some(f) = (try { bloodmail.store.folder(bloodmail.store.role_folder(id, "drafts")?)? } catch { e => fail db(e) }) else { continue }
+        let saved: Result<u32, bloodmail.net.Error> = try {
+            if !f.remote { s.create(mut p, f.path)?; let _ = try sql"UPDATE folders SET remote = 1 WHERE id = ${f.id}".exec() }
+            let uid = s.append(mut p, f.path, "\\Seen \\Draft", c.raw.view_of())?
+            if uid == 0 {
+                w.selected = 0
+                s.select(mut p, f.path)?
+                w.selected = f.id
+                uid = s.search(mut p, "HEADER Message-ID ${bloodmail.imap.quote(c.mid)?}")?.get(0) ?? 0
+            }
+            uid
+        }
+        match saved {
+            // Without a number it cannot be told from someone else's, so it stays marked as unsaved.
+            .Ok(uid) => if uid > 0 {
+                try { bloodmail.draft.landed(c, id, uid.to_i64())? } catch { e => fail db(e) }
+                w.balked.retain { b => b.0 != d.id }
+            }
+            .Err(e) => {
+                if e.fault != .Refused { fail e.clone() }
+                if !w.owned_up { w.owned_up = true; tell(hub, bell, .Trouble { text: "The server would not take a draft, so it is only on this Mac: ${e.text}", draft: 0 }) }
+            }
+        }
+    }
+}
+
+/// Removes a draft's copy from the server. One you discarded goes to the bin, an old version goes for good.
+priv fn Worker.push_discard(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session, op: bloodmail.store.Op)
+    needs { bloodmail.imap.Wire, sql.Db } fails { bloodmail.net.Error } {
+    let id = w.account.id
+    let all = try { bloodmail.store.folders()? } catch { e => fail db(e) }
+    let bin = all.find({ f => f.account_id == id && f.role == "trash" && f.remote })
+    if op.draft > 0 {
+        // Its copy may have been replaced since you discarded it, so look now.
+        let uid = (try { sql"SELECT uid FROM drafts WHERE id = ${op.draft} AND sending = 2".scalar_opt<i64>()? } catch { e => fail db(e) }) ?? 0
+        if uid > 0 && all.find({ f => f.account_id == id && f.role == "drafts" }) is .Some(f) && w.pick(mut p, mut s, f.id)? {
+            if bin is .Some(b) { let _ = s.shift(mut p, "$uid", b.path)? } else { s.erase(mut p, "$uid")? }
+        }
+        try { bloodmail.draft.forget(op.draft)? } catch { e => fail db(e) }
+        tell(hub, bell, .Drafts)
+        return
+    }
+    for i in 0..op.ids.len() {
+        if !w.pick(mut p, mut s, op.from[i])? { continue }
+        // Google keeps what is erased anywhere but in its bin.
+        if w.account.provider == "google" && bin is .Some(b) {
+            let at = s.shift(mut p, "${op.ids[i]}", b.path)?
+            if at > 0 && w.pick(mut p, mut s, b.id)? { s.erase(mut p, "$at")? }
+        } else { s.erase(mut p, "${op.ids[i]}")? }
+    }
+}
+
 // ---------------------------------------------------------------- writing
 
 /// Replays one queued change that is due. True if there was one.
@@ -697,6 +834,7 @@ priv fn Worker.run_ops(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, 
         "move" => try w.push_move(hub, bell, mut p, mut s, op)
         "erase" => try w.push_erase(mut p, mut s, op)
         "empty" => try w.push_empty(mut p, mut s, op.to)
+        "discard" => try w.push_discard(hub, bell, mut p, mut s, op)
         _ => .Ok(())
     }
     match r {
@@ -704,6 +842,8 @@ priv fn Worker.run_ops(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, 
         .Err(e) => if e.fault == .Refused {
             // The server will never accept this, so show the truth again.
             try { bloodmail.store.put_back(op)?; bloodmail.store.finish(q.id)? } catch { x => fail db(x) }
+            // An old copy of a draft that will not go is nobody's concern.
+            if op.kind == "discard" { tell(hub, bell, .Drafts); return true }
             tell(hub, bell, .Rows(op.ids.clone()))
             tell(hub, bell, .Trouble { text: "The server refused that change: ${e.text}", draft: 0 })
             w.jobs.push(.Sync { folder: w.inbox, full: true })
@@ -760,7 +900,7 @@ priv fn Worker.push_move(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd
         let set = bloodmail.imap.uid_set(g.1)
         let src = (bloodmail.store.folder(g.0) ?? .None) ?? dest
         // Gmail's All Mail always holds everything; "moving" out of it means adding a label.
-        if w.account.provider == "google" && src.role == "archive" && dest.role != "trash" && dest.role != "junk" { s.duplicate(mut p, set, dest.path)? } else { s.shift(mut p, set, dest.path)? }
+        if w.account.provider == "google" && src.role == "archive" && dest.role != "trash" && dest.role != "junk" { s.duplicate(mut p, set, dest.path)? } else { let _ = s.shift(mut p, set, dest.path)? }
     }
     w.sync(hub, bell, mut p, mut s, dest.id, false)?
     let ids: Vec<i64> = []
@@ -793,8 +933,7 @@ priv fn Worker.send(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, app
         return
     }
     try {
-        let _ = sql"DELETE FROM draft_files WHERE draft_id = ${op.draft}".exec()?
-        let _ = sql"DELETE FROM drafts WHERE id = ${op.draft}".exec()?
+        bloodmail.draft.drop(op.draft)?
         bloodmail.store.finish(q.id)?
     } catch { e => fail db(e) }
     tell(hub, bell, .Sent)
@@ -804,7 +943,7 @@ priv fn Worker.send(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, app
         if (bloodmail.store.folder(sent) ?? .None) is .Some(f) {
             let filed: Result<(), bloodmail.net.Error> = try {
                 if !f.remote { s.create(mut p, f.path)?; let _ = try sql"UPDATE folders SET remote = 1 WHERE id = $sent".exec() }
-                s.append(mut p, f.path, raw.view_of())?
+                let _ = s.append(mut p, f.path, "\\Seen", raw.view_of())?
             }
             if filed is .Err(e) {
                 tell(hub, bell, .Trouble { text: "Sent, but no copy could be saved to ${f.name}.", draft: 0 })

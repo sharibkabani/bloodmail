@@ -13,6 +13,8 @@ pub struct Outgoing {
     pub from: bloodmail.mime.Addr
     pub to: Vec<bloodmail.mime.Addr>
     pub cc: Vec<bloodmail.mime.Addr>
+    /// Only for a draft, which has to remember them. In mail that is sent, this would tell everyone.
+    pub bcc: Vec<bloodmail.mime.Addr> = []
     pub subject: str
     pub text: str
     /// The same with its formatting; made from `text` when empty. May begin with <style> elements.
@@ -73,11 +75,14 @@ pub fn write_addrs(v: Vec<bloodmail.mime.Addr>) -> str {
 
 /// People as an editable address line, leaving out anyone whose address appears in `skip`.
 pub fn write_people(v: Vec<bloodmail.store.Person>, skip: str) -> str {
-    let low = std.text.ascii_lower_str(skip)
+    // Whole addresses: ann@x.org is not joann@x.org.
+    let seen: Vec<str> = []
+    for a in bloodmail.mime.addresses(skip) { seen.push(std.text.ascii_lower_str(a.addr)) }
     let out = ""
     for p in v {
         let addr = std.text.ascii_lower_str(p.addr)
-        if p.addr.is_empty() || low.contains(addr) || std.text.ascii_lower_str(out).contains(addr) { continue }
+        if p.addr.is_empty() || seen.contains(addr) { continue }
+        seen.push(move addr)
         if !out.is_empty() { out.push(", ") }
         let name = p.name.replace("\"", "")
         out.push(if name.is_empty() { p.addr.clone() } else if name.contains(",") { "\"$name\" <${p.addr}>" } else { "$name <${p.addr}>" })
@@ -171,6 +176,7 @@ pub fn build(m: Outgoing) -> std.bytes.Bytes {
     out.push_str("From: ${write_addrs([m.from.clone()])}\r\n")
     if m.to.len() > 0 { out.push_str("To: ${write_addrs(m.to)}\r\n") }
     if m.cc.len() > 0 { out.push_str("Cc: ${write_addrs(m.cc)}\r\n") }
+    if m.bcc.len() > 0 { out.push_str("Bcc: ${write_addrs(m.bcc)}\r\n") }
     out.push_str("Subject: ${encode_header(m.subject)}\r\nDate: ${rfc_date(m.date)}\r\nMessage-ID: <${m.id}>\r\n")
     if m.refs.len() > 0 {
         out.push_str("In-Reply-To: <${m.refs[m.refs.len() - 1]}>\r\nReferences:")

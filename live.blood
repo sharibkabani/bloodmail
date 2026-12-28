@@ -181,6 +181,8 @@ fn story(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64) needs { std
     eventually("Bcc gets it too") { has(ada, "inbox", "Designed $tag") is .Some(_) }
     eventually("and Bob cannot see that") { let raw = server("doveadm fetch -u bob text mailbox INBOX subject 'Designed $tag'"); !std.text.ascii_lower_str(raw).contains("bcc") && !raw.contains("To: ada") && raw.contains("To: bob@test.local") }
 
+    drafts(hub, ada, bob, tag)?
+
     // A server may renumber a folder. A delete queued under the old numbers must then touch nothing.
     let _ = write(bob, "bob", "ada", "Second $tag", "Bin me", [])?
     hub.with_mutex({ mut h => h.send(bob, .Kick) })
@@ -201,6 +203,92 @@ fn story(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64) needs { std
     let kept = server("doveadm search -u ada mailbox '$bin' all | wc -l").trim()
     std.sys.Stdio.eprintln("  ${if kept == "$uid" { "ok  " } else { "FAIL" }} and the $uid messages now under those numbers are all still there ($kept)")
 }
+
+/// Drafts, with `doveadm` as the other device.
+fn drafts(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64, tag: str) needs { std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, sql.Db } fails { sql.Error } {
+    let st = bloodmail.app.State.new()
+    st.load()?
+    let cmds = ui.Cmds.new<bloodmail.app.Msg>()
+    st.update(.Compose, mut cmds)
+    if st.compose is .Some(c) && c.account != ada { st.update(.Sender, mut cmds) }
+    let d = st.compose.clone() ?? return
+    assert d.account == ada
+    st.update(.Field { slot: .Subject, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "Draft $tag" } }, mut cmds)
+    st.update(.Field { slot: .Bcc, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "bob@test.local" } }, mut cmds)
+    st.update(.Wrote(bloodmail.app.Written { id: d.id, html: "<div>One Wörd</div>", touched: true }), mut cmds)
+    st.update(.Tick, mut cmds)
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    std.sys.Clock.sleep(std.time.millis(1500))
+    std.sys.Stdio.eprintln("  ${if there("subject 'Draft $tag'") == 0 { "ok  " } else { "FAIL" }} an open draft waits for a pause")
+    eventually("and is then on the server, marked as a draft") { there("DRAFT SEEN subject 'Draft $tag' header bcc bob@test.local") == 1 }
+    st.add_file(d.id, "plan.bin", std.bytes.of_str("some plan"))?
+    st.update(.Wrote(bloodmail.app.Written { id: d.id, html: "<div>Two wörds</div>", touched: true }), mut cmds)
+    st.update(.Park, mut cmds)
+    let t0 = std.sys.Clock.now()
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("closing it replaces the copy there") { there("subject 'Draft $tag' body wörds") == 1 && there("subject 'Draft $tag'") == 1 }
+    std.sys.Stdio.eprintln("       ${(std.sys.Clock.now() - t0) / 1_000_000} ms after closing")
+    // Written from another address after all, and back again: each account has it only while it is theirs.
+    st.update(.Go(.Drafts), mut cmds)
+    st.update(.Enter, mut cmds)
+    st.update(.Sender, mut cmds)
+    st.update(.Park, mut cmds)
+    for a in [ada, bob] { hub.with_mutex({ mut h => h.send(a, .Kick) }) }
+    eventually("from another address, it moves to that account") { there("subject 'Draft $tag'") == 0 && server("doveadm search -u bob mailbox Drafts subject 'Draft $tag' | wc -l").trim() == "1" }
+    st.update(.Enter, mut cmds)
+    st.update(.Sender, mut cmds)
+    st.update(.Park, mut cmds)
+    for a in [ada, bob] { hub.with_mutex({ mut h => h.send(a, .Kick) }) }
+    eventually("and back") { there("subject 'Draft $tag'") == 1 && server("doveadm search -u bob mailbox Drafts subject 'Draft $tag' | wc -l").trim() == "0" }
+    eventually("nothing is left to do") { (bloodmail.draft.unsaved() ?? 9) == 0 && (bloodmail.store.next_op(ada) ?? .None) is .None }
+
+    // The other device: a new draft, a change to ours, and one that goes.
+    server("printf 'Message-ID: <ph1-$tag@x>\\nTo: bob@test.local\\nSubject: Phone $tag\\n\\nfrom the phone\\n' | doveadm save -u ada -m Drafts")
+    hub.with_mutex({ mut h => h.send(ada, .Drafts) })
+    eventually("a draft from another device shows up") { drafts_named("Phone $tag") == 1 }
+    server("doveadm expunge -u ada mailbox Drafts subject 'Draft $tag'; printf 'Message-ID: <ph2-$tag@x>\\nTo: bob@test.local\\nSubject: Draft $tag\\n\\nchanged on the phone\\n' | doveadm save -u ada -m Drafts")
+    hub.with_mutex({ mut h => h.send(ada, .Drafts) })
+    eventually("a change made there replaces ours") { drafts_named("Draft $tag") == 1 && (sql"SELECT json FROM drafts WHERE json LIKE ${"%Draft $tag%"}".scalar_opt<str>() ?? .None) is .Some(j) && j.contains("changed on the phone") }
+    server("doveadm expunge -u ada mailbox Drafts subject 'Phone $tag'")
+    hub.with_mutex({ mut h => h.send(ada, .Drafts) })
+    eventually("one sent or removed there goes here too") { drafts_named("Phone $tag") == 0 && drafts_named("Draft $tag") == 1 }
+
+    // Both at once: ours changes while the server's copy is replaced.
+    let id = sql"SELECT id FROM drafts WHERE json LIKE ${"%Draft $tag%"}".scalar<i64>()?
+    server("doveadm expunge -u ada mailbox Drafts subject 'Draft $tag'; printf 'Message-ID: <ph3-$tag@x>\\nSubject: Draft $tag\\n\\ntheirs\\n' | doveadm save -u ada -m Drafts")
+    let _ = bloodmail.draft.keep(id, ada, std.json.encode(bloodmail.app.Saved { subject: "Draft $tag", html: "<div>ours</div>" }), false)?
+    let _ = bloodmail.draft.close(id)?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("changed in both places, both versions stay, here and there") { drafts_named("Draft $tag") == 2 && there("subject 'Draft $tag' body ours") == 1 && there("subject 'Draft $tag' body theirs") == 1 }
+
+    // Discarded: gone from the drafts, found in the bin. Sent: gone altogether.
+    st.load()?
+    st.update(.Go(.Drafts), mut cmds)
+    st.sel = st.drafts.find_index({ r => r.draft == id }) ?? 0
+    st.update(.Do(.Trash), mut cmds)
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    let bin = (bloodmail.store.folder(folder(ada, "trash"))? ?? return).path
+    eventually("a discarded draft moves to the bin") { drafts_named("Draft $tag") == 1 && there("subject 'Draft $tag'") == 1 && server("doveadm search -u ada mailbox '$bin' subject 'Draft $tag' | wc -l").trim() == "1" }
+    st.load()?
+    st.update(.Go(.Drafts), mut cmds)
+    st.sel = 0
+    st.update(.Enter, mut cmds)
+    let open = st.compose.clone() ?? return
+    st.update(.Field { slot: .To, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "bob@test.local" } }, mut cmds)
+    st.update(.Field { slot: .Subject, change: ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "Done: " } }, mut cmds)
+    st.update(.Wrote(bloodmail.app.Written { id: open.id, html: "<div>theirs, finished</div>", touched: true }), mut cmds)
+    st.update(.Post(0), mut cmds)
+    bloodmail.store.hurry()?
+    hub.with_mutex({ mut h => h.send(ada, .Kick) })
+    eventually("a draft begun elsewhere is sent from here") { has(bob, "inbox", "Done: Draft $tag") is .Some(m) && m.preview == "theirs, finished" }
+    eventually("and is no longer among the drafts") { there("all") == 0 && (sql"SELECT count(*) FROM drafts WHERE uid > 0".scalar<i64>() ?? 9) == 0 }
+}
+
+/// How many of Ada's drafts on the server match.
+fn there(what: str) -> u64 needs { std.sys.Process } { std.text.parse_u64(server("doveadm search -u ada mailbox Drafts $what | wc -l").trim()) ?? 99 }
+
+fn drafts_named(subject: str) -> i64 needs { sql.Db } { sql"SELECT count(*) FROM drafts WHERE sending = 0 AND json LIKE ${"%\"subject\":\"$subject\"%"}".scalar<i64>() ?? -1 }
 
 fn folder_named(account: i64, name: str) -> Option<bloodmail.store.Folder> needs { sql.Db } { (bloodmail.store.folders() ?? []).find({ f => f.account_id == account && f.name == name }) }
 

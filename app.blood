@@ -354,6 +354,8 @@ pub struct State {
     priv stale: bool = true
     /// Folders already asked for older mail, and messages asked for their text, until an answer comes.
     priv digging: Set<i64> = Set.new()
+    /// When the servers were last asked about drafts because the list is on screen.
+    priv drafts_at: i64 = 0
     priv awaited: Set<i64> = Set.new()
     /// Cleared when the next list is a different one, not the same one changed.
     priv moved: bool = false
@@ -615,6 +617,7 @@ priv fn State.tab_at(s: State, x: f32, y: f32) -> Option<i64> {
 
 pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     s.clock()
+    bloodmail.draft.tidy()?
     s.accounts = bloodmail.store.accounts()?
     s.folders = bloodmail.store.folders()?
     s.fill_mail()?
@@ -765,7 +768,7 @@ priv fn State.list_drafts(mut s: State) needs { sql.Db } fails { sql.Error } {
     for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE length(raw) > 0 AND state = 'queued'".query_as<bloodmail.store.Queued>()? {
         due.insert((std.json.decode<bloodmail.store.Op>(q.payload) ?? bloodmail.store.Op { kind: "" }).draft, q.run_at)
     }
-    for d in sql"SELECT id, json AS name, updated AS size FROM drafts ORDER BY sending DESC, updated DESC".query_as<FileRow>()? {
+    for d in sql"SELECT id, json AS name, updated AS size FROM drafts WHERE sending < 2 ORDER BY sending DESC, updated DESC".query_as<FileRow>()? {
         let j = std.json.decode<Saved>(d.name) ?? Saved {}
         let to = bloodmail.mime.addresses(j.to)
         let at = due.lookup(d.id) ?? 0
@@ -938,6 +941,7 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
         .Sent => { s.stale = true; s.say("Sent") }
         .Saved { path, look } => if look { s.toast = .None; s.effects.push(.ShowFile(path)) } else { s.say("Saved"); s.effects.push(.Reveal(path)) }
         .Attached(draft) => if s.compose is .Some(c) && c.id == draft { let files = draft_files(draft)?; s.with_compose { mut c => c.files = files.clone(); c.waiting = false } }
+        .Drafts => s.stale = true
         .Renewed { account, refresh } => s.effects.push(.Renew { account, refresh })
         .Found(plan) => s.found(move plan)
         .SignedIn { account, key } => {
@@ -1003,7 +1007,7 @@ pub fn field(text: str) -> ui.TextField { let f = ui.TextField {}; f.set(text); 
 
 priv fn State.new_draft(mut s: State, account: i64, d: Saved, waiting: bool) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     s.park()?
-    let id = sql"INSERT INTO drafts(account_id, json, updated) VALUES($account, ${std.json.encode(d)}, ${bloodmail.store.now_ms()}) RETURNING id".returning_one<bloodmail.store.Id>()?.id
+    let id = sql"INSERT INTO drafts(account_id, json, updated, held) VALUES($account, ${std.json.encode(d)}, ${bloodmail.store.now_ms()}, 2) RETURNING id".returning_one<bloodmail.store.Id>()?.id
     s.edit_draft(id, account, d, waiting)?
     s.with_compose { mut c => c.fresh = true }
     id
@@ -1025,7 +1029,8 @@ pub fn State.keep_draft(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Ran
             s.with_compose { mut c => c.dirty = false }
             return
         }
-        let _ = sql"UPDATE drafts SET json = ${std.json.encode(c.saved())}, account_id = ${c.account}, updated = ${bloodmail.store.now_ms()} WHERE id = ${c.id}".exec()?
+        // Time to save it on the server too, once you pause.
+        if bloodmail.draft.keep(c.id, c.account, std.json.encode(c.saved()), c.fresh)? { s.nudge_drafts() }
         s.with_compose { mut c => c.dirty = false }
         if s.place == .Drafts { s.stale = true }
     }
@@ -1034,15 +1039,30 @@ pub fn State.keep_draft(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Ran
 /// Closes the composer. A draft with nothing in it is not worth keeping.
 priv fn State.park(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let c = s.compose.clone() ?? return
-    if !c.signing && c.blank() { drop_draft(c.id)? } else { s.keep_draft()?; s.say(if c.signing { "Signature saved" } else { "Draft kept" }) }
+    if c.signing { s.keep_draft()?; s.say("Signature saved") } else if c.blank() { bloodmail.draft.drop(c.id)? } else {
+        s.keep_draft()?
+        s.say(if bloodmail.draft.close(c.id)? { "Draft kept" } else { "This draft was sent or changed on another device" })
+    }
+    if !c.signing { s.nudge_drafts() }
     s.compose = .None
     s.suggest = []
     s.stale = true
 }
 
-priv fn drop_draft(id: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM draft_files WHERE draft_id = $id".exec()?
-    let _ = sql"DELETE FROM drafts WHERE id = $id".exec()?
+/// Has every account look at its drafts now instead of at its next question.
+priv fn State.nudge_drafts(mut s: State) { for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Kick }) } }
+
+/// Throws a draft away, here and on the server, once it can no longer be undone.
+priv fn State.toss(mut s: State, id: i64, open: bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if open { s.keep_draft()?; s.compose = .None }
+    s.stale = true
+    if bloodmail.store.recall(id)? is .None { return s.say("Too late, it is being sent") }
+    let account = sql"SELECT account_id FROM drafts WHERE id = $id".scalar_opt<i64>()? ?? return
+    let _ = sql"UPDATE drafts SET sending = 2, held = 0 WHERE id = $id".exec()?
+    let now = bloodmail.store.now_ms()
+    let op = bloodmail.store.queue(account, bloodmail.store.Op { kind: "discard", draft: id, add: open }, [], now + bloodmail.store.UNDO_MS)?
+    s.effects.push(.Tell { account, cmd: .Kick })
+    s.toast = .Some(Toast { text: "Draft discarded", ops: [op], until: now + bloodmail.store.UNDO_MS - 700 })
 }
 
 @derive(sql.Row)
@@ -1068,7 +1088,7 @@ priv fn State.answer(mut s: State, all: bool, forward: bool) needs { sql.Db, std
     }
     let own = std.text.eq_ignore_ascii_case(m.from_addr, me)
     let to = if own { bloodmail.compose.write_people(bloodmail.store.read_people(m.to_json), "") } else if env.reply_to.is_empty() { bloodmail.compose.write_people([bloodmail.store.Person { name: m.from_name.clone(), addr: m.from_addr.clone() }], "") } else { env.reply_to.clone() }
-    let cc = if all { let others = if own { [] } else { bloodmail.store.read_people(m.to_json) }; for p in bloodmail.store.read_people(env.cc_json) { others.push(p.clone()) }; bloodmail.compose.write_people(others, "$me $to") } else { "" }
+    let cc = if all { let others = if own { [] } else { bloodmail.store.read_people(m.to_json) }; for p in bloodmail.store.read_people(env.cc_json) { others.push(p.clone()) }; bloodmail.compose.write_people(others, "$me, $to") } else { "" }
     let refs = std.json.decode<Vec<str>>(env.refs) ?? []
     if !refs.contains(m.mid) && !m.mid.starts_with("none-") { refs.push(m.mid.clone()) }
     let _ = s.new_draft(m.account_id, Saved { to, cc, subject: if low.starts_with("re:") { bare } else { "Re: $bare" }, refs, answers: m.id }, false)?
@@ -1078,14 +1098,8 @@ priv fn State.answer(mut s: State, all: bool, forward: bool) needs { sql.Db, std
 /// Puts the message being answered or passed on under the open draft, with the pictures it shows.
 priv fn State.about(mut s: State, message: i64, lead: str, cite: bool) needs { sql.Db } fails { sql.Error } {
     let id = (s.compose.clone() ?? return).id
-    for p in bloodmail.store.inline_parts(message)? { let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES($id, ${p.cid}, ${picture_type(p.data)}, ${p.data}, ${p.cid})".exec()? }
+    for p in bloodmail.store.inline_parts(message)? { let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES($id, ${p.cid}, ${bloodmail.draft.picture_type(p.data)}, ${p.data}, ${p.cid})".exec()? }
     s.with_compose { mut c => c.original = message; c.lead = lead.clone(); c.cite = cite }
-}
-
-/// Pictures inside mail are stored without their type, but their first bytes give it away.
-priv fn picture_type(d: Vec<u8>) -> str {
-    if d.len() < 12 { return "application/octet-stream" }
-    match d[0] { 0x89 => "image/png", 0xFF => "image/jpeg", 'G' => "image/gif", 'R' => "image/webp", _ => "application/octet-stream" }
 }
 
 /// Queues the open draft. `at` is when it should leave, in Unix milliseconds, or 0 for now.
@@ -1100,24 +1114,14 @@ priv fn State.send(mut s: State, at: i64) needs { sql.Db, std.sys.Clock, std.sys
         else if bad_piece(c.bcc.value) is .Some(x) { "“$x” is not a full email address." }
         else if c.waiting { "Attachments are still arriving. Try again in a moment." }
         else { "" }
-    let total: i64 = 0
-    for f in c.files { total += f.size }
-    // Pictures in the text, leaving out any that were deleted again.
-    let shown: Vec<bloodmail.compose.File> = []
-    for d in sql"SELECT name, mime, data, cid FROM draft_files WHERE draft_id = ${c.id} AND cid <> ''".query_as<Stored>()? {
-        if c.html.contains("cid:${d.cid}") { total += d.data.len().to_i64(); shown.push(bloodmail.compose.File { name: d.name.clone(), mime: d.mime.clone(), data: d.data.clone(), cid: d.cid.clone() }) }
-    }
+    let files = bloodmail.draft.files(c.id, c.html)?
+    let total: u64 = 0
+    for f in files { total += f.data.len() }
     if total > 25_000_000 { trouble = "Attachments add up to more than 25 MB, which most mail servers refuse." }
     if !trouble.is_empty() { s.with_compose { mut c => c.error = trouble.clone() }; return }
     c.dirty = true
     s.keep_draft()?
     let a = bloodmail.store.account(c.account)? ?? return
-    let files: Vec<bloodmail.compose.File> = []
-    for f in c.files {
-        let d = sql"SELECT name, mime, data, cid FROM draft_files WHERE id = ${f.id}".query_one<Stored>()?
-        files.push(bloodmail.compose.File { name: d.name, mime: d.mime, data: d.data })
-    }
-    for p in move shown { files.push(move p) }
     let unique = std.enc.hex_str((try { std.sys.Random.bytes(16)? } catch { _ => fail sql.Error.Connection }).view_of())
     let raw = bloodmail.compose.build(bloodmail.compose.Outgoing {
         from: bloodmail.mime.Addr { name: a.name.clone(), addr: a.email.clone() }, to: to.clone(), cc: cc.clone(), subject: c.subject.value.clone(), text: bloodmail.page.plain(c.html), html: c.html.clone(), refs: c.refs.clone(), files: move files
@@ -1131,15 +1135,14 @@ priv fn State.send(mut s: State, at: i64) needs { sql.Db, std.sys.Clock, std.sys
     let op = bloodmail.store.Op { kind: "send", draft: c.id, sender: a.email.clone(), rcpt: move rcpt, answers: c.answers }
     let now = bloodmail.store.now_ms()
     let id = bloodmail.store.queue(c.account, op, raw.into_vec(), if at > 0 { at } else { now + s.undo * 1000 })?
-    let _ = sql"UPDATE drafts SET sending = 1 WHERE id = ${c.id}".exec()?
+    // One that leaves later is no longer a draft. Another device could send it too.
+    if at > 0 { bloodmail.draft.unsave(c.id)? }
+    let _ = sql"UPDATE drafts SET sending = 1, held = 0 WHERE id = ${c.id}".exec()?
     s.compose = .None
     s.stale = true
     s.effects.push(.Tell { account: c.account, cmd: .Kick })
     s.toast = .Some(if at > 0 { Toast { text: "Sends ${time_label(at / 1000, s.now, s.zone)}, while Bloodmail is open", ops: [id], until: now + 8_000 } } else { Toast { text: "Sending", ops: [id], until: now + s.undo * 1000 - 700 } })
 }
-
-@derive(sql.Row)
-priv struct Stored { name: str, mime: str, data: Vec<u8>, cid: str }
 
 /// The first piece of an address field that is not an address, so a typo is never silently dropped.
 pub fn bad_piece(s: str) -> Option<str> {
@@ -1434,6 +1437,7 @@ pub fn State.go(mut s: State, want: Place) {
     s.picked = Set.new()
     s.stale = true
     s.moved = false
+    if place == .Drafts { s.drafts_at = 0 }
     if place != .Found { s.searching = false; s.query = ui.TextField {}; s.ask_due = 0; s.seeking = Set.new() }
     for f in s.here() { let owner = (s.folders.find({ x => x.id == f }) ?? continue).account_id; s.effects.push(.Tell { account: owner, cmd: .Open(f) }) }
 }
@@ -1458,6 +1462,8 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             if s.toast is .Some(t) && now >= t.until { s.toast = .None }
             if s.loose > 0 { s.loose -= 1 }
             s.keep_draft()?
+            // Someone looking at the list may be writing on another device.
+            if s.place == .Drafts && s.focused && now - s.drafts_at > 10_000 { s.drafts_at = now; for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Drafts }) } }
             s.wake(now)?
             s.ask_shown()
             // A message behind the one you are writing has not been read.
@@ -1570,7 +1576,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             let back: Option<u32> = .None
             for r in naps { bloodmail.store.snooze(r.account, r.thread, 0)?; s.mail.sleep(r.index, 0); back = .Some(r.index) }
             for op in ops {
-                if bloodmail.store.undo(op)? is .Some(o) { undone = true; if o.kind == "send" { s.open_draft(o.draft)? } else { s.reload(o.ids)?; if o.kind == "move" && s.mail.find(o.ids.get(0) ?? 0) is .Some(m) { back = s.mail.lookup(m.account_id, m.thread) } } }
+                if bloodmail.store.undo(op)? is .Some(o) { undone = true; if o.kind == "send" || o.kind == "discard" && o.add { s.open_draft(o.draft)? } else if o.kind == "discard" { s.stale = true } else { s.reload(o.ids)?; if o.kind == "move" && s.mail.find(o.ids.get(0) ?? 0) is .Some(m) { back = s.mail.lookup(m.account_id, m.thread) } } }
             }
             // Land on what came back, so the next key acts on it and not on its neighbour.
             if back is .Some(t) {
@@ -1639,12 +1645,16 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Field { slot, change } => s.type_in(slot, change)?
         .Wrote(w) => {
             if s.compose is .Some(c) && c.id == w.id {
-                s.with_compose { mut c => c.html = w.html.clone(); c.empty = w.empty; c.dirty = true; c.original = 0; c.start = ""; if w.touched { c.fresh = false; c.error = "" } }
-            } else if w.id > 0 && sql"SELECT id, json AS name, account_id AS size FROM drafts WHERE id = ${w.id}".query_opt<FileRow>()? is .Some(row) {
+                // The page also reports on closing and sending. That alone is no change.
+                s.with_compose { mut c => c.dirty = c.dirty || c.html.is_empty() || w.touched && w.html != c.html; c.html = w.html.clone(); c.empty = w.empty; c.original = 0; c.start = ""; if w.touched { c.fresh = false; c.error = "" } }
+            } else if w.id > 0 && w.touched && sql"SELECT id, json AS name, account_id AS size FROM drafts WHERE id = ${w.id}".query_opt<FileRow>()? is .Some(row) {
                 // The last words of a draft that was closed while they were on their way.
                 let d = std.json.decode<Saved>(row.name.clone()) ?? Saved {}
+                if d.html == w.html { return }
                 d.html = w.html.clone()
                 let _ = sql"UPDATE drafts SET json = ${std.json.encode(d)} WHERE id = ${w.id}".exec()?
+                let _ = bloodmail.draft.touch(w.id)?
+                s.nudge_drafts()
             }
         }
         .Picture(p) => {
@@ -1681,9 +1691,9 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
                 else if !(s.sheet is .Setup(_)) || s.accounts.len() > 0 { s.sheet = .None }
             } else if s.compose is .Some(_) { s.effects.push(.InPage { js: "ask('close')", focus: false }) }
         }
-        .Discard => if s.compose is .Some(c) { drop_draft(c.id)?; s.compose = .None; s.stale = true; s.say("Draft discarded") }
+        .Discard => if s.compose is .Some(c) { s.toss(c.id, true)? }
         .Attach => if s.compose is .Some(c) { s.effects.push(.Attach(c.id)) }
-        .Detach(id) => if s.compose is .Some(c) { let _ = sql"DELETE FROM draft_files WHERE id = $id".exec()?; let files = draft_files(c.id)?; s.with_compose { mut c => c.files = files.clone() } }
+        .Detach(id) => if s.compose is .Some(c) { let _ = sql"DELETE FROM draft_files WHERE id = $id".exec()?; let files = draft_files(c.id)?; s.with_compose { mut c => c.files = files.clone(); c.dirty = true } }
         .Sender => if s.accounts.len() > 1 {
             let ids: Vec<i64> = []
             for a in s.accounts { ids.push(a.id) }
@@ -1924,7 +1934,9 @@ priv fn State.open_selected(mut s: State) needs { sql.Db, std.sys.Clock, std.sys
 priv fn State.open_draft(mut s: State, id: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if s.compose is .Some(c) && c.id == id { return }
     s.park()?
-    let row = sql"SELECT id, json AS name, account_id AS size FROM drafts WHERE id = $id".query_opt<FileRow>()? ?? return
+    // One that was to be sent later must not go out while you change it.
+    match bloodmail.store.recall(id)? { .None => return s.say("Too late, it is being sent"), .Some(was) => if was { s.say("No longer scheduled. Send it again when it is ready.") } }
+    let row = sql"UPDATE drafts SET held = 1 WHERE id = $id RETURNING id, json AS name, account_id AS size".query_opt<FileRow>()? ?? return
     s.edit_draft(id, row.size, std.json.decode<Saved>(row.name) ?? Saved {}, false)?
     s.stale = true
 }
@@ -1950,7 +1962,7 @@ priv fn State.targets(s: State) -> Vec<Row> {
 priv fn State.apply(mut s: State, a: bloodmail.store.Action) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let all = s.targets()
     if all.len() == 0 { return }
-    if all[0].draft > 0 { if a == .Trash { drop_draft(all[0].draft)?; s.stale = true }; return }
+    if all[0].draft > 0 { if a == .Trash { s.toss(all[0].draft, false)? }; return }
     let here = s.here()
     let act: bloodmail.store.Action = if a == .Trash && s.place == .Role("trash") { .Erase } else if a == .Star && all.all({ r => r.starred }) { .Unstar } else { a }
     let ops: Vec<i64> = []
@@ -2210,6 +2222,8 @@ priv fn real_offset(s: str, chars: u64) -> u64 {
 /// Reads a chosen file into the open draft.
 pub fn State.add_file(mut s: State, draft: i64, name: str, data: Vec<u8>) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data) VALUES($draft, $name, ${mime_of(name)}, $data)".exec()?
+    let _ = bloodmail.draft.touch(draft)?
+    s.nudge_drafts()
     let files = draft_files(draft)?
     s.with_compose { mut c => if c.id == draft { c.files = files.clone(); c.error = ""; c.fresh = false } }
 }

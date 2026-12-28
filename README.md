@@ -134,7 +134,7 @@ Deleting a label in Gmail leaves its mail in Archive. On other servers, deleting
 - Emptying the bin deletes everything in it on the server too, including mail too old to be shown here.
 - Gmail is asked for new mail every 3 seconds, because it announces it 20 to 45 seconds late on its own. Other servers announce it themselves and are asked every 30 seconds in case.
 - Promotions and social mail don't notify, and a Focus mode on your Mac silences Bloodmail like any other app unless you allow it there.
-- Drafts and signatures stay on this Mac.
+- Signatures stay on this Mac. So does mail scheduled for later, until it leaves.
 - The copy in Sent does not say who was in Bcc.
 - The newest 1,000 messages of each account are kept whole on this Mac. Older ones load as you scroll and their text arrives when they are on screen.
 - Mail in old non-Western character sets can show wrong characters.

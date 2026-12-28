@@ -1,0 +1,222 @@
+/// Drafts on every device. Each one here has a copy in its account's Drafts folder, and each one there has
+/// a row here. A row whose `updated` and `pushed` differ holds words the server has not seen.
+/// Whatever happens in two places at once, both versions stay.
+namespace bloodmail.draft
+
+/// How long to wait after the last change to a draft that is still open, and what its files add to that:
+/// a second for every 200 kB, because each save sends all of it again.
+const PAUSE_MS: i64 = 4_000
+const BYTES_A_MS: i64 = 200
+
+@derive(sql.Row)
+priv struct Row {
+    id: i64
+    account_id: i64
+    json: str
+    /// 1 while it waits to be sent, 2 while its removal can be undone.
+    sending: i64
+    updated: i64
+    pushed: i64
+    /// Its number in the Drafts folder. 0 without a copy there, -1 when the server renumbered the folder.
+    uid: i64
+    mid: str
+    /// 1 while it is open, 2 while it is open and nobody has touched it.
+    held: i64
+}
+
+const COLS: str = "id, account_id, json, sending, updated, pushed, uid, mid, held"
+
+@derive(sql.Row)
+priv struct Part { name: str, mime: str, data: Vec<u8>, cid: str }
+
+priv fn row(id: i64) -> Option<Row> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(COLS)} FROM drafts WHERE id = $id".query_opt<Row>()? }
+
+// ---------------------------------------------------------------- what the window does
+
+/// The files of a draft: attachments, and the pictures its text still shows.
+pub fn files(id: i64, html: str) -> Vec<bloodmail.compose.File> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<bloodmail.compose.File> = []
+    for p in sql"SELECT name, mime, data, cid FROM draft_files WHERE draft_id = $id ORDER BY id".query_as<Part>()? {
+        if p.cid.is_empty() || html.contains("cid:${p.cid}") { out.push(bloodmail.compose.File { name: p.name.clone(), mime: p.mime.clone(), data: p.data.clone(), cid: p.cid.clone() }) }
+    }
+    out
+}
+
+/// Pictures inside mail are stored without their type, but their first bytes give it away.
+pub fn picture_type(d: Vec<u8>) -> str {
+    if d.len() < 12 { return "application/octet-stream" }
+    match d[0] { 0x89 => "image/png", 0xFF => "image/jpeg", 'G' => "image/gif", 'R' => "image/webp", _ => "application/octet-stream" }
+}
+
+/// Something about it changed besides its text. Returns whose it is.
+pub fn touch(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE drafts SET updated = updated + 1, held = min(held, 1) WHERE id = $id".exec()?
+    sql"SELECT account_id FROM drafts WHERE id = $id".scalar_opt<i64>()? ?? 0
+}
+
+/// Writes down what the composer holds. True if the server's copy was up to date until now.
+pub fn keep(id: i64, account: i64, json: str, fresh: bool) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(was) = row(id)? else { return false }
+    // Written from another address now, so the old account has no business with it.
+    if was.account_id != account { unsave(id)? }
+    // Later than before even within one millisecond, or the change would go unnoticed.
+    let now = std.num.max(bloodmail.store.now_ms(), was.updated + 1)
+    let held: i64 = if fresh { 2 } else { 1 }
+    let _ = sql"UPDATE drafts SET json = $json, account_id = $account, updated = $now, held = $held WHERE id = $id".exec()?
+    !fresh && (was.held == 2 || was.updated == was.pushed || was.account_id != account)
+}
+
+/// Takes its copy off the server and forgets there was one.
+pub fn unsave(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(d) = row(id)? else { return }
+    if d.uid > 0 { withdraw(d.account_id, d.uid)? }
+    let _ = sql"UPDATE drafts SET uid = 0, mid = '', pushed = 0 WHERE id = $id".exec()?
+}
+
+priv fn withdraw(account: i64, uid: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(f) = sql"SELECT id FROM folders WHERE account_id = $account AND role = 'drafts'".scalar_opt<i64>()? else { return }
+    let _ = bloodmail.store.queue(account, bloodmail.store.Op { kind: "discard", ids: [uid], from: [f] }, [], bloodmail.store.now_ms())?
+}
+
+/// Removes a draft from this device for good, and its copy with it.
+pub fn drop(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } { unsave(id)?; forget(id)? }
+
+/// Removes a draft from this device alone.
+pub fn forget(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM draft_files WHERE draft_id = $id".exec()?
+    let _ = sql"DELETE FROM drafts WHERE id = $id".exec()?
+}
+
+/// It is no longer open. False if its copy was sent, discarded or replaced on another device meanwhile and
+/// nothing was changed here, in which case it goes.
+pub fn close(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE drafts SET held = 0 WHERE id = $id".exec()?
+    let .Some(d) = row(id)? else { return true }
+    if d.uid != 0 || d.pushed == 0 || d.updated != d.pushed || d.sending != 0 { return true }
+    forget(id)?
+    false
+}
+
+/// Nothing is open: an untouched message leaves nothing behind, and the rest may go to the server.
+pub fn tidy() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM draft_files WHERE draft_id IN (SELECT id FROM drafts WHERE held = 2)".exec()?
+    let _ = sql"DELETE FROM drafts WHERE held = 2".exec()?
+    let _ = sql"UPDATE drafts SET held = 0".exec()?
+}
+
+/// How many drafts have words only this device knows.
+pub fn unsaved() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM drafts WHERE sending = 0 AND updated <> pushed".scalar<i64>()? }
+
+// ---------------------------------------------------------------- to the server
+
+@derive(sql.Row, Copy)
+pub struct Due { pub id: i64, pub updated: i64, pub at: i64 }
+
+/// Drafts to save, and when, in Unix milliseconds.
+pub fn due(account: i64) -> Vec<Due> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, updated, iif(held = 0, 0, updated + $PAUSE_MS + coalesce((SELECT sum(length(data)) FROM draft_files WHERE draft_id = drafts.id), 0) / $BYTES_A_MS) AS at
+        FROM drafts WHERE account_id = $account AND sending = 0 AND updated <> pushed AND held < 2 ORDER BY at
+        """.query_as<Due>()?
+}
+
+/// One version of a draft on its way to the server.
+pub struct Copy { pub id: i64, pub mid: str, pub raw: std.bytes.Bytes, was: i64, updated: i64 }
+
+/// The draft as a message. Its name is written down first, so a copy whose arrival nobody heard of is known again.
+pub fn copy(id: i64, a: bloodmail.store.Account) -> Option<Copy> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(d) = row(id)? else { return .None }
+    if d.sending != 0 || d.account_id != a.id { return .None }
+    let j = std.json.decode<bloodmail.app.Saved>(d.json) ?? bloodmail.app.Saved {}
+    let now = std.sys.Clock.wall().ns
+    // Made from the text itself too, so no text can hold the marks between the parts.
+    let mid = "${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$now $id ${j.html}").view_of())[0..16])}@${a.email.split("@").get(1) ?? "bloodmail"}"
+    let raw = bloodmail.compose.build(bloodmail.compose.Outgoing {
+        from: bloodmail.mime.Addr { name: a.name.clone(), addr: a.email.clone() }, to: bloodmail.mime.addresses(j.to), cc: bloodmail.mime.addresses(j.cc), bcc: bloodmail.mime.addresses(j.bcc)
+        subject: j.subject.clone(), text: if j.html.is_empty() { j.body.clone() } else { bloodmail.page.plain(j.html) }, html: j.html.clone(), refs: j.refs.clone(), files: files(id, j.html)?
+        date: now / 1_000_000_000, id: mid.clone()
+    })
+    let _ = sql"UPDATE drafts SET mid = $mid WHERE id = $id".exec()?
+    .Some(Copy { id, mid, raw: move raw, was: d.uid, updated: d.updated })
+}
+
+/// The copy arrived as `uid`. The one it replaces goes, or this one does if the draft was sent or
+/// discarded meanwhile.
+pub fn landed(c: Copy, account: i64, uid: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let n = sql"UPDATE drafts SET uid = $uid, pushed = ${c.updated} WHERE id = ${c.id} AND account_id = $account AND sending = 0 AND uid = ${c.was}".exec()?
+        let old = if n == 1 { c.was } else { uid }
+        if old > 0 { withdraw(account, old)? }
+    } })?
+}
+
+// ---------------------------------------------------------------- from the server
+
+/// The server gave every message a new number.
+pub fn renumbered(account: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE drafts SET uid = -1 WHERE account_id = $account AND uid > 0".exec()? }
+
+/// Which of the server's drafts are not here, leaving out those about to be removed there.
+pub fn unknown(account: i64, there: Set<i64>) -> Vec<u32> needs { sql.Db } fails { sql.Error } {
+    let have: Set<i64> = Set.new()
+    for r in sql"SELECT ${sql.frag(COLS)} FROM drafts WHERE account_id = $account".query_as<Row>()? { let _ = have.insert(r.uid) }
+    for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE account_id = $account".query_as<bloodmail.store.Queued>()? {
+        let op = std.json.decode<bloodmail.store.Op>(q.payload) ?? bloodmail.store.Op { kind: "" }
+        if op.kind == "discard" { for u in op.ids { let _ = have.insert(u) } }
+    }
+    let out: Vec<u32> = []
+    for u in there.items() { if !have.contains(u) { out.push(u.to_u32()) } }
+    out.sort()
+    out
+}
+
+/// Takes in one draft the server has as `uid`. `there` is every number in the folder.
+pub fn take(account: i64, uid: i64, arrived: i64, raw: [u8], there: Set<i64>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let m = bloodmail.mime.parse(raw)
+    let twin = if m.message_id.is_empty() { Option<Row>.None } else { sql"SELECT ${sql.frag(COLS)} FROM drafts WHERE account_id = $account AND mid = ${m.message_id} LIMIT 1".query_opt<Row>()? }
+    let at = if arrived > 0 { arrived * 1000 } else { bloodmail.store.now_ms() }
+    let into: i64 = 0
+    if twin is .Some(t) {
+        // The older copy is still there, or there never was one: this is ours, saved just before the connection went.
+        if t.uid <= 0 || there.contains(t.uid) {
+            if t.uid > 0 { withdraw(account, t.uid)? }
+            let _ = sql"UPDATE drafts SET uid = $uid WHERE id = ${t.id}".exec()?
+            return
+        }
+        // Edited elsewhere under the same name. If it changed here as well, or is open, both stay.
+        if t.sending == 0 && t.held == 0 && t.updated == t.pushed { into = t.id } else { let _ = sql"UPDATE drafts SET uid = 0, mid = '' WHERE id = ${t.id}".exec()? }
+    }
+    let (hs, _) = bloodmail.mime.headers(raw, 0, raw.len())
+    let answers = if m.refs.len() == 0 { 0 } else { sql"SELECT id FROM messages WHERE account_id = $account AND mid = ${m.refs[m.refs.len() - 1]} LIMIT 1".scalar_opt<i64>()? ?? 0 }
+    let json = std.json.encode(bloodmail.app.Saved {
+        to: line(m.to), cc: line(m.cc), bcc: line(bloodmail.mime.addresses(bloodmail.mime.header(hs, "bcc"))), subject: m.subject.clone(), refs: m.refs.clone(), answers
+        html: if m.html.is_empty() { bloodmail.compose.to_html(m.text) } else { m.html.clone() }
+    })
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
+        let id = into
+        if id > 0 {
+            let _ = sql"DELETE FROM draft_files WHERE draft_id = $id".exec()?
+            let _ = sql"UPDATE drafts SET json = $json, updated = $at, pushed = $at, uid = $uid WHERE id = $id".exec()?
+        } else { id = sql"INSERT INTO drafts(account_id, json, updated, pushed, uid, mid) VALUES($account, $json, $at, $at, $uid, ${m.message_id}) RETURNING id".returning_one<bloodmail.store.Id>()?.id }
+        for p in m.inlines { let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES($id, ${p.cid}, ${picture_type(p.data)}, ${p.data}, ${p.cid})".exec()? }
+        for a in m.attachments { if bloodmail.mime.attachment(raw, a.index) is .Some(data) { let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data) VALUES($id, ${a.name}, ${a.mime}, ${data.into_vec()})".exec()? } }
+    } })?
+}
+
+priv fn line(v: Vec<bloodmail.mime.Addr>) -> str {
+    let out: Vec<bloodmail.store.Person> = []
+    for a in v { out.push(bloodmail.store.Person { name: a.name.clone(), addr: a.addr.clone() }) }
+    bloodmail.compose.write_people(out, "")
+}
+
+/// Settles drafts whose copy is gone: sent or discarded on another device, unless this one has newer words.
+/// Call once every draft in `there` is here.
+pub fn vanish(account: i64, there: Set<i64>) needs { sql.Db } fails { sql.Error } {
+    for d in sql"SELECT ${sql.frag(COLS)} FROM drafts WHERE account_id = $account".query_as<Row>()? {
+        if d.uid > 0 && there.contains(d.uid) { continue }
+        // Not in the renumbered folder either. It may be a different folder by now, so save it again.
+        if d.uid < 0 { let _ = sql"UPDATE drafts SET uid = 0, mid = '', pushed = 0 WHERE id = ${d.id}".exec()?; continue }
+        // One that is open keeps its words until it is closed. `pushed` is 0 for one that never had a copy.
+        if d.sending == 0 && d.held == 0 && d.pushed > 0 && d.updated == d.pushed { forget(d.id)? }
+        else if d.uid > 0 { let _ = sql"UPDATE drafts SET uid = 0, mid = '' WHERE id = ${d.id}".exec()? }
+    }
+}

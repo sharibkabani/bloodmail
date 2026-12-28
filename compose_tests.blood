@@ -63,3 +63,9 @@ test "formatting, pictures and files each travel in their own part" {
     let wire = std.text.from_utf8_lossy(raw.view_of())
     assert wire.contains("Content-Disposition: inline") && wire.contains("Content-ID: <pic@x>")
 }
+
+test "answering everyone leaves out exactly the ones to leave out" {
+    let all: Vec<bloodmail.store.Person> = []
+    for a in ["ann@x.org", "joann@x.org", "Me@x.org", "ann@x.org"] { all.push(bloodmail.store.Person { addr: a.clone() }) }
+    assert write_people(all, "me@x.org, Jo <joann@x.org.uk>") == "ann@x.org, joann@x.org"
+}

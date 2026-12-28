@@ -171,11 +171,12 @@ fn app() -> u8 needs { bloodmail.mac.Sys, bloodmail.mac.Net, std.sys.Host, std.t
         for a in state.accounts.clone() { engage(mut state, seats, a) }
         let r: Result<(), sql.Error> = try window(mut state, ear, bell, hub, asks, seats)
         let _ = try state.keep_draft()
-        // Mail still waiting out its undo goes now, and gets up to eight seconds to leave.
+        let _ = try bloodmail.draft.tidy()
+        // Mail still waiting out its undo goes now, and gets up to eight seconds to leave. Drafts get three.
         let _ = try bloodmail.store.hurry()
         for a in state.accounts { hub.with_mutex({ mut h => h.send(a.id, .Kick) }) }
-        for _i in 0..80u64 {
-            if (bloodmail.store.leaving() ?? 0) == 0 { break }
+        for i in 0..80u64 {
+            if (bloodmail.store.leaving() ?? 0) == 0 && (i >= 30 || (bloodmail.draft.unsaved() ?? 0) == 0) { break }
             std.sys.Clock.sleep(std.time.millis(100))
         }
         hub.with_mutex({ mut h => h.cancelled = true })

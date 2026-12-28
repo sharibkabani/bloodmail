@@ -22,17 +22,17 @@ fixed places, so every layout stays usable.
 
 ## Stage 4: the missing mail basics
 
-Done: search in all mail, on this Mac and on the server, with filters.
+Done: search in all mail, on this Mac and on the server, with filters. Drafts on every device: each is
+saved to the account's Drafts folder a few seconds after you pause, and a draft changed in two places is kept twice.
 
 Still missing, most important first.
 
-1. **Drafts on every device.** They stay on this Mac today. Save them to the account's Drafts folder.
-2. **Old character sets.** Some Japanese, Chinese, Korean and Russian mail shows wrong characters.
-3. **Block a sender.**
-4. **Calendar invites**: show them, and answer yes, no or maybe.
-5. **Send from another address** (aliases).
-6. **Saved replies**, and a reminder when nobody has answered.
-7. **Message details**: full headers, and saving a message as a file.
+1. **Old character sets.** Some Japanese, Chinese, Korean and Russian mail shows wrong characters.
+2. **Block a sender.**
+3. **Calendar invites**: show them, and answer yes, no or maybe.
+4. **Send from another address** (aliases).
+5. **Saved replies**, and a reminder when nobody has answered.
+6. **Message details**: full headers, and saving a message as a file.
 
 ## Stage 5: ship it
 

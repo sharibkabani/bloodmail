@@ -28,7 +28,9 @@ Automatic checks first: `blood test *_tests.blood`, `blood run bloodmail.live.ma
 ## Writing
 14. Reply, send, Undo. Reply again and let it go. It arrives, threaded.
 15. New message with an attachment. Close it half written: it is in Drafts, and opens as it was.
-    Open a reply and close it untouched: nothing is left in Drafts.
+    Open a reply and close it untouched: nothing is left in Drafts. Write one, pause, and look on another
+    device: it is there. Change it there, and it changes here. Discard one and Undo. Discard it for good:
+    it is in the Bin. Schedule one, open it from Drafts: it says it is no longer scheduled.
 16. Bold, italic, a list and a link, by key and by button. Command-Z takes back each step. Misspell a
     word: it is underlined, and a right click corrects it.
 17. Paste from a web page, paste a screenshot, drop a file on the message. Tab from the subject goes

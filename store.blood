@@ -47,8 +47,16 @@ const REDATE: str = """
     WHERE date <= 0 OR date > 4102444800;
     """
 
+/// See `draft.blood`. Drafts already here have never been saved, so they go to the server.
+const DRAFTS: str = """
+    ALTER TABLE drafts ADD COLUMN uid INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE drafts ADD COLUMN mid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE drafts ADD COLUMN pushed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE drafts ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+    """
+
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }, sql.Migration { version: 5, name: "drafts everywhere", up: DRAFTS }])?
     if setting("sorted")? != SORTED { resort()?; set("sorted", SORTED)? }
 }
 
@@ -208,7 +216,7 @@ pub fn forget_messages(ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
 pub fn role_folder(account: i64, role: str) -> i64 needs { sql.Db } fails { sql.Error } {
     if sql"SELECT id FROM folders WHERE account_id = $account AND role = $role".scalar_opt<i64>()? is .Some(id) { return id }
     if role == "inbox" { let _ = sql"INSERT OR IGNORE INTO folders(account_id, path, name, role) VALUES($account, 'INBOX', 'Inbox', 'inbox')".exec()?; return sql"SELECT id FROM folders WHERE account_id = $account AND path = 'INBOX'".scalar<i64>()? }
-    let name = match role { "archive" => "Archive", "trash" => "Trash", "junk" => "Junk", _ => "Sent" }
+    let name = match role { "archive" => "Archive", "trash" => "Trash", "junk" => "Junk", "drafts" => "Drafts", _ => "Sent" }
     // Servers that nest everything under INBOX refuse top-level folders.
     let paths = sql"SELECT * FROM folders WHERE account_id = $account AND path <> 'INBOX'".query_as<Folder>()?
     let nested = paths.len() > 0 && paths.all({ f => f.path.starts_with("INBOX.") })
@@ -459,14 +467,16 @@ pub fn known(folder: i64) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } 
 
 @derive(std.Json, Eq, Show)
 pub struct Op {
-    /// "flag", "move", "erase", "empty" or "send".
+    /// "flag", "move", "erase", "empty", "send" or "discard".
     pub kind: str
     pub ids: Vec<i64> = []
-    /// For a move, where each message was; for an erase, the server folder of each UID in `ids`.
+    /// For a move, where each message was; for an erase or a discard, the server folder of each UID in `ids`.
     pub from: Vec<i64> = []
     pub to: i64 = 0
     pub flag: str = ""
     pub add: bool = false
+    /// The draft being sent or discarded. A discard without one only removes an old copy from the server;
+    /// `add` says it was open.
     pub draft: i64 = 0
     pub sender: str = ""
     pub rcpt: Vec<str> = []
@@ -501,6 +511,14 @@ pub fn hurry() needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = sql
 /// Messages about to leave, which closing should wait for.
 pub fn leaving() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } { sql"SELECT count(*) FROM ops WHERE length(raw) > 0 AND attempts = 0 AND run_at <= ${now_ms()}".scalar<i64>()? }
 
+/// Calls off a draft's send, if one is waiting. True if there was one, None if it is too late.
+pub fn recall(draft: i64) -> Option<bool> needs { sql.Db } fails { sql.Error } {
+    for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE length(raw) > 0".query_as<Queued>()? {
+        if (std.json.decode<Op>(q.payload) ?? Op { kind: "" }).draft == draft { return if undo(q.id)? is .Some(_) { .Some(true) } else { .None } }
+    }
+    .Some(false)
+}
+
 /// Undo. Returns the operation if it had not started.
 pub fn undo(id: i64) -> Option<Op> needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
@@ -521,7 +539,8 @@ pub fn undo(id: i64) -> Option<Op> needs { sql.Db } fails { sql.Error } {
 pub fn put_back(op: Op) needs { sql.Db } fails { sql.Error } {
     if op.kind == "move" { for i in 0..op.ids.len() { let _ = sql"UPDATE messages SET folder_id = ${op.from[i]} WHERE id = ${op.ids[i]}".exec()? } }
     if op.kind == "flag" { for i in op.ids { let _ = sql"UPDATE messages SET ${sql.ident(if op.flag == "\\Seen" { "seen" } else { "flagged" })} = ${!op.add} WHERE id = $i".exec()? } }
-    if op.kind == "send" { let _ = sql"UPDATE drafts SET sending = 0 WHERE id = ${op.draft}".exec()? }
+    // With no copy on the server, it needs one again.
+    if op.kind == "send" || op.kind == "discard" { let _ = sql"UPDATE drafts SET sending = 0, pushed = iif(uid = 0, 0, pushed) WHERE id = ${op.draft}".exec()? }
 }
 
 @derive(Copy, Eq, Show)
