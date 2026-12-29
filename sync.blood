@@ -572,17 +572,32 @@ priv fn Worker.tidy(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
         if folder == 0 { s.create(mut p, bloodmail.imap.encode_name(name))?; "$what “$name” created" } else {
             let f = (bloodmail.store.folder(folder) ?? .None) ?? fail bloodmail.net.refused("It is no longer there.")
             if name.is_empty() {
-                // Elsewhere, removing a folder destroys the mail in it. Bin that first, where it can be found again.
-                if w.account.provider != "google" && w.pick(mut p, mut s, folder)? && s.search(mut p, "ALL")?.len() > 0 {
+                let gone: Vec<bloodmail.store.Folder> = [f.clone()]
+                if w.account.provider != "google" {
+                    // Elsewhere, removing a folder destroys the mail in it, and may do so in every folder inside it.
+                    // All of that is binned first, where it can be found again, or nothing is removed.
+                    let list = s.folders(mut p)?
+                    let all = try { bloodmail.store.save_folders(w.account.id, list)?; bloodmail.store.folders()? } catch { e => fail db(e) }
+                    for x in all { if x.account_id == w.account.id && x.remote && !x.delim.is_empty() && x.path.starts_with("${f.path}${x.delim}") { gone.push(x.clone()) } }
+                    // The innermost go first.
+                    gone.sort_by { a, b => b.path.len().cmp(a.path.len()) }
                     let bin = (bloodmail.store.folder(bloodmail.store.role_folder(w.account.id, "trash") ?? 0) ?? .None) ?? fail bloodmail.net.refused("There is no bin to move its mail to.")
-                    if !bin.remote { s.create(mut p, bin.path)? }
-                    let _ = s.shift(mut p, "1:*", bin.path)?
+                    if gone.any({ g => g.id == bin.id }) { fail bloodmail.net.refused("The bin is inside “${f.name}”.") }
+                    let ready = bin.remote
+                    for g in gone {
+                        if !w.pick(mut p, mut s, g.id)? { fail bloodmail.net.refused("“${g.name}” could not be opened, so nothing was deleted.") }
+                        if s.search(mut p, "ALL")?.len() == 0 { continue }
+                        if !ready { s.create(mut p, bin.path)?; ready = true }
+                        let _ = s.shift(mut p, "1:*", bin.path)?
+                    }
                 }
                 // A server may refuse to remove the folder that is open.
                 let _ = w.pick(mut p, mut s, w.inbox)?
-                s.remove(mut p, f.path)?
-                w.watched.retain { x => x != folder }
-                w.jobs.retain { j => !(j is .Sync { folder: x, .. } && x == folder) }
+                for g in gone {
+                    s.remove(mut p, g.path)?
+                    w.watched.retain { x => x != g.id }
+                    w.jobs.retain { j => !(j is .Sync { folder: x, .. } && x == g.id) }
+                }
                 "$what “${f.name}” deleted"
             } else {
                 let old = bloodmail.imap.encode_name(f.name)

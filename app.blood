@@ -1418,7 +1418,7 @@ priv fn State.choices(s: State, menu: Menu) -> Vec<Command> {
         }
         .RemoveLabel(folder) => if s.folders.find({ f => f.id == folder }) is .Some(f) {
             out.push(Command { name: "Keep “${f.name}”", hint: "", msg: .Unpop })
-            out.push(Command { name: "Delete “${f.name}”", hint: if s.google(f.account_id) { "Its mail stays in Archive" } else { "Its mail moves to the bin" }, msg: .DropLabel(folder) })
+            out.push(Command { name: "Delete “${f.name}”", hint: if s.google(f.account_id) { "Its mail stays in Archive" } else { match s.count_in(folder) { 0 => "Its mail moves to the bin", 1 => "With the folder in it. All their mail moves to the bin", n => "With the $n folders in it. All their mail moves to the bin" } }, msg: .DropLabel(folder) })
         }
         .Commands => {}
     }

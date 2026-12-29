@@ -117,6 +117,16 @@ fn story(hub: Shared<Mutex<bloodmail.sync.Hub>>, ada: i64, bob: i64) needs { std
     hub.with_mutex({ mut h => h.send(ada, .Open(folder(ada, "trash"))) })
     eventually("and its mail is in the bin") { has(ada, "trash", "Keep $tag") is .Some(_) }
 
+    // A folder with others in it takes them along, and no mail with it. One of them only the server knows about.
+    server("doveadm mailbox create -u ada Old Old/In Old/In/Deep; for f in Old Old/In Old/In/Deep; do printf \"From: b@test.local\nTo: ada@test.local\nSubject: Nested $$f $tag\n\nHi\n\" | doveadm save -u ada -m $$f; done")
+    hub.with_mutex({ mut h => h.send(ada, .Refresh) })
+    eventually("nested folders are listed") { folder_named(ada, "Old/In/Deep") is .Some(f) && f.delim == "/" }
+    server("doveadm mailbox create -u ada Old/Late; printf \"From: b@test.local\nTo: ada@test.local\nSubject: Nested Old/Late $tag\n\nHi\n\" | doveadm save -u ada -m Old/Late")
+    hub.with_mutex({ mut h => h.send(ada, .RemoveFolder((folder_named(ada, "Old") ?? return).id)) })
+    eventually("a folder goes with all that are in it") { folder_named(ada, "Old") is .None && folder_named(ada, "Old/In") is .None && folder_named(ada, "Old/In/Deep") is .None && folder_named(ada, "Old/Late") is .None }
+    hub.with_mutex({ mut h => h.send(ada, .Open(folder(ada, "trash"))) })
+    eventually("and the mail of all four is in the bin") { (bloodmail.store.messages() ?? []).filter({ m => m.account_id == ada && m.folder_id == folder(ada, "trash") && m.subject.starts_with("Nested ") && m.subject.ends_with(tag) }).len() == 4 }
+
     // Mail in a folder nobody has opened, which only the server knows about.
     server("doveadm mailbox create -u ada Attic; for i in 1 2 3; do printf \"From: Jörg Weiß <joerg@test.local>\nTo: ada@test.local\nSubject: Attic $$i $tag\nDate: $$i Mar 2024 10:00:00 +0000\nContent-Type: text/plain; charset=utf-8\n\nDie Brücke über den Fluß number$$i\n\" | doveadm save -u ada -m Attic; done; printf 'From: a@test.local\nSubject: Parts $tag\nDate: 9 Mar 2024 10:00:00 +0000\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nsee file\n--b--\n' | doveadm save -u ada -m Attic")
     hub.with_mutex({ mut h => h.send(ada, .Refresh) })

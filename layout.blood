@@ -225,6 +225,9 @@ pub fn State.read_folders(mut s: State) needs { sql.Db } fails { sql.Error } {
     }
 }
 
+/// How many folders are inside one, at any depth, listed or not.
+pub fn State.count_in(s: State, id: i64) -> u64 { let n = 0u64; for k in s.inside.lookup(id) ?? [] { n += 1 + s.count_in(k) }; n }
+
 pub fn State.mother(s: State, id: i64) -> Option<bloodmail.store.Folder> { let m = s.within.lookup(id) ?? return .None; s.folders.find({ f => f.id == m }) }
 
 /// The labels under an account, in order, without those that moved to the top or are hidden, or are in another.

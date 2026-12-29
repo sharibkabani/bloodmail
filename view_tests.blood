@@ -1969,6 +1969,10 @@ test "folders inside a folder are folded away under it, and open with a click" {
         assert line_of(s, "Misc") is .Some(x) && x.depth == 2
         rest(mut s, mut w, mut sh)
         assert s.shown[0].who == "No sender, Me"
+        // Deleting the outer one says that the others go too.
+        act(mut s, mut w, mut sh, [.Choose(.RemoveLabel(s.within.lookup(s.within.lookup(misc.id) ?? 0) ?? 0))])
+        assert place_of(w, "Delete “old@mail.test” With the 3 folders in it. All their mail moves to the bin") is .Some(_)
+        act(mut s, mut w, mut sh, [.Close])
         // Moved to the top it goes by its whole name, and hiding the folder hides what is in it.
         act(mut s, mut w, mut sh, [.PutPlace { place: .Folder(s.within.lookup(s.within.lookup(misc.id) ?? 0) ?? 0), home: .Hidden }])
         assert down(s).ends_with("Trips") && !down(s).contains("Games")
