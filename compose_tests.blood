@@ -69,3 +69,12 @@ test "answering everyone leaves out exactly the ones to leave out" {
     for a in ["ann@x.org", "joann@x.org", "Me@x.org", "ann@x.org"] { all.push(bloodmail.store.Person { addr: a.clone() }) }
     assert write_people(all, "me@x.org, Jo <joann@x.org.uk>") == "ann@x.org, joann@x.org"
 }
+
+test "replying keeps punctuation in names without adding recipients" {
+    for name in ["Support: North", "Jo (Sales)", "A; B", "Jo \"JJ\" Doe", "me@work", "Doe, Jane"] {
+        let field = write_people([bloodmail.store.Person { name: name.clone(), addr: "jo@x.org" }], "")
+        let (people, bad) = bloodmail.mime.recipients(field)
+        assert bad is .None && people.len() == 1
+        assert people[0].name == name && people[0].addr == "jo@x.org"
+    }
+}

@@ -126,3 +126,22 @@ test "a picture used by the page is part of it; the rest are files, and still sa
     let file = attachment(std.bytes.of_str(raw).view_of(), m.attachments[0].index) ?? fail std.NotFound {}
     assert std.text.from_utf8_lossy(file.view_of()) == "DEF"
 }
+
+test "an address has only one at sign" {
+    assert !is_address("bob@y.org@z.org")
+    assert is_address("bob+mail@y.org")
+    // What has already arrived is shown all the same.
+    let old = addresses("Jo Doe <jo@local@example.org>")
+    assert old.len() == 1 && old[0].name == "Jo Doe" && old[0].addr == "jo@local@example.org"
+    assert recipients("Jo Doe <jo@local@example.org>").1 is .Some(_)
+}
+
+test "numbered attachment names follow segment numbers and preserve split characters" {
+    assert param("attachment; filename*1*=%95.txt; filename*0*=UTF-8''%E2%98", "filename") == "☕.txt"
+    assert param("attachment; filename=fallback.txt; filename*=utf-8''caf%C3%A9.txt", "filename") == "café.txt"
+    assert param("attachment; filename*0=one; filename*2=three", "filename") == "one"
+    // Some mailers count from 1, and one that repeats itself means the first.
+    assert param("attachment; filename*1=\"annual-\"; filename*2=\"report.pdf\"", "filename") == "annual-report.pdf"
+    assert param("attachment; filename*18446744073709551615=far", "filename") == "far"
+    assert param("multipart/mixed; boundary=\"a\"; boundary=\"b\"", "boundary") == "a"
+}

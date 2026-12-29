@@ -214,3 +214,17 @@ test "a Gmail inbox follows what Google shows in Primary, except for senders you
         for m in some_messages([ids[0], late])? { assert m.kind == 3 && !m.main }
     }
 }
+
+test "quitting preserves old queue entries and retry deadlines" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let old = r#"{"kind":"send","draft":7,"rcpt":["jo@x.org"]}"#
+        assert std.json.decode<Op>(old)?.draft == 7
+        let at = now_ms() + 1_000
+        let _ = sql"INSERT INTO ops(account_id, payload, raw, run_at) VALUES($a, $old, ${std.bytes.of_str("mail")}, $at)".exec()?
+        let id = queue(a, Op { kind: "send", undo_send: true }, [1], at)?
+        retry(id, at)?
+        hurry()?
+        assert sql"SELECT count(*) FROM ops WHERE run_at = $at".scalar<i64>()? == 2
+    }
+}

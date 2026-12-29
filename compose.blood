@@ -84,8 +84,11 @@ pub fn write_people(v: Vec<bloodmail.store.Person>, skip: str) -> str {
         if p.addr.is_empty() || seen.contains(addr) { continue }
         seen.push(move addr)
         if !out.is_empty() { out.push(", ") }
-        let name = p.name.replace("\"", "")
-        out.push(if name.is_empty() { p.addr.clone() } else if name.contains(",") { "\"$name\" <${p.addr}>" } else { "$name <${p.addr}>" })
+        let name = p.name.clone()
+        let quote = [",", ";", ":", "(", ")", "<", ">", "@", "\\", "\""].any({ c => name.contains(c) })
+        if name.is_empty() { out.push(p.addr) }
+        else if quote { out.push("\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <${p.addr}>") }
+        else { out.push("$name <${p.addr}>") }
     }
     out
 }

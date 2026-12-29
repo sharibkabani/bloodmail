@@ -1134,13 +1134,13 @@ priv fn State.about(mut s: State, message: i64, lead: str, cite: bool) needs { s
 /// Queues the open draft. `at` is when it should leave, in Unix milliseconds, or 0 for now.
 priv fn State.send(mut s: State, at: i64) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let .Some(c) = s.compose.clone() else { return }
-    let to = bloodmail.mime.addresses(c.to.value)
-    let cc = bloodmail.mime.addresses(c.cc.value)
-    let bcc = bloodmail.mime.addresses(c.bcc.value)
-    let trouble = if to.len() + cc.len() + bcc.len() == 0 { "Add someone to send this to." }
-        else if bad_piece(c.to.value) is .Some(x) { "“$x” is not a full email address." }
-        else if bad_piece(c.cc.value) is .Some(x) { "“$x” is not a full email address." }
-        else if bad_piece(c.bcc.value) is .Some(x) { "“$x” is not a full email address." }
+    let (to, bad_to) = bloodmail.mime.recipients(c.to.value)
+    let (cc, bad_cc) = bloodmail.mime.recipients(c.cc.value)
+    let (bcc, bad_bcc) = bloodmail.mime.recipients(c.bcc.value)
+    let trouble = if bad_to is .Some(x) { "“$x” is not a full email address." }
+        else if bad_cc is .Some(x) { "“$x” is not a full email address." }
+        else if bad_bcc is .Some(x) { "“$x” is not a full email address." }
+        else if to.len() + cc.len() + bcc.len() == 0 { "Add someone to send this to." }
         else if c.waiting { "Attachments are still arriving. Try again in a moment." }
         else { "" }
     let files = bloodmail.draft.files(c.id, c.html)?
@@ -1161,7 +1161,7 @@ priv fn State.send(mut s: State, at: i64) needs { sql.Db, std.sys.Clock, std.sys
     for p in cc { if !rcpt.contains(p.addr) { rcpt.push(p.addr.clone()) } }
     // These get the message too, and nothing in it says so.
     for p in bcc { if !rcpt.contains(p.addr) { rcpt.push(p.addr.clone()) } }
-    let op = bloodmail.store.Op { kind: "send", draft: c.id, sender: a.email.clone(), rcpt: move rcpt, answers: c.answers }
+    let op = bloodmail.store.Op { kind: "send", draft: c.id, sender: a.email.clone(), rcpt: move rcpt, answers: c.answers, undo_send: at == 0 }
     let now = bloodmail.store.now_ms()
     let id = bloodmail.store.queue(c.account, op, raw.into_vec(), if at > 0 { at } else { now + s.undo * 1000 })?
     // One that leaves later is no longer a draft. Another device could send it too.
@@ -1175,20 +1175,8 @@ priv fn State.send(mut s: State, at: i64) needs { sql.Db, std.sys.Clock, std.sys
 
 /// The first piece of an address field that is not an address, so a typo is never silently dropped.
 pub fn bad_piece(s: str) -> Option<str> {
-    let got = bloodmail.mime.addresses(s).len()
-    let want: u64 = 0
-    let quoted = false
-    let piece = ""
-    let bad = ""
-    for c in "$s,".chars() {
-        if c == '"' { quoted = !quoted }
-        if (c == ',' || c == ';') && !quoted {
-            let p = piece.trim()
-            if !p.is_empty() { want += 1; if bad.is_empty() && bloodmail.mime.addresses(p).len() == 0 { bad = p } }
-            piece = ""
-        } else { piece.push_scalar(c) }
-    }
-    if !bad.is_empty() { .Some(bad) } else if got < want { .Some(s.trim()) } else { .None }
+    let (_, bad) = bloodmail.mime.recipients(s)
+    bad
 }
 
 // ---------------------------------------------------------------- setting up accounts
@@ -2109,10 +2097,16 @@ priv fn State.leave_list(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Ra
 // ---------------------------------------------------------------- address suggestions
 
 /// Where the address being typed starts, after the last separator outside quotes.
-priv fn last_piece(f: str) -> u64 {
+pub fn last_piece(f: str) -> u64 {
     let at: u64 = 0
-    let quoted = false
-    for i in 0..f.len() { let c = f.byte(i); if c == '"' { quoted = !quoted }; if (c == ',' || c == ';') && !quoted { at = i + 1 } }
+    let (quoted, escaped) = (false, false)
+    for i in 0..f.len() {
+        let c = f.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && c == '\\' { escaped = true }
+        if c == '"' { quoted = !quoted }
+        if (c == ',' || c == ';') && !quoted { at = i + 1 }
+    }
     at
 }
 

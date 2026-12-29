@@ -228,11 +228,35 @@ priv fn tag_end(s: str, at: u64) -> u64 {
 }
 
 pub fn parse(s: str) -> Page {
+    let unused: Set<str> = Set.new()
+    scan(s, false, mut unused)
+}
+
+/// Collect actual image URLs without rendering the page: pictures, backgrounds and styles. A CID may prefix another CID.
+pub fn image_ids(s: str) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    let _ = scan(s, true, mut ids)
+    move ids
+}
+
+/// The `url(cid:…)` of a stylesheet, each up to its quote, bracket or blank.
+priv fn style_ids(css: str, mut ids: Set<str>) {
+    let low = std.text.ascii_lower_str(css)
+    let at: u64 = 0
+    while at < css.len() {
+        let from = (low.find_from("cid:", at) ?? return) + 4
+        at = from
+        while at < css.len() && css.byte(at) > ' ' && css.byte(at) != ')' && css.byte(at) != '"' && css.byte(at) != '\'' { at += 1 }
+        if at > from { let _ = ids.insert(css[from..at].clone()) }
+    }
+}
+
+priv fn scan(s: str, images_only: bool, mut ids: Set<str>) -> Page {
     let b = Builder {}
     let i: u64 = 0
     while i < s.len() {
         let lt = s.find_from("<", i) ?? s.len()
-        if lt > i { b.text(s[i..lt].clone()) }
+        if !images_only && lt > i { b.text(s[i..lt].clone()) }
         if lt + 1 >= s.len() { break }
         let c = s.byte(lt + 1)
         if s.matches_at(lt, "<!--") { i = (s.find_from("-->", lt + 4) ?? s.len()) + 3; continue }
@@ -241,7 +265,7 @@ pub fn parse(s: str) -> Page {
         let head: u8 = if from < s.len() { std.text.ascii_lower(s.byte(from)) } else { 0 }
         if head < 'a' || head > 'z' {
             // `<!doctype>` and `<?xml?>` vanish; a lone `<` is text.
-            if c == '!' || c == '?' || closing { i = tag_end(s, lt) + 1 } else { b.text("<"); i = lt + 1 }
+            if c == '!' || c == '?' || closing { i = tag_end(s, lt) + 1 } else { if !images_only { b.text("<") }; i = lt + 1 }
             continue
         }
         let end = tag_end(s, lt)
@@ -249,8 +273,17 @@ pub fn parse(s: str) -> Page {
         while e < end && s.byte(e) > ' ' && s.byte(e) != '/' { e += 1 }
         let tag = std.text.ascii_lower_str(s[from..e].clone())
         i = end + 1
-        if closing { b.finish(tag); continue }
-        b.start(tag, attributes(s[e..end]), end > 0 && s.byte(end - 1) == '/' && is_void(tag))
+        if closing { if !images_only { b.finish(tag) }; continue }
+        if images_only {
+            let seen = false
+            for a in attributes(s[e..end]) {
+                if a.link == "style" { style_ids(html.decode_entities(a.text), mut ids); continue }
+                if a.link != "background" && (a.link != "src" || tag != "img" || seen) { continue }
+                seen = seen || a.link == "src"
+                let src = html.decode_entities(a.text).trim()
+                if src.len() >= 4 && std.text.eq_ignore_ascii_case(src[..src.floor_char_boundary(4)].clone(), "cid:") { let _ = ids.insert(src[4..].clone()) }
+            }
+        } else { b.start(tag, attributes(s[e..end]), end > 0 && s.byte(end - 1) == '/' && is_void(tag)) }
         // The insides of these are not markup, so jump to their end tag.
         if tag == "style" || tag == "script" || tag == "title" {
             let k = i
@@ -259,6 +292,7 @@ pub fn parse(s: str) -> Page {
                 if close + 2 + tag.len() <= s.len() && std.text.eq_ignore_ascii_case(s[close + 2..s.floor_char_boundary(close + 2 + tag.len())].clone(), tag) { k = close; break }
                 k = if close < s.len() { close + 2 } else { close }
             }
+            if images_only && tag == "style" { style_ids(s[i..k].clone(), mut ids) }
             i = k
         }
     }
