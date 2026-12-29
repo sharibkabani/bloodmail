@@ -32,7 +32,13 @@ rm -rf "$out" && mkdir -p "$out"
 stage=$(mktemp -d)
 ditto .build/Bloodmail.app "$stage/Bloodmail.app"
 ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname Bloodmail -srcfolder "$stage" -fs HFS+ -format ULMO "$dmg"
+# Now and then hdiutil leaves a megabyte of nothing between the compressed pieces. Then it is made again.
+for _ in 1 2 3 4 5; do
+  hdiutil create -quiet -ov -volname Bloodmail -srcfolder "$stage" -fs HFS+ -format ULMO "$dmg"
+  waste=$(($(stat -f %z "$dmg") - $(hdiutil imageinfo "$dmg" | sed -n 's/.*Compressed Bytes: //p')))
+  [ "$waste" -gt 200000 ] || break
+done
+[ "$waste" -le 200000 ] || stop "The disk image has $waste bytes of nothing in it"
 rm -r "$stage"
 codesign --timestamp --sign "$SIGN_ID" "$dmg"
 if [ -z "${REHEARSE:-}" ]; then
