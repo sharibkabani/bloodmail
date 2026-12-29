@@ -1,5 +1,9 @@
 # What is new
 
+## 0.2.1
+
+- The download is 7.2 MB instead of 12.6, and does everything it did.
+
 ## 0.2.0
 
 The first version for everyone.

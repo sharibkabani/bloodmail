@@ -10,6 +10,7 @@ version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
 notes=$(awk -v v="## $version" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md | sed '/./,$!d')
 out=.build/release
 dmg=$out/Bloodmail.dmg
+update=$out/Bloodmail-update.dmg
 stop() { echo "$1" >&2; exit 1; }
 
 [ -n "$notes" ] || stop "CHANGELOG.md says nothing about $version"
@@ -31,7 +32,7 @@ rm -rf "$out" && mkdir -p "$out"
 stage=$(mktemp -d)
 ditto .build/Bloodmail.app "$stage/Bloodmail.app"
 ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname Bloodmail -srcfolder "$stage" -fs HFS+ -format UDZO "$dmg"
+hdiutil create -quiet -volname Bloodmail -srcfolder "$stage" -fs HFS+ -format ULMO "$dmg"
 rm -r "$stage"
 codesign --timestamp --sign "$SIGN_ID" "$dmg"
 if [ -z "${REHEARSE:-}" ]; then
@@ -41,6 +42,8 @@ if [ -z "${REHEARSE:-}" ]; then
   spctl --assess --type open --context context:primary-signature "$dmg" || stop "macOS would refuse to open it"
 fi
 
+# The same file under another name, so that GitHub counts updates apart from new downloads (scripts/downloads.sh).
+cp "$dmg" "$update"
 # KEY_FILE is for rehearsals. The real key is in the keychain of the Mac that releases.
 if [ -n "${KEY_FILE:-}" ]; then set -- --ed-key-file "$KEY_FILE"; else set -- --account bloodmail; fi
 signed=$("$(sh scripts/sparkle.sh)/bin/sign_update" "$@" "$dmg")
@@ -52,9 +55,9 @@ cat > "$out/appcast.xml" <<X
 <sparkle:version>$version</sparkle:version>
 <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
 <description sparkle:format="markdown"><![CDATA[$notes]]></description>
-<enclosure url="${FEED_BASE:-https://github.com/sharibkabani/bloodmail/releases/download/v$version}/Bloodmail.dmg" type="application/octet-stream" $signed/>
+<enclosure url="${FEED_BASE:-https://github.com/sharibkabani/bloodmail/releases/download/v$version}/Bloodmail-update.dmg" type="application/octet-stream" $signed/>
 </item></channel></rss>
 X
 xmllint --noout "$out/appcast.xml"
 [ -z "${REHEARSE:-}" ] || { echo "rehearsed $version in $out"; exit 0; }
-gh release create "v$version" "$dmg" "$out/appcast.xml" --title "Bloodmail $version" --notes "$notes"
+gh release create "v$version" "$dmg" "$update" "$out/appcast.xml" --title "Bloodmail $version" --notes "$notes"

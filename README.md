@@ -19,8 +19,8 @@ A fast, quiet mail app for the Mac, written in [Blood](https://github.com/anomal
 ## Features
 
 - **Any mail with IMAP.** Gmail, iCloud, Yahoo, Fastmail and the rest, several accounts at once, in one inbox or one each.
-- **Fast.** With 20,000 messages on an M4 Mac the mailbox loads in about 23 ms, a search key takes 2 ms, and archiving takes 6 ms (`bench.blood`).
-- **Small.** A 13 MB download. Mail is drawn by WebKit, the engine in Safari, which macOS already has.
+- **Fast.** With 20,000 messages on an M4 Mac the mailbox loads in about 26 ms, a search key takes 2.6 ms, and archiving takes 6 ms (`bench.blood`).
+- **Small.** A 7.2 MB download. Mail is drawn by WebKit, the engine in Safari, which macOS already has.
 - **Search that finds it.** All your mail, on this Mac and on the server, with filters like `from:ada` and `has:attachment`.
 - **Everything has a key**, and everything can be clicked. `⌘K` lists every command, and the keys are yours to change.
 - **Undo** for nearly everything, sending included.

@@ -9,13 +9,14 @@ grep -q "VERSION: str = \"$version\"" settings.blood || { echo "settings.blood a
 sparkle=$(sh scripts/sparkle.sh)
 rm -rf "$app" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 bin="$app/Contents/MacOS/Bloodmail"
+# `s` is a sixth smaller and a few percent slower. `z` saves little more, and search takes half as long again.
 if [ -n "${UNIVERSAL:-}" ]; then
   parts=$(mktemp -d)
-  blood build bloodmail.main --target arm64-apple-darwin -o "$parts/arm"
-  blood build bloodmail.main --target x86_64-apple-darwin -o "$parts/intel"
+  blood build bloodmail.main --target arm64-apple-darwin --opt s -o "$parts/arm"
+  blood build bloodmail.main --target x86_64-apple-darwin --opt s -o "$parts/intel"
   lipo -create "$parts/arm" "$parts/intel" -output "$bin"
   rm -r "$parts"
-else blood build bloodmail.main -o "$bin"; fi
+else blood build bloodmail.main --opt s -o "$bin"; fi
 # Only sandboxed apps need its helpers in XPCServices, and only builders its headers.
 fw="$app/Contents/Frameworks/Sparkle.framework"
 ditto "$sparkle/Sparkle.framework" "$fw"
@@ -23,12 +24,7 @@ rm -rf "$fw/XPCServices" "$fw/Headers" "$fw/PrivateHeaders" "$fw/Modules" "$fw/V
 # The licenses of what is built in ask to travel with it.
 tools=$(dirname "$(realpath "$(command -v blood)")")
 cat "$sparkle/LICENSE" "$tools/LICENSE" "$tools/UNICODE-LICENSE.txt" "$tools/THIRD-PARTY-NOTICES.md" > "$app/Contents/Resources/Licenses.txt"
-set=$(mktemp -d)/icon.iconset && mkdir "$set"
-for s in 16 32 128 256 512; do
-  sips -z $s $s assets/icon.png --out "$set/icon_${s}x${s}.png" >/dev/null
-  sips -z $((s * 2)) $((s * 2)) assets/icon.png --out "$set/icon_${s}x${s}@2x.png" >/dev/null
-done
-iconutil -c icns "$set" -o "$app/Contents/Resources/icon.icns"
+cp assets/icon.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
