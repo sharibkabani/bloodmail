@@ -21,7 +21,7 @@ Links open in your browser, and only when you click them.
 
 ## What you send us
 
-Nothing by itself. Report a Bug opens a page on GitHub with the versions of Bloodmail and macOS filled in, and nothing from your mail. You see all of it before it is sent, and what you post there is public.
+Nothing by itself. GitHub counts how often each file is downloaded, and we keep those daily totals. They are numbers, with nothing about who. Report a Bug opens a page on GitHub with the versions of Bloodmail and macOS filled in, and nothing from your mail. You see all of it before it is sent, and what you post there is public.
 
 ## Mail that tries things
 

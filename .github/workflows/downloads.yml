@@ -1,0 +1,23 @@
+# Writes the day's download counts to the `stats` branch: github.com/sharibkabani/bloodmail/tree/stats
+name: Download counts
+on:
+  schedule:
+    - cron: "40 23 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          gh auth setup-git
+          git clone -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" code
+          git clone -q --depth 1 --branch stats "https://github.com/$GITHUB_REPOSITORY" stats || git init -q -b stats stats
+          sh code/scripts/downloads.sh stats
+          cd stats
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Downloads on $(date -u +%F)" || exit 0
+          git push -q "https://github.com/$GITHUB_REPOSITORY" stats
