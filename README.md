@@ -53,6 +53,8 @@ Type your address and Bloodmail finds the servers. What it asks for next depends
 
 Every connection is encrypted by macOS itself, the same way Safari's are, and a server without a certificate macOS trusts is refused. Passwords and tokens are kept in the Mac keychain.
 
+Yahoo doesn't offer app passwords to every account, and a new one may have to wait, sometimes for weeks. [Its advice](https://help.yahoo.com/kb/SLN15241.html) is to use a browser you have signed in to Yahoo with for several days, and not a private window. Your usual password won't work here.
+
 For an outlook.com, hotmail.com or live.com address, first open Outlook.com's settings, Mail, Forwarding and IMAP, and turn on "Let devices and apps use IMAP". It is [off by default](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com). Many newer personal accounts can read mail in apps like this one but not send it: Microsoft has turned that off, and there is no setting for it. Some work and school accounts need their administrator's approval.
 
 <details>

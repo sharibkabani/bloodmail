@@ -45,7 +45,7 @@ pub fn known(email: str) -> Option<Plan> {
         "icloud.com" | "me.com" | "mac.com" => .Some(Plan { account: servers(email, "other", "imap.mail.me.com", 993, "smtp.mail.me.com", 587)
             hint: "iCloud wants an app-specific password. You make it under Sign-In and Security.", link: "https://account.apple.com/account/manage" })
         "yahoo.com" | "ymail.com" | "rocketmail.com" => .Some(Plan { account: servers(email, "other", "imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465)
-            hint: "Yahoo wants an app password. You make it under Security.", link: "https://login.yahoo.com/account/security" })
+            hint: "Yahoo wants an app password. You make it under Security. If your account is new, Yahoo may not let you yet: try again in a few days.", link: "https://login.yahoo.com/account/security" })
         "aol.com" => .Some(Plan { account: servers(email, "other", "imap.aol.com", 993, "smtp.aol.com", 465), hint: "AOL wants an app password. You make it under Security.", link: "https://login.aol.com/account/security" })
         "fastmail.com" | "fastmail.fm" => .Some(Plan { account: servers(email, "other", "imap.fastmail.com", 993, "smtp.fastmail.com", 465)
             hint: "Fastmail wants an app password. You make it under Privacy and Security.", link: "https://app.fastmail.com/settings/security" })

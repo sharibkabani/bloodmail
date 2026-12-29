@@ -3,6 +3,7 @@
 ## 0.2.3
 
 - Outlook, Hotmail and Microsoft 365 sign in through the browser, with nothing to set up first. Newer personal accounts can read but not send, because Microsoft has turned that off for them. Bloodmail now says so.
+- The Yahoo sign-in step says that new accounts may have to wait for an app password.
 - A mistyped recipient is pointed out instead of being left off without a word.
 - Mail scheduled for later no longer leaves early when you quit, and mail waiting out a long undo leaves then.
 - More attachments keep their names, and names with quotes, brackets or colons survive a reply.
