@@ -1,5 +1,9 @@
 # What is new
 
+## 0.2.2
+
+- Pointing at the inbox tabs opens the one you point at, every time. The others stay where they are.
+
 ## 0.2.1
 
 - The download is 7.2 MB instead of 12.6, and does everything it did.

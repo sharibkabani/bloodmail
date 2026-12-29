@@ -227,7 +227,7 @@ priv fn in_hand(s: bloodmail.app.State, c: bloodmail.app.Carry, p: bloodmail.app
     let f = font(13.0, ui.FACE_MEDIUM)
     let tab: Option<u64> = if p is .Kind(n) && s.layout.tabs.contains(n) { bloodmail.app.TABS[..].find_index({ t => t == n }) } else { .None }
     let (hx, hy, hw) = match tab {
-        .Some(i) => (k.x[1] + s.tab_edge(i) - 33.0, bloodmail.app.HEAD_H + 2.0, v.measure_text(x.label, f) + 45.0)
+        .Some(i) => (k.x[1] + s.tab_spread(.Some(i))[i] - 33.0, bloodmail.app.HEAD_H + 2.0, v.measure_text(x.label, f) + 45.0)
         .None => (k.x[0] + 10.0, bloodmail.app.SIDE_Y - s.side_top + (match s.spots().find({ y => y.place is .Some(q) && q == p }) { .Some(y) => y.y, .None => 0.0 }), s.side() - 21.0)
     }
     let w = v.spring("wide", hw, MOVE)
@@ -593,27 +593,26 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
 /// that what one gives up the other takes and nothing beside them wobbles.
 pub const MOVE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.3, bounce: 0.0 }, exit: motion.Spring { duration: 0.3, bounce: 0.0 } }
 
-/// The inbox by kind. The drawing moves; the buttons over it stay where `State.tab_edge` says.
+/// The inbox by kind. The buttons lie over the drawing, where `State.tab_rooms` says.
 priv fn tabs(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
     let still = v.style(ui.Style { snap_children: true, clip_children: true })
     v.stack("tabs", ui.Box { h: .Fixed(bloodmail.app.TABS_H), style: still }) { mut v =>
         let over = s.tab_over()
         let (open, lit, chosen): ([f32; 6], [f32; 6], [f32; 6]) = ([0.0; 6], [0.0; 6], [0.0; 6])
-        let (out, ahead): ([f32; 6], [f32; 36]) = ([0.0; 6], [0.0; 36])
+        let (out, x): ([f32; 6], [f32; 6]) = ([0.0; 6], [0.0; 6])
+        let hand: Option<u64> = if s.moving() { bloodmail.app.TABS[..].find_index({ t => s.lifted(.Kind(t)) }) } else { .None }
+        let at_x = s.tab_spread(if hand is .Some(_) { hand } else { over })
         for i in 0..6u64 {
             let at = over == .Some(i)
             let on = s.tab == bloodmail.app.TABS[i]
-            let held = s.moving() && s.lifted(.Kind(bloodmail.app.TABS[i]))
+            let held = hand == .Some(i)
             open[i] = v.spring("open$i", if at || held || s.tab_named(i) { 1.0 } else { 0.0 }, MOVE)
             lit[i] = v.spring("lit$i", if at || on { 1.0 } else { 0.0 }, MOVE)
             chosen[i] = v.spring("on$i", if on && s.tab_out(i) { 1.0 } else { 0.0 }, MOVE)
             out[i] = std.num.clamp(v.spring("out$i", if s.tab_out(i) { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0)
-            for j in i + 1..6u64 {
-                ahead[i * 6 + j] = std.num.clamp(v.spring("ahead$i$j", if s.tab_ahead(i, j) { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0)
-                ahead[j * 6 + i] = 1.0 - ahead[i * 6 + j]
-            }
+            // Asked for only while it shows, so that one coming back appears in its place.
+            if out[i] > 0.0 { x[i] = v.spring("x$i", at_x[i], MOVE) }
         }
-        let x = s.tab_spread(open, out, ahead).0
         let held = s.drag is .Some(d) && d.live
         if held && over is .Some(i) {
             v.row("aim", ui.Box { h: .Fill, align: .Center }) { mut v =>
@@ -658,13 +657,9 @@ priv fn tabs(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
             }
         }
         v.row("press", ui.Box { h: .Fill }) { mut v =>
-            v.spacer("x", .Fixed(bloodmail.app.TAB_X), .Fill)
-            let left = k.x[1] + bloodmail.app.TAB_X
-            for n in s.layout.tabs {
-                let i = bloodmail.app.TABS[..].find_index({ t => t == n }) ?? 0
-                tab_press(s, i, s.tab_room(i), left, mut v, k)
-                left += s.tab_room(i)
-            }
+            let (rooms, left) = (s.tab_rooms(), 0.0f32)
+            if rooms.len() > 0 { v.spacer("x", .Fixed(rooms[0].1), .Fill) }
+            for r in rooms { tab_press(s, r.0, r.2 - r.1, k.x[1] + at_x[r.0], mut v, k); left = k.x[1] + r.2 }
             // A tab that has left for the sidebar still has the pointer, so something of it stays.
             if s.carry is .Some(c) && c.held && c.tab && c.what is .Line(.Kind(n)) && !s.layout.tabs.contains(n) { tab_press(s, bloodmail.app.TABS[..].find_index({ t => t == n }) ?? 0, 0.0, left, mut v, k) }
         }

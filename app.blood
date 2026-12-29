@@ -377,10 +377,8 @@ pub struct State {
     /// The divider being dragged, and how far from it the pointer took hold.
     pub split: Option<(Split, f32)> = .None
     pub near: Option<Split> = .None
-    /// Where the pointer is along the tabs, and where it was when one was chosen: until it moves on, what
-    /// slides under it is not something it pointed at.
-    pub tab_x: Option<f32> = .None
-    pub tab_rest: Option<f32> = .None
+    /// The tab the pointer is on.
+    pub tab_on: Option<u64> = .None
     pub drag: Option<Drag> = .None
     pub layout: Layout
     pub carry: Option<Carry> = .None
@@ -461,8 +459,9 @@ pub const TABS: [i64; 6] = [-1, 0, 1, 2, 4, 3]
 /// How wide each tab's name is. Fixed, so a drop can be aimed without measuring text.
 const TAB_NAMES: [f32; 6] = [15.0, 45.0, 52.0, 67.0, 35.0, 49.0]
 pub const TAB_ICON: f32 = 18.0
-/// The space between tabs.
+/// The space between tabs that all show their names, and the most from one icon's middle to the next where they can't.
 const TAB_GAP: f32 = 28.0
+const TAB_STEP: f32 = 64.0
 pub const TAB_ICONS: [str; 6] = ["tray.2", "person", "briefcase", "tag", "bubble.left.and.bubble.right", "bell"]
 /// The first tab lines up with the names below it.
 pub const TAB_X: f32 = 22.0
@@ -501,10 +500,7 @@ pub fn State.typing(s: State) -> bool { s.compose is .Some(_) || !(s.sheet is .N
 pub fn State.side(s: State) -> f32 { std.num.clamp(s.side_w, SIDE_MIN, std.num.max(std.num.min(SIDE_MAX, s.w - LIST_MIN - READER_MIN), SIDE_MIN)) }
 pub fn State.list_w(s: State) -> f32 { if s.narrow() { s.w } else { std.num.clamp(s.mid_w, LIST_MIN, std.num.max(s.w - s.side() - READER_MIN, LIST_MIN)) } }
 
-/// Where tab `i` stands among those that are out; the ones that are not come after them all.
-priv fn State.tab_rank(s: State, i: u64) -> u64 { s.layout.tabs.find_index({ k => k == TABS[i] }) ?? 10 + i }
 pub fn State.tab_out(s: State, i: u64) -> bool { s.layout.tabs.contains(TABS[i]) }
-pub fn State.tab_ahead(s: State, i: u64, j: u64) -> bool { s.tab_rank(i) < s.tab_rank(j) }
 
 /// The narrowest list where every tab can show its name with room to breathe.
 pub fn State.names_w(s: State) -> f32 {
@@ -519,46 +515,69 @@ pub fn State.tab_named(s: State, i: u64) -> bool { TABS[i] == s.tab || s.list_w(
 /// How wide a tab is when it is `open` this far, from 0 for its icon to 1 for its name.
 pub fn tab_width(i: u64, open: f32) -> f32 { TAB_ICON + (TAB_NAMES[i] - TAB_ICON) * open }
 
-/// Where each tab starts, in points from the list's edge, and the even space between them. `out` says how
-/// much each is there, and `ahead[i * 6 + j]` how much `i` comes before `j`: in between, they are passing.
-pub fn State.tab_spread(s: State, open: [f32; 6], out: [f32; 6], ahead: [f32; 36]) -> ([f32; 6], f32) {
-    let (all, n) = (0.0f32, 0.0f32)
-    for i in 0..6u64 { all += tab_width(i, open[i]) * out[i]; n += out[i] }
-    let gap = std.num.clamp((s.list_w() - TAB_X - 16.0 - all) / std.num.max(n - 1.0, 1.0), 8.0, TAB_GAP)
-    let x: [f32; 6] = [TAB_X; 6]
-    for i in 0..6u64 { for j in 0..6u64 { if i != j { x[j] += ahead[i * 6 + j] * out[i] * (tab_width(i, open[i]) + gap) } } }
-    (x, gap)
-}
-
-/// The same while nothing is pointed at or moving.
-priv fn State.tab_still(s: State) -> ([f32; 6], f32) {
-    let (open, out, ahead): ([f32; 6], [f32; 6], [f32; 36]) = ([0.0; 6], [0.0; 6], [0.0; 36])
-    for i in 0..6u64 {
-        if s.tab_named(i) { open[i] = 1.0 }
-        if s.tab_out(i) { out[i] = 1.0 }
-        for j in 0..6u64 { if s.tab_ahead(i, j) { ahead[i * 6 + j] = 1.0 } }
+/// The room each tab has for its name, shown or not, in points from the list's edge. It is the same whatever is
+/// chosen or pointed at, so that no tab slides away from the pointer on its way there.
+priv fn State.tab_places(s: State) -> [(f32, f32); 6] {
+    let row = [k for t in s.layout.tabs if TABS[..].find_index({ k => k == t }) is .Some(k)]
+    let (all, between, end) = (s.list_w() >= s.names_w(), std.num.max(row.len().to_f32() - 1.0, 1.0), s.list_w() - 8.0)
+    let names = 0.0f32
+    for i in row { names += std.num.max(TAB_NAMES[i], TAB_ICON) }
+    let gap = if all { TAB_GAP } else { std.num.clamp((end - TAB_X - names) / between, 6.5, 12.0) }
+    // The icons stand evenly, as far apart as fits. Only two long names side by side need more.
+    let step = if all { 0.0f32 } else { TAB_STEP }
+    loop {
+        let (x, mid) = (TAB_X - gap, TAB_X + TAB_ICON / 2.0 - step)
+        let out: [(f32, f32); 6] = [(0.0, 0.0); 6]
+        for i in row {
+            let w = std.num.max(TAB_NAMES[i], TAB_ICON)
+            let from = if x < TAB_X { TAB_X } else { std.num.max(x + gap, mid + step - w / 2.0) }
+            mid = if x < TAB_X { TAB_X + TAB_ICON / 2.0 } else { from + w / 2.0 }
+            x = from + w
+            out[i] = (from, x)
+        }
+        if x <= end || step < 30.0 {
+            // One that has just left fades beyond the last.
+            for i in 0..6u64 { if !s.tab_out(i) { out[i] = (x + TAB_GAP, x + TAB_GAP + TAB_ICON) } }
+            return out
+        }
+        step -= 1.0
     }
-    s.tab_spread(open, out, ahead)
 }
 
-/// Where tab `i` starts while nothing is pointed at. Clicks and drops are aimed here, so that a tab
-/// opening under the pointer cannot push the next one out from under it.
-pub fn State.tab_edge(s: State, i: u64) -> f32 { s.tab_still().0[i] }
+/// Where each tab is drawn with `over` open: the first at the left of its room, the others in the middle.
+pub fn State.tab_spread(s: State, over: Option<u64>) -> [f32; 6] {
+    let room = s.tab_places()
+    let out: [f32; 6] = [0.0; 6]
+    for i in 0..6u64 { out[i] = if room[i].0 <= TAB_X { TAB_X } else { (room[i].0 + room[i].1 - tab_width(i, if s.tab_named(i) || over == .Some(i) { 1.0 } else { 0.0 })) / 2.0 } }
+    out
+}
 
-/// How wide the area is that answers for tab `i`: itself and the space after it.
-pub fn State.tab_room(s: State, i: u64) -> f32 { tab_width(i, if s.tab_named(i) { 1.0 } else { 0.0 }) + s.tab_still().1 }
+/// Where tab `i` starts while nothing is pointed at.
+pub fn State.tab_edge(s: State, i: u64) -> f32 { s.tab_spread(.None)[i] }
+
+/// The part of the row that answers for each tab, from left to right: its room, and halfway to the next.
+pub fn State.tab_rooms(s: State) -> Vec<(u64, f32, f32)> {
+    let room = s.tab_places()
+    let out: Vec<(u64, f32, f32)> = []
+    for t in s.layout.tabs {
+        let i = TABS[..].find_index({ k => k == t }) ?? continue
+        let start = room[i].0 - 10.0
+        if out.len() > 0 { let last = out.len() - 1; start = (out[last].2 - 10.0 + room[i].0) / 2.0; out[last].2 = start }
+        out.push((i, start, room[i].1 + 10.0))
+    }
+    out
+}
 
 priv fn State.tab_slot(s: State, x: f32) -> Option<u64> {
-    let (at, gap) = s.tab_still()
-    for i in 0..6u64 { if s.tab_out(i) && x >= at[i] && x < at[i] + tab_width(i, if s.tab_named(i) { 1.0 } else { 0.0 }) + gap { return .Some(i) } }
+    for r in s.tab_rooms() { if x >= r.1 && x < r.2 { return .Some(r.0) } }
     .None
 }
 
 /// The tab being pointed at, by the pointer or by mail held over it.
 pub fn State.tab_over(s: State) -> Option<u64> {
     if s.drag is .Some(d) && d.live { let kind = d.tab ?? return .None; return TABS[..].find_index({ t => t == kind }) }
-    if !s.tabbed() || s.moving() || s.tab_rest is .Some(_) { return .None }
-    s.tab_slot(s.tab_x ?? return .None)
+    let i = s.tab_on ?? return .None
+    if s.tabbed() && !s.moving() && s.tab_out(i) { .Some(i) } else { .None }
 }
 
 /// The divider being dragged, or else the one under the pointer.
@@ -1523,10 +1542,9 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .SideScroll(dy) => { s.side_glide = false; s.scroll_side(dy) }
         .Near(x) => s.near = x
         .OverTabs(x) => {
-            s.tab_x = x
+            s.tab_on = if x is .Some(at) { s.tab_slot(at) } else { .None }
             s.head = .None
             s.handle = false
-            if s.tab_rest is .Some(r) { if x is .Some(now) && std.f32.abs(now - r) < 12.0 {} else { s.tab_rest = .None } }
         }
         .Grab { split, x } => { s.side_glide = false; s.split = .Some((split, x - s.edge(split))) }
         .Widen(x) => if s.split is .Some(g) {
@@ -1827,7 +1845,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         }
         .PutPane { pane, at } => s.put_pane(pane, at)?
         .ResetLayout => { s.shut(); s.reset_layout()? }
-        .Tab(k) => if s.tabbed() && s.layout.tabs.contains(k) { s.tab = k; s.tab_rest = s.tab_x; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
+        .Tab(k) => if s.tabbed() && s.layout.tabs.contains(k) { s.tab = k; s.sel = 0; s.top = 0.0; s.open_thread = ""; s.picked = Set.new(); s.stale = true; s.moved = false }
         .Leave => s.leave_list()?
         .Mark => if s.current() is .Some(r) && r.draft == 0 { if s.picked.contains(r.index) { let _ = s.picked.remove(r.index) } else { let _ = s.picked.insert(r.index) } }
         .Stretch(d) => if s.current() is .Some(r) && r.draft == 0 {

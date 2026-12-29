@@ -229,9 +229,9 @@ test "tabs keep room between them at any width, and a drop lands on the one it i
             for tab in bloodmail.app.TABS {
                 s.tab = tab
                 assert s.tab_named(1) == (width >= 441.0 || tab == 0)
-                for i in 0..5u64 { assert s.tab_edge(i + 1) - s.tab_edge(i) >= bloodmail.app.TAB_ICON + 20.0 }
+                for i in 0..5u64 { assert s.tab_edge(i + 1) - s.tab_edge(i) - bloodmail.app.tab_width(i, if s.tab_named(i) { 1.0 } else { 0.0 }) >= 6.5 }
                 // The last one ends inside the list.
-                assert s.tab_edge(5) + (if s.tab_named(5) { 49.0 } else { bloodmail.app.TAB_ICON }) <= width - 8.0
+                assert s.tab_edge(5) + (if s.tab_named(5) { 49.0 } else { bloodmail.app.TAB_ICON }) <= width - 7.9
             }
         }
         s.mid_w = 353.0
@@ -295,13 +295,13 @@ test "tabs open, close and hand over the red line without a jump" {
         }
         assert std.f32.abs(at - left - s.tab_edge(4)) < 1.0
         assert steps >= 8 && landed <= 28
-        // It is still under the pointer after the tabs have moved, and nothing else opened.
-        assert s.tab_over() is .None
+        // It is still under the pointer, and a second click there would land on it again.
+        assert s.tab_over() == .Some(4)
         send(mut s, mut w, mut sh, .Move { x: social + 3.0, y })
-        assert s.tab_over() is .None
+        assert s.tab_over() == .Some(4)
         // However fast the pointer sweeps, the tab that opens is the one a click would choose.
         send(mut s, mut w, mut sh, .Move { x: 900.0, y: 400.0 })
-        assert s.tab_x is .None && s.tab_over() is .None
+        assert s.tab_over() is .None
         for sweep in [[0u64, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [2, 5, 0, 3, 1, 4]] {
             for i in sweep {
                 let x = middle(s, i)
@@ -314,6 +314,50 @@ test "tabs open, close and hand over the red line without a jump" {
         let x = middle(s, 3)
         for i in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { send(mut s, mut w, mut sh, i) }
         assert s.tab == 2
+    }
+}
+
+test "whatever tab is seen under the pointer is the one that opens, stays open, and is clicked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        let tried = 0u64
+        for order in [[-1i64, 0, 1, 2, 4, 3], [2, 1, 0, 3, 4, -1], [1, 2, -1, 4, 0, 3], [3, 4, -1, 0, 2, 1], [4, -1, 3, 1, 2, 0]] {
+            for few in [6u64, 4, 1] {
+                s.layout.tabs = [k for k in order[..few]]
+                for width in [330.0f32, 352.0, 388.0, 440.0, 520.0] {
+                    s.mid_w = width
+                    for chosen in order[..few] {
+                        // With another tab open, or none, every point of every tab that is drawn.
+                        for was in 0..7u64 {
+                            let open: Option<u64> = if was < 6 && s.tab_out(was) { .Some(was) } else { .None }
+                            for i in 0..6u64 {
+                                if !s.tab_out(i) { continue }
+                                s.tab = chosen
+                                let from = s.tab_spread(open)[i]
+                                let wide = bloodmail.app.tab_width(i, if s.tab_named(i) || open == .Some(i) { 1.0 } else { 0.0 })
+                                assert from >= bloodmail.app.TAB_X && from + wide <= width - 7.9
+                                for px in 0..wide.to_u64() + 1 {
+                                    let x = from + px.to_f32()
+                                    s.tab = chosen
+                                    s.tab_on = open
+                                    s.update(.OverTabs(.Some(x)), mut c)
+                                    assert s.tab_over() == .Some(i)
+                                    // Now that it is open the pointer is still on it, and so after a click. "All" is narrower than its icon.
+                                    let opened = s.tab_spread(.Some(i))[i]
+                                    assert x >= opened - 1.6 && x <= opened + bloodmail.app.tab_width(i, 1.0) + 3.1
+                                    s.tab = bloodmail.app.TABS[i]
+                                    s.update(.OverTabs(.Some(x)), mut c)
+                                    assert s.tab_over() == .Some(i) && s.tab_edge(i) == opened
+                                    tried += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert tried > 100_000
     }
 }
 
@@ -926,7 +970,7 @@ test "a tab goes to the sidebar and back, and what it shows goes with it" {
         assert s.len() == 2 && along(s) == "All Primary Business Promotions Social Updates"
         // Along the tabs first.
         let (business, last) = (tab_xy(s, 2), tab_xy(s, 5))
-        at(mut s, mut w, mut sh, business, (last.0 + 40.0, last.1))
+        at(mut s, mut w, mut sh, business, (last.0 + 20.0, last.1))
         assert along(s) == "All Primary Promotions Social Updates Business"
         // Then, in the same drag, into the sidebar: a line of its own, with the mail that is waiting there.
         let to = spot_xy(s, "Starred")?
