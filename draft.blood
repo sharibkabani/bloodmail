@@ -36,8 +36,9 @@ priv fn row(id: i64) -> Option<Row> needs { sql.Db } fails { sql.Error } { sql"S
 /// The files of a draft: attachments, and the pictures its text still shows.
 pub fn files(id: i64, html: str) -> Vec<bloodmail.compose.File> needs { sql.Db } fails { sql.Error } {
     let out: Vec<bloodmail.compose.File> = []
+    let used = bloodmail.page.image_ids(html)
     for p in sql"SELECT name, mime, data, cid FROM draft_files WHERE draft_id = $id ORDER BY id".query_as<Part>()? {
-        if p.cid.is_empty() || html.contains("cid:${p.cid}") { out.push(bloodmail.compose.File { name: p.name.clone(), mime: p.mime.clone(), data: p.data.clone(), cid: p.cid.clone() }) }
+        if p.cid.is_empty() || used.contains(p.cid) { out.push(bloodmail.compose.File { name: p.name.clone(), mime: p.mime.clone(), data: p.data.clone(), cid: p.cid.clone() }) }
     }
     out
 }

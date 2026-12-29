@@ -140,3 +140,14 @@ test "an untouched message leaves nothing behind when the app closes" {
         assert shelf()? == "Mine:5"
     }
 }
+
+test "only image sources keep inline pictures in outgoing mail" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let (_, id) = desk()?
+        for cid in ["photo", "photo2", "old"] {
+            let _ = sql"INSERT INTO draft_files(draft_id, name, mime, data, cid) VALUES($id, $cid, 'image/png', ${std.bytes.of_str("image")}, $cid)".exec()?
+        }
+        let parts = files(id, "<div>cid:old</div><img src='cid:photo2'>")?
+        assert parts.len() == 1 && parts[0].cid == "photo2"
+    }
+}

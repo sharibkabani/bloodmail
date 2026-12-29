@@ -488,6 +488,8 @@ pub struct Op {
     pub draft: i64 = 0
     pub sender: str = ""
     pub rcpt: Vec<str> = []
+    /// Only ordinary sends may leave before run_at on quit. Preserve older queued mail's deadlines.
+    pub undo_send: bool = false
     /// The message a send replies to.
     pub answers: i64 = 0
 }
@@ -514,7 +516,13 @@ pub fn retry(id: i64, run_at: i64) needs { sql.Db } fails { sql.Error } {
 
 /// Lets everything waiting out its undo window go now, because the app is closing. Mail scheduled
 /// for later keeps its time.
-pub fn hurry() needs { sql.Db, std.sys.Clock } fails { sql.Error } { let _ = sql"UPDATE ops SET run_at = 0 WHERE state = 'queued' AND attempts = 0 AND run_at <= ${now_ms() + UNDO_MS}".exec()? }
+pub fn hurry() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE ops SET run_at = 0 WHERE state = 'queued' AND attempts = 0 AND coalesce(length(raw), 0) = 0 AND run_at <= ${now_ms() + UNDO_MS}".exec()?
+    for q in sql"SELECT id, payload, run_at, attempts FROM ops WHERE state = 'queued' AND attempts = 0 AND length(raw) > 0".query_as<Queued>()? {
+        let op = std.json.decode<Op>(q.payload) ?? continue
+        if op.undo_send { let _ = sql"UPDATE ops SET run_at = 0 WHERE id = ${q.id} AND state = 'queued' AND attempts = 0".exec()? }
+    }
+}
 
 /// Messages about to leave, which closing should wait for.
 pub fn leaving() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } { sql"SELECT count(*) FROM ops WHERE length(raw) > 0 AND attempts = 0 AND run_at <= ${now_ms()}".scalar<i64>()? }

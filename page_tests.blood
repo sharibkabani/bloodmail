@@ -49,3 +49,11 @@ test "words inside a zero-size layout wrapper are kept" {
 test "plain text keeps list marks and empty lines" {
     assert plain("<div>Hi <b>you</b></div><div><br></div><ul><li>one</li><li>two</li></ul><ol><li>first</li></ol><blockquote>old<br>words</blockquote>") == "Hi you\n\n• one\n• two\n1. first\n> old\n> words\n"
 }
+
+test "picture references are exact and ignore comments and scripts" {
+    let ids = image_ids("<!-- <img src='cid:comment'> --><script>'<img src=cid:script>'</script><IMG SRC='CID:a&amp;b'><img src=cid:pic2>")
+    assert ids.len() == 2 && ids.contains("a&b") && ids.contains("pic2")
+    let shown = image_ids("<style>.x{background:url(cid:bg1)} .y{background:URL( 'CID:bg2' )}</style><td background='cid:bg3' style=\"background-image:url(&quot;cid:bg4&quot;)\">cid:text</td><a src='cid:no'>")
+    assert shown.len() == 4
+    for id in ["bg1", "bg2", "bg3", "bg4"] { assert shown.contains(id) }
+}
