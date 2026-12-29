@@ -23,6 +23,8 @@ if [ -z "${REHEARSE:-}" ]; then
   xcrun notarytool history --keychain-profile bloodmail >/dev/null 2>&1 || stop "No Apple sign-in saved. Run: xcrun notarytool store-credentials bloodmail"
 fi
 
+# `blood cache prune` also removes the packages the build needs.
+blood pkg fetch
 export SIGN_ID UNIVERSAL=1
 sh scripts/package-mac.sh
 rm -rf "$out" && mkdir -p "$out"

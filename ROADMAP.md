@@ -37,20 +37,18 @@ Still missing, most important first.
 ## Stage 5: ship it
 
 Done: one app for Apple silicon and Intel; updates with Sparkle, by themselves once a day or from the Bloodmail menu;
-one command that builds, notarizes and publishes; Gmail's app password explained step by step; a privacy page and release notes.
+one command that builds, notarizes and publishes; Gmail's app password explained step by step; a privacy page and release notes. Version 0.2.0 went out on 28 December 2026, approved by Apple.
 
 Still open:
 
-- **Apple's approval.** The release script asks for it, but needs the owner's sign-in saved once. Not tried yet.
 - **macOS 15 and 26.** Built for them, only run on 27. The Intel half has only run on Apple silicon, translated.
 - **Outlook sign-in** with a button, using one registration of ours instead of one per person.
 - **Bug reports without GitHub**: an email address for people who have no account there.
 - **VoiceOver**: pointing at Settings where it covers an open message finds the message. Moving with the keyboard works.
-- **A trial with 5 to 10 people** before the link goes public.
+- **A trial with 5 to 10 people** before the link goes on the website.
 
 ## Needed from the owner
 
-- Notarizing: an app-specific password from the Apple account, saved once on this Mac.
 - Outlook: a free app registration in Microsoft Entra.
 - The key that signs updates is in the keychain of the Mac that releases. Without a copy of it, nobody can update the app again.
 
