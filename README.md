@@ -1,0 +1,9 @@
+# Bloodmail downloads
+
+**3** downloads so far. Updated 2026-12-29.
+
+| Day | New downloads | Downloads in all | Updates fetched | Copies in use, about |
+|---|---:|---:|---:|---:|
+| 2026-12-29 | 3 | 3 | 0 | – |
+
+These are GitHub’s own counts, with every download in them, repeats and programs included. An open copy of Bloodmail asks for updates once a day, so the last column is about how many were in use. Nothing here says who anybody is.
