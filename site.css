@@ -1,0 +1,170 @@
+/* The page font squeezes the command sign until it can't be read. */
+@font-face { font-family: Keys; src: local("Lucida Grande"), local("Helvetica Neue"); unicode-range: U+2318 }
+:root { color-scheme: dark; --bg: #0a0a0a; --panel: #141211; --ink: #f1eeea; --muted: #9a9491; --faint: #858079; --line: #2a2725; --red: #d5323f; --lit: #ec5762 }
+* { box-sizing: border-box; min-width: 0 }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 14.5px/1.85 Keys, "Martian Mono", ui-monospace, Menlo, monospace; font-stretch: 88%; letter-spacing: -.02em; overflow-x: clip }
+.wrap { width: min(1180px, 100% - 96px); margin-inline: auto }
+a { color: var(--lit); text-decoration: none }
+a:hover { text-decoration: underline; text-underline-offset: 4px }
+:focus-visible { outline: 2px solid var(--lit); outline-offset: 4px }
+button { font: inherit; letter-spacing: inherit; font-stretch: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer }
+.skip { position: absolute; left: -999px }
+.defs { position: absolute }
+.skip:focus { left: 16px; top: 16px; background: var(--bg); z-index: 9 }
+
+/* A strip of red paint behind a few words. */
+.p { position: relative; display: inline-block; isolation: isolate; color: #140304; font-weight: 700; font-stretch: 78%; padding: 0 .5em; line-height: 1.5; white-space: nowrap }
+.p::before { content: ""; position: absolute; inset: 0; background: var(--red); z-index: -1; filter: url(#rough) }
+
+header { display: flex; justify-content: flex-end; gap: 28px; padding: 28px 0 }
+header a { color: var(--muted) }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: center; min-height: min(760px, calc(100vh - 90px)); padding-bottom: 40px }
+h1 { display: flex; align-items: center; gap: 14px; margin: 0 0 34px; color: var(--red); font: 400 clamp(62px, 9.2vw, 118px)/1 Anton, Impact, sans-serif; letter-spacing: 0; text-transform: uppercase; filter: url(#edge) }
+h1 svg { height: .8em; width: auto; flex: none }
+.hero p { margin: 0 0 26px }
+.lead { font-size: 16px; line-height: 2.05 }
+.note { color: var(--muted); max-width: 54ch; text-wrap: balance }
+.note b { color: var(--lit); font-weight: 400 }
+.go { display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: center; margin-top: 34px }
+.go a:first-child { background: var(--panel); color: var(--ink); padding: 13px 22px }
+.go a:first-child:hover { background: #1e1b19; text-decoration: none }
+.go i { color: var(--lit); font-style: normal }
+.go + .note { margin: 18px 0 0 }
+.letter { display: block; width: 100% }
+canvas { image-rendering: pixelated; display: block; max-width: 100%; margin-inline: auto }
+
+section { padding: 84px 0 76px }
+.top { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 24px; margin-bottom: 30px }
+h2 { margin: 0; font-size: 20px; line-height: 1.4; font-weight: 500; font-stretch: 75%; letter-spacing: .01em; text-transform: uppercase }
+.top p { margin: 0; color: var(--muted); max-width: 60ch }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px 26px; margin: 0 0 22px }
+.tabs button { position: relative; color: var(--muted); font-stretch: 78%; text-transform: uppercase; padding: 8px 0 9px; border-bottom: 1px solid var(--line); text-align: left }
+.tabs button:hover { color: var(--ink) }
+.tabs button[aria-pressed=true] { color: var(--ink); border-color: transparent }
+.tabs button[aria-pressed=true]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 4px; background: var(--red); filter: url(#rough) }
+.tabs small { display: block; font-size: 12px; color: var(--faint); font-stretch: 88%; text-transform: none; line-height: 1.5 }
+.tabs [aria-pressed=true] small { color: var(--muted) }
+.say { color: var(--muted); margin: 0 0 18px }
+.say b { color: var(--ink); font-weight: 400 }
+.say b::before { content: ""; display: inline-block; border: 4.5px solid transparent; border-left: 7px solid var(--lit); margin: 0 2px 0 8px }
+
+.scale { position: relative; background: #0d0c0c }
+.scale span { position: absolute; background: var(--bg); padding: 1px 8px; font-size: 13px; pointer-events: none; white-space: nowrap }
+.scale .them { right: 0; top: 0; color: var(--muted) }
+.scale .us { bottom: 0; color: var(--lit) }
+
+.row { display: grid; grid-template-columns: 290px minmax(0, 1fr) 92px 172px; gap: 24px; align-items: center; padding: 11px 0 }
+.row > :nth-child(3) { text-align: right; font-variant-numeric: tabular-nums }
+.row > :nth-child(4) { text-align: right; color: var(--muted) }
+.row.head { color: var(--muted); padding-bottom: 6px }
+.row.head > :nth-child(2) { display: flex; justify-content: space-between }
+.row.head em { font-style: normal; color: var(--lit) }
+.bar { height: 18px; background: repeating-linear-gradient(135deg, #3a3532 0 1px, transparent 1px 5px) }
+.bar i { display: block; height: 100%; min-width: 2px; width: calc(var(--v) * 100%); background-color: var(--red); background-image: radial-gradient(#4d0d13 28%, transparent 30%), radial-gradient(#4d0d13 28%, transparent 30%); background-size: 4px 4px; background-position: 0 0, 2px 2px }
+.fine { color: var(--faint); font-size: 12.5px; margin: 24px 0 0; max-width: 92ch }
+
+/* The app, as it looks. Blood sets --v on whatever moves. */
+.app { --a: #0b0b0c; --s: #070708; --l: #1f1f22; --e: #1d1d21; --t: #ececee; --m: #8c8c94; --f: #707078; --r: #e0404c; display: grid; grid-template-columns: 188px 340px minmax(0, 1fr); height: 540px; background: var(--a); color: var(--t); border: 1px solid #2a2a2e; border-radius: 12px; overflow: hidden; font: 13px/1.45 -apple-system, "SF Pro Text", Inter, system-ui, sans-serif; letter-spacing: 0; position: relative }
+.app svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; flex: none }
+.side { background: var(--s); border-right: 1px solid var(--l); padding: 46px 9px 0; position: relative }
+.side::before { content: ""; position: absolute; left: 16px; top: 16px; width: 11px; height: 11px; border-radius: 50%; background: #ff5f57; box-shadow: 18px 0 #febc2e, 36px 0 #28c840 }
+.side button { display: flex; align-items: center; gap: 9px; width: 100%; height: 29px; padding: 0 9px; border-radius: 6px; color: var(--m) }
+.side button:hover { background: #121214 }
+.side button[aria-pressed=true] { background: var(--e); color: var(--t) }
+.side button[aria-pressed=true] svg { color: var(--r) }
+.side span { margin-left: auto; color: var(--r); font-size: 11.5px }
+.list { border-right: 1px solid var(--l); overflow: hidden; display: flex; flex-direction: column }
+.list h3 { margin: 0; padding: 15px 18px 0; font-size: 14px; font-weight: 600 }
+.kinds { display: flex; gap: 13px; padding: 9px 18px 0; border-bottom: 1px solid var(--l); font-size: 11.5px; font-weight: 500 }
+.kinds button { color: var(--f); padding: 5px 0 8px; border-bottom: 2px solid transparent }
+.kinds button[aria-pressed=true] { color: var(--t); border-color: var(--r) }
+.rows { overflow: auto; flex: 1; scrollbar-width: none; position: relative }
+.rows button { display: block; width: 100%; text-align: left; padding: 9px 14px 10px 22px; position: absolute; top: 0; transform: translateY(calc(var(--v) * 1px)); border-left: 2px solid transparent; height: 56px; color: var(--m) }
+.rows button:hover { background: #121214 }
+.rows button[aria-pressed=true] { background: var(--e); border-color: #9b111e }
+.rows button > span { display: flex; gap: 6px; white-space: nowrap; overflow: hidden }
+.rows b, .rows em { overflow: hidden; text-overflow: ellipsis; font-style: normal; font-weight: inherit }
+.rows em { font-size: 12.5px }
+.rows q { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; color: var(--f); font-size: 12.5px; font-weight: 400; quotes: none }
+.rows time { margin-left: auto; color: var(--f); font-size: 11.5px; font-weight: 400 }
+.rows .star { color: var(--r); font-style: normal }
+.rows .new { color: var(--t) }
+.rows .new b { font-weight: 600 }
+.rows .new::before { content: ""; position: absolute; left: 8px; top: 15px; width: 6px; height: 6px; background: var(--r); border-radius: 0 50% 50% 50%; transform: rotate(45deg) }
+.none { color: var(--f); padding: 60px 20px; text-align: center }
+.read { padding: 15px 28px; overflow: auto; scrollbar-width: none }
+.read nav { display: flex; gap: 17px; color: var(--m); margin-bottom: 20px }
+.read nav button:hover { color: var(--t) }
+.read nav [aria-pressed=true] { color: var(--r) }
+.read h4 { margin: 0; padding-bottom: 13px; border-bottom: 1px solid var(--l); font-size: 19px; line-height: 1.35; font-weight: 600 }
+.read small { display: flex; gap: 8px; margin: 12px 0 14px; color: var(--f); font-size: 12px }
+.read small b { color: var(--t); font-weight: 600 }
+.read small time { margin-left: auto }
+.read p { margin: 0 0 10px; font-size: 14px; line-height: 1.55 }
+.read u { color: var(--r); text-underline-offset: 3px }
+.paper { background: #fff; color: #18181b; border-radius: 10px; padding: 22px 24px }
+.paper table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px }
+.paper td, .paper th { padding: 8px 4px; border-top: 1px solid #e3e3e6; text-align: right; font-weight: 400 }
+.paper :is(td, th):first-child { text-align: left; font-weight: 600 }
+.paper tr:first-child th { border: 0; color: #6b6b73 }
+.toast { position: absolute; left: 50%; bottom: 20px; translate: -50% 0; background: #141416; border: 1px solid var(--l); border-radius: 9px; padding: 8px 10px 8px 15px; display: flex; gap: 12px; box-shadow: 0 8px 26px #0006 }
+.toast button { color: var(--r); font-weight: 500 }
+.keys { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 20px; color: var(--muted) }
+.keys button { padding: 6px 0 }
+.keys button:hover { color: var(--ink) }
+kbd { display: inline-block; font: inherit; font-weight: 700; min-width: 28px; text-align: center; background: var(--panel); color: var(--ink); padding: 1px 8px; margin-right: 8px }
+.keys .hit kbd { background: var(--red); color: #140304 }
+
+pre { margin: 0; background: var(--panel); padding: 24px 26px; font: inherit; font-size: 13.5px; line-height: 2; overflow-x: auto }
+pre s { color: var(--faint) }
+pre span { color: var(--muted) }
+pre .p { color: #140304 }
+pre b { font-weight: 400 }
+
+.facts { border-top: 1px solid var(--line); margin: 0 }
+.facts div { display: grid; grid-template-columns: 300px minmax(0, 1fr) auto; gap: 24px; padding: 15px 0; border-bottom: 1px solid var(--line) }
+.facts dt { color: var(--ink) }
+.facts dd { margin: 0; color: var(--muted) }
+#middle div:first-child > dt { color: var(--lit) }
+#middle div:first-child > dd { color: var(--ink) }
+footer { border-top: 1px solid var(--line); padding: 34px 0 60px; color: var(--faint); font-size: 12.5px }
+footer p { margin: 0 0 12px; max-width: 100ch }
+footer a { color: var(--muted) }
+
+@media (max-width: 1000px) {
+  .app { grid-template-columns: 300px minmax(0, 1fr) }
+  .side { display: none }
+  .row { grid-template-columns: 216px minmax(0, 1fr) 72px 142px; gap: 18px }
+  .top, .facts div { grid-template-columns: 220px minmax(0, 1fr) }
+  .facts div { gap: 4px 24px }
+  .facts a { grid-column: 2 }
+}
+@media (max-width: 860px) {
+  .hero { grid-template-columns: minmax(0, 1fr); gap: 16px; min-height: 0; padding-bottom: 20px }
+  h1 { font-size: min(118px, (100vw - 56px) / 4.95) }
+  .row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px }
+  .row > :nth-child(2) { grid-column: 1 / -1; order: 3 }
+  .row > :nth-child(4) { grid-column: 1 / -1; order: 4; text-align: left; font-size: 12.5px }
+  .row.head > :not(:nth-child(2)) { display: none }
+  header a, .go a, .facts a { display: inline-flex; align-items: center; gap: .6em; min-height: 44px }
+  header { padding: 12px 0 }
+}
+@media (max-width: 720px) {
+  .wrap { width: calc(100% - 40px) }
+  h1 { gap: 8px; margin-bottom: 24px }
+  .lead { font-size: 14px }
+  section { padding: 56px 0 48px }
+  .top, .facts div { grid-template-columns: minmax(0, 1fr); gap: 8px }
+  .facts a { grid-column: 1 }
+  .app { grid-template-columns: minmax(0, 1fr); height: auto }
+  .list { border-right: 0; border-bottom: 1px solid var(--l); height: 330px }
+  .read { height: 380px; padding: 4px 18px }
+  .read nav { gap: 0; margin: 0 0 6px -14px }
+  .read nav button { width: 44px; height: 44px; display: grid; place-items: center }
+  .kinds { gap: 10px; font-size: 11px; padding-inline: 14px }
+  .tabs { gap: 6px 20px }
+  .tabs button, .keys button, .kinds button, .toast button { min-height: 44px }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important } }

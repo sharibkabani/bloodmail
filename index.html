@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bloodmail</title>
+<meta name="claude:search" content="Website for Bloodmail, a mail app for the Mac in a 7.2 MB download, written in the Blood language. A drop falls on a letter and a stamp comes down to seal it. Shows its size drawn to scale against Outlook, Spark, Mimestream and others, its benchmarks at 5,000 to 60,000 messages, and a working inbox to drive from the keyboard. Near-black, monospace, dithered art. Also: product landing page, email client comparison.">
+<meta name="description" content="A mail app for the Mac in a 7.2 MB download. Searches 20,000 messages in 2.1 ms. Every account in one inbox, and no server in the middle.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&amp;family=Martian+Mono:wdth,wght@75..100,400..700&amp;display=swap">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <filter id="rough" x="-5%" y="-20%" width="110%" height="140%"><feTurbulence type="fractalNoise" baseFrequency=".035 .3" numOctaves="2" seed="4"/><feDisplacementMap in="SourceGraphic" scale="6" xChannelSelector="R" yChannelSelector="G"/></filter>
+  <filter id="edge" x="-2%" y="-4%" width="104%" height="108%"><feTurbulence type="fractalNoise" baseFrequency=".06" numOctaves="3" seed="9"/><feDisplacementMap in="SourceGraphic" scale="4" xChannelSelector="R" yChannelSelector="G"/></filter>
+  <symbol id="tray" viewBox="0 0 16 16"><path d="M2 9l2-5h8l2 5v4H2zM2 9h4l1 2h2l1-2h4"/></symbol>
+  <symbol id="star" viewBox="0 0 16 16"><path d="M8 2l1.8 3.9 4.2.5-3.1 2.9.8 4.2L8 11.4l-3.7 2.1.8-4.2L2 6.4l4.2-.5z"/></symbol>
+  <symbol id="box" viewBox="0 0 16 16"><path d="M2 3h12v3H2zM3 6v7h10V6M6.5 9h3"/></symbol>
+  <symbol id="bin" viewBox="0 0 16 16"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M7 7v4M9 7v4"/></symbol>
+</svg>
+<div class="wrap">
+<header><a href="#size">size</a><a href="#speed">speed</a><a href="#next">next</a></header>
+<main id="main">
+<div class="hero">
+  <div>
+    <h1><svg viewBox="0 0 40 52" aria-hidden="true"><path d="M20 1C22 12 39 22 39 34a19 17 0 0 1-38 0C1 22 18 12 20 1Z" fill="currentColor"/></svg>Bloodmail</h1>
+    <p class="lead">a mac mail app in a <span class="p">7.2 MB</span> download.<br>
+    searches 20,000 messages in <span class="p">2.1 ms</span>.<br>
+    every account in one inbox, <span class="p">NO SERVER</span> in the middle.</p>
+    <p class="note"><b>sealed in blood.</b> never opened by us. go on, break the seal.</p>
+    <div class="go"><a href="https://github.com/sharibkabani/bloodmail/releases/latest/download/Bloodmail.dmg"><i>▸</i> download for mac</a><a href="#inbox">open the inbox ↓</a><a href="#size">compare the size ↓</a></div>
+    <p class="note">in beta. macOS 15 or later, on apple silicon and intel.</p>
+  </div>
+  <button class="letter" id="send" aria-label="Send the letter"><canvas id="letter" width="288" height="260"></canvas></button>
+</div>
+<section id="size">
+  <div class="top"><h2>Really small</h2><p>every size here is the download. the whole grey field is the other app, and the red is bloodmail, drawn to the same scale.</p></div>
+  <div id="sizes"><div class='tabs'><button data-do='0 0' aria-pressed='true'>outlook<small>1,261 MB</small></button><button data-do='0 1' aria-pressed='false'>mailbird<small>421 MB</small></button><button data-do='0 2' aria-pressed='false'>spark<small>289 MB</small></button><button data-do='0 3' aria-pressed='false'>thunderbird<small>168 MB</small></button><button data-do='0 4' aria-pressed='false'>superhuman<small>137 MB</small></button><button data-do='0 5' aria-pressed='false'>canary<small>81.9 MB</small></button><button data-do='0 6' aria-pressed='false'>airmail<small>45 MB</small></button><button data-do='0 7' aria-pressed='false'>mimestream<small>13 MB</small></button><button data-do='0 8' aria-pressed='false'>apple mail<small>9.3 MB</small></button></div><p class='say'>outlook is the size of <span class='p'>176</span> bloodmails.</p></div>
+<div class="scale"><canvas id="field" height="104" role="img" aria-label="Bloodmail drawn to scale inside the other app"></canvas><span class="them" id="them">outlook, 1,261 MB</span><span class="us" id="us">bloodmail, 7.2 MB</span></div>
+</section>
+<section id="speed">
+  <div class="top"><h2>Search in one frame</h2><p>a screen redraws every 16.7 ms, so work that finishes sooner looks instant. searching for a word or two stays under that even with 60,000 messages.</p></div>
+  <div id="speeds"><div class='tabs'><button data-do='1 0' aria-pressed='false'>5,000 messages</button><button data-do='1 1' aria-pressed='true'>20,000 messages</button><button data-do='1 2' aria-pressed='false'>60,000 messages</button></div><div class='row head'><span>one action</span><span><em>bloodmail</em><span>one frame, 16.7 ms</span></span><span>time</span><span></span></div><div class='row'><span>search for a word</span><div class='bar'><i data-v='1' style='--v: 0.1257485'></i></div><span>2.1 ms</span><span>7 fit in a frame</span></div><div class='row'><span>search for two words</span><div class='bar'><i data-v='2' style='--v: 0.20958084'></i></div><span>3.5 ms</span><span>4 fit in a frame</span></div><div class='row'><span>update results as you type</span><div class='bar'><i data-v='3' style='--v: 0.15568863'></i></div><span>2.6 ms</span><span>6 fit in a frame</span></div><div class='row'><span>archive a conversation</span><div class='bar'><i data-v='4' style='--v: 0.36526945'></i></div><span>6.1 ms</span><span>2 fit in a frame</span></div><div class='row'><span>load the mailbox at launch</span><div class='bar'><i data-v='5' style='--v: 1'></i></div><span>25.6 ms</span><span>1.5 frames</span></div></div>
+<p class="fine">medians of seven runs on an M4 mac with macOS 27.2.1, over generated mail. these time the finding, sorting and laying out. drawing to the screen comes on top.</p>
+</section>
+<section id="inbox">
+  <div class="top"><h2>Hands on keys</h2><p>one key each, done at once. archive, bin and even send can be undone. primary holds people. promotions, social and receipts wait in their own tabs.</p></div>
+  <p class="say">an inbox with invented mail.<b>press a key, or click.</b></p>
+<div class="app" id="app" tabindex="-1" role="group" aria-label="Bloodmail demo"><div class='side'><button data-do='3 0' aria-pressed='true'><svg aria-hidden="true"><use href="#tray"/></svg>Inbox<span>3</span></button><button data-do='3 1' aria-pressed='false'><svg aria-hidden="true"><use href="#star"/></svg>Starred</button><button data-do='3 2' aria-pressed='false'><svg aria-hidden="true"><use href="#box"/></svg>Archive</button><button data-do='3 3' aria-pressed='false'><svg aria-hidden="true"><use href="#bin"/></svg>Bin</button></div><div class='list'><h3>Inbox</h3><div class='kinds'><button data-do='4 0' aria-pressed='true'>Primary</button><button data-do='4 1' aria-pressed='false'>Business</button><button data-do='4 2' aria-pressed='false'>Promotions</button><button data-do='4 3' aria-pressed='false'>Social</button><button data-do='4 4' aria-pressed='false'>Updates</button></div><div class='rows'><button data-do='5 0' data-v='6' style='--v: 0' class='new' aria-pressed='true'><span><b>Mara Lindqvist</b><time>18:38</time></span><span><em>Cover options for the spring issue</em><q>Three directions are attached. I lean towards the second: the type sits better and it survives being small.</q></span></button><button data-do='5 1' data-v='7' style='--v: 56' class='new' aria-pressed='false'><span><b>Tobias Renn</b><time>18:10</time></span><span><em>Re: Lease renewal</em><q>The landlord accepted both changes. I’ll send the signed copy tonight.</q></span></button><button data-do='5 2' data-v='8' style='--v: 112' class='read' aria-pressed='false'><span><b>Ines Cabral</b><i class='star'>★</i><time>17:15</time></span><span><em>Dinner on Saturday?</em><q>We found a table for six at eight. Are you both in?</q></span></button><button data-do='5 3' data-v='9' style='--v: 168' class='read' aria-pressed='false'><span><b>Priya Raman</b><time>12:52</time></span><span><em>Notes from this morning</em><q>Short version: ship the smaller one first, and talk again on Friday.</q></span></button><button data-do='5 4' data-v='10' style='--v: 224' class='new' aria-pressed='false'><span><b>Studio Kiln</b><time>11:20</time></span><span><em>March, by the numbers</em><q>Field notes 412, sketchbooks 287, loose sheets 1,094.</q></span></button><button data-do='5 5' data-v='11' style='--v: 280' class='read' aria-pressed='false'><span><b>Oskar Lund</b><time>Sat</time></span><span><em>Photos from the hike</em><q>The one at the ridge came out better than I hoped.</q></span></button><button data-do='5 6' data-v='12' style='--v: 336' class='read' aria-pressed='false'><span><b>Jonah Whitfield</b><time>Fri</time></span><span><em>Re: Standing desk</em><q>Yours if you can collect it. It is heavier than it looks.</q></span></button></div></div><div class='read'><nav><button data-do='6 2' aria-label='Archive'><svg aria-hidden="true"><use href="#box"/></svg></button><button data-do='6 3' aria-label='Move to bin'><svg aria-hidden="true"><use href="#bin"/></svg></button><button data-do='6 4' aria-label='Star' aria-pressed='false'><svg aria-hidden="true"><use href="#star"/></svg></button></nav><h4>Cover options for the spring issue</h4><small><b>Mara Lindqvist</b> to you<time>18:38</time></small><p>Hi,</p><p>Three directions are attached. I lean towards the second: the type sits better and it survives being small.</p><p>The printer needs a decision by Thursday. Proofs are at <u>northlight.example/proofs</u>.</p><p>Mara</p></div></div>
+<div class="keys" id="keys"><button data-do='6 0'><kbd>J</kbd>next</button><button data-do='6 1'><kbd>K</kbd>previous</button><button data-do='6 2'><kbd>E</kbd>archive</button><button data-do='6 3'><kbd>#</kbd>bin</button><button data-do='6 4'><kbd>S</kbd>star</button><button data-do='6 5'><kbd>U</kbd>unread</button><button data-do='6 6'><kbd>Z</kbd>undo</button></div>
+</section>
+<section id="home">
+  <div class="top"><h2>At home on a mac</h2><p>the everyday things you expect a mac app to do.</p></div>
+  <dl class='facts'><div><dt>a real writing desk</dt><dd>formatting, signatures, bcc, spell check, and files you drag straight in.</dd></div><div><dt>sharp search</dt><dd>from:, has:attachment and is:unread, reaching all your mail.</dd></div><div><dt>the red button</dt><dd>hides the window. mail and notifications keep coming, and the dock icon brings it back.</dd></div><div><dt>attachments</dt><dd>click one to look at it, without opening another app.</dd></div><div><dt>⌘F ⌘P ⌘+</dt><dd>find in a message, print it, or make its text bigger.</dd></div><div><dt>a right-click</dt><dd>marks a whole mailbox read, or empties the bin.</dd></div></dl>
+</section>
+<section id="trackers">
+  <div class="top"><h2>Trackers come out</h2><p>senders hide one-pixel pictures to learn when you opened a message. bloodmail always removes them, and scripts never run. ordinary pictures do load, unless you tell it to ask first.</p></div>
+  <div id="tracks"><div class='tabs'><button data-do='2 0' aria-pressed='false'>as sent</button><button data-do='2 1' aria-pressed='true'>as shown</button></div><pre><span>&lt;h1&gt;Three mills, two presses&lt;/h1&gt;</span>
+<span>&lt;p&gt;This month: a visit to the last mill…&lt;/p&gt;</span>
+<span>&lt;img src=&quot;cid:mill-photo&quot; alt=&quot;The mill&quot;&gt;</span>
+<span class='p'>TRACKER REMOVED</span> <s>&lt;img src=&quot;https://t.example/open?you=8f2c&quot; width=&quot;1&quot; height=&quot;1&quot;&gt;</s>
+<span class='p'>SCRIPT REMOVED</span> <s>&lt;script src=&quot;https://t.example/scroll.js&quot;&gt;&lt;/script&gt;</s>
+<span>&lt;a href=&quot;https://paperandink.example&quot;&gt;Read on&lt;/a&gt;</span>
+</pre></div>
+</section>
+<section id="middle">
+  <div class="top"><h2>No middleman</h2><p>there is no bloodmail server and no account to make. your mac talks straight to your mail provider. macOS encrypts the connection, as it does for safari, and keeps your passwords in its keychain.</p></div>
+  <dl class='facts'><div><dt>bloodmail</dt><dd>gmail, outlook and other IMAP accounts, though microsoft won’t let some newer personal outlook accounts send from apps like this. your mail is kept on your mac and at your provider, nowhere else.</dd></div><div><dt>spark</dt><dd>keeps recent email on its own servers for four hours.</dd><a href='https://sparkmailapp.com/legal/privacy-app'>its privacy policy ↗</a></div><div><dt>mimestream</dt><dd>google accounts, for $49.99 a year.</dd><a href='https://mimestream.com/pricing'>its pricing ↗</a></div><div><dt>superhuman</dt><dd>from $25 a month, billed yearly.</dd><a href='https://superhuman.com/plans/mail'>its pricing ↗</a></div></dl>
+</section>
+<section id="next">
+  <div class="top"><h2>Coming next</h2><p>bloodmail is in beta and moves fast, so expect rough edges. this is what lands next, in this order.</p></div>
+  <dl class='facts'><div><dt>a locked door</dt><dd>shut a sender out for good.</dd></div><div><dt>your calendar</dt><dd>say yes or no to an invite without leaving the message.</dd></div><div><dt>a nudge</dt><dd>a reminder when somebody hasn’t written back.</dd></div></dl>
+</section>
+</main>
+<footer>
+  <p>bloodmail is written in <a href="https://blood-lang.org/">Blood ↗</a>, and so is this page: a 170 KB module draws the letter, the size field, the bars and the inbox.</p>
+  <p>download sizes, read on 27 december 2026: <a href="https://apps.apple.com/us/app/microsoft-outlook/id985367838">outlook</a>, <a href="https://apps.apple.com/us/app/mailbird-the-email-app/id6749447444">mailbird</a>, <a href="https://apps.apple.com/us/app/spark-mail-ai-email-inbox/id6445813049">spark</a>, <a href="https://apps.apple.com/us/app/canary-mail-app/id1236045954">canary</a> and <a href="https://apps.apple.com/us/app/airmail-lightning-fast-email/id918858936">airmail</a> as the mac app store lists them, <a href="https://www.thunderbird.net/">thunderbird</a>, <a href="https://mimestream.com/download">mimestream</a> and <a href="https://superhuman.com/products/mail">superhuman</a> as their makers serve them, bloodmail as the disk image you download, for apple silicon and intel, and apple mail packed in the same kind of disk image. installed, bloodmail takes 18 MB. apple mail and bloodmail also lean on parts of macOS that aren’t counted. product names belong to their owners.</p>
+</footer>
+</div>
+<script type="module" src="glue.js"></script>
+</body>
+</html>
