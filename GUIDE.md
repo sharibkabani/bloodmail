@@ -87,4 +87,5 @@ Deleting a label in Gmail leaves its mail in Archive. On other servers, deleting
 - The copy in Sent does not say who was in Bcc.
 - The newest 1,000 messages of each account are kept whole on this Mac. Older ones load as you scroll and their text arrives when they are on screen.
 - Mail in old non-Western character sets can show wrong characters.
+- Many newer personal Outlook accounts can't send from here: Microsoft has turned that off for them, in every app that uses SMTP. Reading works.
 - Proton Mail Bridge isn't supported: Bloodmail refuses its self-made certificate.

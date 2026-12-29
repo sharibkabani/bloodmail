@@ -56,11 +56,15 @@ Every connection is encrypted by macOS itself, the same way Safari's are, and a 
 <details>
 <summary><b>Client ID for Microsoft</b></summary>
 
-1. In the [Entra admin center](https://entra.microsoft.com), open App registrations and choose New registration.
-2. Allow accounts in any organizational directory and personal Microsoft accounts.
-3. Under Redirect URI choose "Public client/native" and enter `http://localhost`.
-4. Under Authentication, allow public client flows.
-5. Copy the Application (client) ID into Bloodmail. There is no secret.
+1. You need a Microsoft directory of your own. A personal Outlook account has none, and the admin center turns it away: "does not exist in tenant 'Microsoft Services'". A [free Azure account](https://azure.microsoft.com/free) comes with one. [Azure for Students](https://azure.microsoft.com/free/students) does too, and asks for no card.
+2. In the [Entra admin center](https://entra.microsoft.com), open App registrations and choose New registration.
+3. Allow accounts in any organizational directory and personal Microsoft accounts.
+4. Under Redirect URI choose "Public client/native" and enter `http://localhost`.
+5. Under Authentication, allow public client flows.
+6. Copy the Application (client) ID into Bloodmail. There is no secret.
+7. For an outlook.com, hotmail.com or live.com address, open Outlook.com's settings, Mail, Forwarding and IMAP, and turn on "Let devices and apps use IMAP". It is [off by default](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com).
+
+Many newer personal Outlook accounts can read mail in apps like this one but not send it. Microsoft refuses with "SmtpClientAuthentication is disabled for the Mailbox", and there is no setting for it.
 
 </details>
 
