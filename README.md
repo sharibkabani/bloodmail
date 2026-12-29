@@ -11,7 +11,7 @@ A fast, quiet mail app for the Mac, written in [Blood](https://github.com/anomal
 [![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-black?logo=apple)](#install)
 [![License: MIT](https://img.shields.io/github/license/sharibkabani/bloodmail?color=black)](LICENSE)
 
-**[Download for Mac](https://github.com/sharibkabani/bloodmail/releases/latest/download/Bloodmail.dmg)** · [Guide](GUIDE.md) · [What is new](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Privacy](PRIVACY.md)
+**[Download for Mac](https://github.com/sharibkabani/bloodmail/releases/latest/download/Bloodmail.dmg)** · [Website](https://sharibkabani.github.io/bloodmail/) · [Guide](GUIDE.md) · [What is new](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Privacy](PRIVACY.md)
 
 </div>
 
