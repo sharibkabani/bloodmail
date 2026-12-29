@@ -34,7 +34,7 @@ pub fn page(s: bloodmail.app.State) -> str needs { sql.Db } fails { sql.Error } 
         let names: Vec<str> = []
         for p in it.to { names.push(if p.name.is_empty() { p.addr.clone() } else { p.name.clone() }) }
         let e = Entry {
-            id: m.id, from: m.from_name.clone(), addr: m.from_addr.clone(), route: if names.len() == 0 { m.from_addr.clone() } else { "${m.from_addr}  to ${std.text.join(names, ", ")}" }
+            id: m.id, from: bloodmail.app.sender(m), addr: m.from_addr.clone(), route: if names.len() == 0 { m.from_addr.clone() } else { "${m.from_addr}  to ${std.text.join(names, ", ")}" }
             when: bloodmail.app.clock_label(m.date, s.now, s.zone), preview: m.preview.clone(), unread: !m.seen, open: it.open, state: m.state
             html: "", text: "", pictures: it.pictures, files: [], inlines: []
         }

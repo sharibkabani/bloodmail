@@ -259,6 +259,8 @@ pub enum Msg {
     /// A right click on a conversation or a sidebar line.
     RowMenu { row: u64, x: f32, y: f32 }, SpotMenu { spot: u64, x: f32, y: f32 }, Pop(u64), Unpop
     MakeLabel { account: i64, name: str }, NameLabel { folder: i64, name: str }, DropLabel(i64)
+    /// Lists the folders inside this one, or folds them away.
+    Fold(i64)
     /// Finish an address with this domain.
     At(str)
     AddAccount
@@ -275,6 +277,11 @@ pub struct State {
     /// The sealed letter, once the window holds it.
     pub letter: ui.ImageId = ui.ImageId.none()
     pub folders: Vec<bloodmail.store.Folder> = []
+    /// The folder each nested one is in, and the other way round. See `State.nest`.
+    pub within: Map<i64, i64> = Map.new()
+    pub inside: Map<i64, Vec<i64>> = Map.new()
+    /// The folders whose own folders are listed. The rest are folded away.
+    pub unfolded: Set<i64> = Set.new()
     pub mail: bloodmail.mailbox.Mailbox
     pub health: Vec<Health> = []
     pub place: Place = .Role("inbox")
@@ -437,6 +444,9 @@ pub struct Spot {
     pub h: f32
     pub unread: u64 = 0
     pub account: i64 = 0
+    /// How many folders it is inside, and, with folders of its own, whether they are listed.
+    pub depth: u64 = 0
+    pub open: Option<bool> = .None
     /// The line that adds an account.
     pub add: bool = false
 }
@@ -602,19 +612,34 @@ pub fn State.spots(s: State) -> Vec<Spot> {
     let y: f32 = 0.0
     for p in s.layout.side {
         let x = s.line(p) ?? continue
-        // Away from its account, an inbox goes by the address.
-        if p is .Folder(id) && s.role_of(id) == "inbox" { x.label = s.address(x.account) }
+        if p is .Folder(id) {
+            // Away from its account, an inbox goes by the address.
+            if s.role_of(id) == "inbox" { x.label = s.address(x.account) }
+            s.branch(id, x, 0, mut out, mut y)
+            continue
+        }
         out.push(Spot { y, ..x.clone() })
         y += SPOT_H
     }
     for a in s.accounts {
         out.push(Spot { label: a.email.clone(), y, h: 38.0, account: a.id })
         y += 38.0
-        for id in s.labels(a.id) { if s.line(.Folder(id)) is .Some(x) { out.push(Spot { y, ..x.clone() }); y += SPOT_H } }
+        for id in s.labels(a.id) { if s.line(.Folder(id)) is .Some(x) { s.branch(id, x, 0, mut out, mut y) } }
     }
     if s.accounts.len() > 0 { out.push(Spot { label: "Add account", icon: "plus", y: y + 10.0, h: 28.0, add: true }) }
     out
 }
+
+/// A folder's line and, unless they are folded away, those of the folders in it. Folded, it counts their unread too.
+priv fn State.branch(s: State, id: i64, x: Spot, depth: u64, mut out: Vec<Spot>, mut y: f32) {
+    let kin = s.kin(x.account, id)
+    let open = s.unfolded.contains(id)
+    out.push(Spot { y, depth, open: if kin.len() == 0 { .None } else { .Some(open) }, unread: x.unread + (if open { 0 } else { s.unread_in(x.account, kin) }), ..x.clone() })
+    y += SPOT_H
+    if open { for k in kin { if s.line(.Folder(k)) is .Some(n) { s.branch(k, n, depth + 1, mut out, mut y) } } }
+}
+
+priv fn State.unread_in(s: State, account: i64, ids: Vec<i64>) -> u64 { let n = 0u64; for id in ids { n += (s.unread.lookup(id) ?? 0) + s.unread_in(account, s.kin(account, id)) }; n }
 
 /// The sidebar line under a window point, if something can be dropped there.
 priv fn State.spot_at(s: State, x: f32, y: f32) -> Option<u64> {
@@ -641,7 +666,8 @@ pub fn State.load(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } 
     s.clock()
     bloodmail.draft.tidy()?
     s.accounts = bloodmail.store.accounts()?
-    s.folders = bloodmail.store.folders()?
+    s.read_folders()?
+    for id in bloodmail.store.setting("unfolded")?.split(" ") { let n: Option<i64> = try std.text.parse_i64(id); if n is .Some(id) { let _ = s.unfolded.insert(id) } }
     s.fill_mail()?
     s.look = match bloodmail.store.setting("theme")? { "auto" => .Auto, "light" => .Light, _ => .Dark }
     s.dark = s.look != .Light
@@ -830,7 +856,7 @@ pub fn State.row(s: State, i: u64) -> Option<Row> {
         let me = s.is_me(p.from_addr)
         let to = if sent { bloodmail.store.read_people(p.to_json) } else { [] }
         let (short, full) = if sent { if to.len() > 0 { (first_name(to[0].name, to[0].addr), if to[0].name.is_empty() { to[0].addr.clone() } else { to[0].name.clone() }) } else { ("No recipient", "No recipient") } }
-            else if me { ("Me", "Me") } else { (first_name(p.from_name, p.from_addr), if p.from_name.is_empty() { p.from_addr.clone() } else { p.from_name.clone() }) }
+            else if me { ("Me", "Me") } else { (if p.from_name.is_empty() && p.from_addr.is_empty() { sender(p) } else { first_name(p.from_name, p.from_addr) }, sender(p)) }
         seen.push((p.date, p.mid.clone(), short, full))
     }
     seen.sort_by { a, b => a.0.cmp(b.0) }
@@ -943,7 +969,7 @@ priv fn State.fill(mut s: State, i: u64) needs { sql.Db } fails { sql.Error } {
 pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     match move e {
         .Rows(ids) => s.reload(ids)?
-        .Folders => { s.folders = bloodmail.store.folders()?; s.prune()?; s.mend_place(); s.digging = Set.new(); s.stale = true }
+        .Folders => { s.read_folders()?; s.prune()?; s.mend_place(); s.digging = Set.new(); s.stale = true }
         .Status { account, state, text } => {
             // A connection that dropped took its questions with it.
             if state == .Offline { s.digging = Set.new(); s.awaited = Set.new() }
@@ -1002,13 +1028,14 @@ priv fn State.announce(s: State, title: str, m: bloodmail.store.Message) -> Effe
     if m.preview.is_empty() { .Notify { title: title.clone(), subtitle: "", body: "$to$subject", thread } } else { .Notify { title: title.clone(), subtitle: subject, body: "$to${m.preview}", thread } }
 }
 
-priv fn sender(m: bloodmail.store.Message) -> str { if m.from_name.is_empty() { m.from_addr.clone() } else { m.from_name.clone() } }
+/// Who a message is from, by name or else by address. A notice from a machine may have neither.
+pub fn sender(m: bloodmail.store.Message) -> str { if !m.from_name.is_empty() { m.from_name.clone() } else if !m.from_addr.is_empty() { m.from_addr.clone() } else { "No sender" } }
 
 /// Call after accounts change outside `update`.
 pub fn State.accounts_changed(mut s: State) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let was = s.current() ?? Row {}
     s.accounts = bloodmail.store.accounts()?
-    s.folders = bloodmail.store.folders()?
+    s.read_folders()?
     s.prune()?
     s.load_marks()?
     s.mend_place()
@@ -1500,7 +1527,8 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             }
         }
         .Window(i) => { s.w = i.w; s.h = i.h; if i.focused && !s.focused { for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Glance }) } }; s.focused = i.focused; s.top = std.num.clamp(s.top, 0.0, s.max_top()) }
-        .Go(p) => { s.sheet = .None; if p is .Kind(k) && s.layout.tabs.contains(k) { s.go(.Role("inbox")); s.tab = k } else { s.go(p) } }
+        .Go(p) => { s.sheet = .None; if p is .Kind(k) && s.layout.tabs.contains(k) { s.go(.Role("inbox")); s.tab = k } else { s.go(p); s.show_line(p)? } }
+        .Fold(id) => s.fold(id)?
         .Pick(i) => {
             s.sel = std.num.min(i, std.num.max(s.len(), 1) - 1)
             s.reading = true
@@ -2007,7 +2035,7 @@ priv fn State.apply(mut s: State, a: bloodmail.store.Action) needs { sql.Db, std
     if touched.len() == 0 { return }
     s.reload(touched)?
     // The first move to a place may have just made its folder.
-    if ops.len() > 0 { s.folders = bloodmail.store.folders()? }
+    if ops.len() > 0 { s.read_folders()? }
     for t in told { s.effects.push(.Tell { account: t, cmd: .Kick }) }
     let count = if all.len() > 1 { "${all.len()} conversations " } else { "" }
     if act != .Read && act != .Star && act != .Unstar { s.picked = Set.new() }

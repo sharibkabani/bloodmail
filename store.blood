@@ -55,11 +55,18 @@ const DRAFTS: str = """
     ALTER TABLE drafts ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
     """
 
+/// Folders list under the one they are in, which takes knowing how paths are split. The next look at the server
+/// fills it in. Mail with no sender was taken for a person's; Google's own sorting is left alone.
+const NESTED: str = """
+    ALTER TABLE folders ADD COLUMN delim TEXT NOT NULL DEFAULT '';
+    UPDATE messages SET kind = 3 WHERE from_addr = '' AND kind = 0 AND account_id NOT IN (SELECT id FROM accounts WHERE provider = 'google');
+    """
+
 /// Whether Google shows a message in Primary. The next full look at an inbox fills it in.
 const MAIN: str = "ALTER TABLE messages ADD COLUMN main INTEGER NOT NULL DEFAULT 0;"
 
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }, sql.Migration { version: 5, name: "drafts everywhere", up: DRAFTS }, sql.Migration { version: 6, name: "what Google has in Primary", up: MAIN }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }, sql.Migration { version: 5, name: "drafts everywhere", up: DRAFTS }, sql.Migration { version: 6, name: "what Google has in Primary", up: MAIN }, sql.Migration { version: 7, name: "folders in folders", up: NESTED }])?
     if setting("sorted")? != SORTED { resort()?; set("sorted", SORTED)? }
 }
 
@@ -95,6 +102,7 @@ pub struct Folder {
     pub validity: i64
     pub low_uid: i64
     pub remote: bool
+    pub delim: str
 }
 
 /// What the interface keeps in memory for every message.
@@ -172,25 +180,46 @@ pub fn folders() -> Vec<Folder> needs { sql.Db } fails { sql.Error } { sql"SELEC
 pub fn folder(id: i64) -> Option<Folder> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM folders WHERE id = $id".query_opt<Folder>()? }
 
 /// Matches the stored folders to the server's list. Folders waiting to be created stay.
-pub fn save_folders(account: i64, list: Vec<bloodmail.imap.Folder>) needs { sql.Db } fails { sql.Error } {
+pub fn save_folders(account: i64, all: Vec<bloodmail.imap.Folder>) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
         let old = sql"SELECT * FROM folders WHERE account_id = $account".query_as<Folder>()?
-        let taken: Vec<str> = []
-        for f in list {
-            // One folder per role: a second "Sent" is an ordinary folder.
-            let role = if f.role.is_empty() || taken.contains(f.role) { "" } else { taken.push(f.role.clone()); f.role.clone() }
+        let outlook = sql"SELECT provider FROM accounts WHERE id = $account".scalar_opt<str>()? == .Some("microsoft")
+        let list = all.filter { f => !(outlook && NOT_MAIL[..].any({ n => n == f.path })) }
+        let taken = cast(list)
+        for i in 0..list.len() {
+            let f = list[i]
+            let role = if taken.lookup(f.role) == .Some(i) { f.role.clone() } else { "" }
             let _ = sql"""
-        INSERT INTO folders(account_id, path, name, role) VALUES($account, ${f.path}, ${f.name}, $role)
-        ON CONFLICT(account_id, path) DO UPDATE SET name = excluded.name, role = excluded.role, remote = 1
+        INSERT INTO folders(account_id, path, name, role, delim) VALUES($account, ${f.path}, ${f.name}, $role, ${f.delim})
+        ON CONFLICT(account_id, path) DO UPDATE SET name = excluded.name, role = excluded.role, delim = excluded.delim, remote = 1
         """.exec()?
         }
         for o in old {
             if !o.remote {
                 // The server turned out to have its own folder for this role.
-                if taken.contains(o.role) && !list.any({ f => f.path == o.path }) { drop_folder(o.id)? }
+                if taken.contains_str(o.role) && !list.any({ f => f.path == o.path }) { drop_folder(o.id)? }
             } else if !list.any({ f => f.path == o.path }) { drop_folder(o.id)? }
         }
     } })?
+}
+
+/// Outlook lists these among its mail folders, under names nobody else can take there.
+const NOT_MAIL: [str; 7] = ["Outbox", "Notes", "Calendar", "Contacts", "Tasks", "Journal", "Sync Issues"]
+
+/// Which folder plays each role, by its number in the list. There is one of each: the one the server marks, or else
+/// the one nearest the top. A mailbox taken into another brings its own "Sent Items", which is an ordinary folder.
+priv fn cast(list: Vec<bloodmail.imap.Folder>) -> Map<str, u64> {
+    let best: Map<str, u64> = Map.new()
+    let rank: Map<str, u64> = Map.new()
+    for i in 0..list.len() {
+        let f = list[i]
+        if f.role.is_empty() { continue }
+        let n = (if f.marked { 0 } else { 1000 }) + (if f.delim.is_empty() { 0 } else { f.path.split(f.delim).len() })
+        if n >= (rank.lookup(f.role) ?? 1_000_000) { continue }
+        rank.insert(f.role.clone(), n)
+        best.insert(f.role.clone(), i)
+    }
+    best
 }
 
 /// The server renamed it, so the mail in it stays where it is.

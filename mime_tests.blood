@@ -145,3 +145,10 @@ test "numbered attachment names follow segment numbers and preserve split charac
     assert param("attachment; filename*18446744073709551615=far", "filename") == "far"
     assert param("multipart/mixed; boundary=\"a\"; boundary=\"b\"", "boundary") == "a"
 }
+
+test "a sender without an address keeps its name, and one named only as Sender is found" {
+    assert parse_head(b"From: Mail Team\r\nSubject: Hi\r\n\r\n").from == Addr { name: "Mail Team", addr: "" }
+    assert parse_head(b"Sender: Bot <bot@x.org>\r\nSubject: Hi\r\n\r\n").from == Addr { name: "Bot", addr: "bot@x.org" }
+    assert parse_head(b"From: Ada <ada@x.org>\r\nSender: Bot <bot@x.org>\r\n\r\n").from == Addr { name: "Ada", addr: "ada@x.org" }
+    assert parse_head(b"Subject: Hi\r\n\r\n").from == Addr {}
+}

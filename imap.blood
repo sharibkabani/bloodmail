@@ -236,6 +236,10 @@ pub struct Folder {
     pub path: str
     pub name: str
     pub role: str
+    /// What parts the levels of the path, or nothing where folders do not nest.
+    pub delim: str = ""
+    /// The server itself says what the folder is for. Otherwise its name suggested the role.
+    pub marked: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -396,7 +400,7 @@ pub fn Session.folders(mut s: Session, mut p: bloodmail.net.Port) -> Vec<Folder>
                 let shown = decode_name(path)
                 if delim.len() > 0 && shown.starts_with("INBOX$delim") { shown = shown[6..].clone() }
                 if shown.starts_with("[Gmail]/") { shown = shown[8..].clone() }
-                out.push(Folder { path, name: if kind == "inbox" { "Inbox" } else { shown }, role: kind })
+                out.push(Folder { path, name: if kind == "inbox" { "Inbox" } else { shown }, role: kind, delim, marked: !role(flags, "", "").is_empty() })
             }
         }
     })?

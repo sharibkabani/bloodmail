@@ -186,7 +186,10 @@ pub fn State.line(s: State, p: Place) -> Option<Spot> {
             let f = s.folders.find({ f => f.id == id }) ?? return .None
             // An account's own inbox is listed unless they are merged into one.
             if f.role == "inbox" && (s.accounts.len() < 2 || s.inboxes == 0) { return .None }
-            .Some(Spot { label: f.name.clone(), icon: if f.role == "inbox" { "tray" } else { "folder" }, place: .Some(p.clone()), y: 0.0, h: 28.0, unread: s.unread.lookup(id) ?? 0, account: f.account_id })
+            // Under the folder it is in, its own name says enough.
+            let label = f.name.clone()
+            if !s.layout.has(p) && s.mother(id) is .Some(m) && f.name.starts_with("${m.name}${f.delim}") { label = f.name[m.name.len() + f.delim.len()..].clone() }
+            .Some(Spot { label, icon: if f.role == "inbox" { "tray" } else { "folder" }, place: .Some(p.clone()), y: 0.0, h: 28.0, unread: s.unread.lookup(id) ?? 0, account: f.account_id })
         }
         .Role("inbox") if s.apart() => .None
         _ => {
@@ -197,20 +200,81 @@ pub fn State.line(s: State, p: Place) -> Option<Spot> {
     }
 }
 
-/// The labels under an account, in order, without those that moved to the top or are hidden.
+/// Reads the folders again, and which of them are in which.
+pub fn State.read_folders(mut s: State) needs { sql.Db } fails { sql.Error } {
+    s.folders = bloodmail.store.folders()?
+    s.within = Map.new()
+    s.inside = Map.new()
+    let at: Map<str, i64> = Map.new()
+    for f in s.folders { if f.role.is_empty() { at.insert("${f.account_id} ${f.path}", f.id) } }
+    for f in s.folders {
+        if !f.role.is_empty() || f.delim.is_empty() { continue }
+        // The nearest one that is listed. A server may name a folder without having the one around it.
+        let parts = f.path.split(f.delim)
+        let n = parts.len() - 1
+        while n > 0 {
+            if at.lookup("${f.account_id} ${std.text.join(parts.slice(0, n), f.delim)}") is .Some(id) {
+                s.within.insert(f.id, id)
+                let all = s.inside.lookup(id) ?? []
+                all.push(f.id)
+                s.inside.insert(id, all)
+                break
+            }
+            n -= 1
+        }
+    }
+}
+
+pub fn State.mother(s: State, id: i64) -> Option<bloodmail.store.Folder> { let m = s.within.lookup(id) ?? return .None; s.folders.find({ f => f.id == m }) }
+
+/// The labels under an account, in order, without those that moved to the top or are hidden, or are in another.
 pub fn State.labels(s: State, account: i64) -> Vec<i64> {
     let many = s.accounts.len() > 1 && s.inboxes > 0
-    let out: Vec<(u64, i64)> = []
-    for i in 0..s.folders.len() {
-        let f = s.folders[i]
-        if f.account_id != account || !(f.role.is_empty() || (many && f.role == "inbox")) || s.layout.has(.Folder(f.id)) { continue }
-        out.push((s.layout.labels.find_index({ x => x == f.id }) ?? (100_000 + i), f.id))
-    }
-    out.sort_by { a, b => a.0.cmp(b.0) }
     let ids: Vec<i64> = []
-    for x in out { ids.push(x.1) }
-    ids
+    for f in s.folders { if f.account_id == account && (f.role.is_empty() || (many && f.role == "inbox")) && !s.within.contains(f.id) { ids.push(f.id) } }
+    s.ordered(ids)
 }
+
+/// The folders listed in this one, in order; for 0, those right under the account.
+pub fn State.kin(s: State, account: i64, id: i64) -> Vec<i64> { if id == 0 { s.labels(account) } else { s.ordered(s.inside.lookup(id) ?? return []) } }
+
+/// Those listed beside this one, itself included.
+priv fn State.peers(s: State, id: i64) -> Vec<i64> { let f = s.folders.find({ f => f.id == id }) ?? return []; s.kin(f.account_id, s.within.lookup(id) ?? 0) }
+
+priv fn State.ordered(s: State, ids: Vec<i64>) -> Vec<i64> {
+    let out: Vec<(u64, i64)> = []
+    for i in 0..ids.len() { if !s.layout.has(.Folder(ids[i])) { out.push((s.layout.labels.find_index({ x => x == ids[i] }) ?? (100_000 + i), ids[i])) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    let sorted: Vec<i64> = []
+    for x in out { sorted.push(x.1) }
+    sorted
+}
+
+/// How many lines a folder takes up, with those listed in it.
+priv fn State.lines_of(s: State, account: i64, id: i64) -> u64 { let n = 1u64; if s.unfolded.contains(id) { for k in s.kin(account, id) { n += s.lines_of(account, k) } }; n }
+
+pub fn State.fold(mut s: State, id: i64) needs { sql.Db } fails { sql.Error } {
+    // If the place you are in goes with them, its mark fades where it was.
+    if s.spots().find({ x => x.place is .Some(p) && p == s.place }) is .Some(x) { s.last_y = x.y }
+    s.side_glide = true
+    if !s.unfolded.remove(id) { let _ = s.unfolded.insert(id) }
+    s.scroll_side(0.0)
+    s.keep_folds()?
+}
+
+/// Unfolds whatever a folder is in, and the folder itself, so that where you are is always on show.
+pub fn State.show_line(mut s: State, p: Place) needs { sql.Db } fails { sql.Error } {
+    let .Folder(at) = p else { return }
+    let id = at
+    let more = false
+    loop {
+        if s.inside.contains(id) && s.unfolded.insert(id) { more = true }
+        id = s.within.lookup(id) ?? break
+    }
+    if more { s.side_glide = true; s.keep_folds()? }
+}
+
+priv fn State.keep_folds(s: State) needs { sql.Db } fails { sql.Error } { let ids: Vec<str> = []; for id in s.unfolded.items_view() { ids.push("$id") }; bloodmail.store.set("unfolded", std.text.join(ids, " "))? }
 
 /// Keeps this order for one account's labels.
 priv fn Layout.order(mut l: Layout, ids: Vec<i64>) { l.labels.retain { x => !ids.contains(x) }; for id in ids { l.labels.push(id) } }
@@ -220,15 +284,28 @@ priv fn State.into_side(mut s: State, p: Place, y: f32) {
     s.layout.take(p)
     let all = s.spots()
     let (best, miss) = (0u64, 1.0e9f32)
-    // Down the top part, then, for a label, down the part it came from.
-    let top: Vec<u64> = []
-    for i in 0..s.layout.side.len() { if s.line(s.layout.side[i]) is .Some(_) { top.push(i) } }
-    for i in 0..top.len() + 1 { let d = std.f32.abs(i.to_f32() * SPOT_H - y); if d < miss { best = i; miss = d } }
+    // Down the top part, then, for a label, down the part it came from. A line may have others in it.
+    let (top, at): (Vec<u64>, f32) = ([], 0.0)
+    for i in 0..s.layout.side.len() + 1 {
+        let d = std.f32.abs(at - y)
+        if i == s.layout.side.len() { if d < miss { best = top.len(); miss = d }; break }
+        let x = s.line(s.layout.side[i]) ?? continue
+        if d < miss { best = top.len(); miss = d }
+        top.push(i)
+        at += SPOT_H * (if s.layout.side[i] is .Folder(f) { s.lines_of(x.account, f) } else { 1 }).to_f32()
+    }
     if p is .Folder(id) {
         let account = (s.line(p) ?? return).account
-        let ids = s.labels(account).filter { x => x != id }
-        let start = (all.find({ x => x.place is .None && x.account == account && !x.add }) ?? return).y + 38.0
-        for j in 0..ids.len() + 1 { let d = std.f32.abs(start + j.to_f32() * SPOT_H - y); if d < miss { best = 1000 + j; miss = d } }
+        let ids = s.peers(id).filter { x => x != id }
+        let at = match s.within.lookup(id) {
+            .Some(m) => (all.find({ x => x.place is .Some(q) && q == .Folder(m) }) ?? return).y + SPOT_H
+            .None => (all.find({ x => x.place is .None && x.account == account && !x.add }) ?? return).y + 38.0
+        }
+        for j in 0..ids.len() + 1 {
+            let d = std.f32.abs(at - y)
+            if d < miss { best = 1000 + j; miss = d }
+            if j < ids.len() { at += SPOT_H * s.lines_of(account, ids[j]).to_f32() }
+        }
         if best >= 1000 { slip(mut ids, best - 1000, id); s.layout.order(ids); return }
     }
     slip(mut s.layout.side, if best < top.len() { top[best] } else { s.layout.side.len() }, p.clone())
@@ -337,6 +414,9 @@ pub fn State.prune(mut s: State) needs { sql.Db } fails { sql.Error } {
     s.layout.hidden.retain { p => match p { .Folder(id) => ids.contains(id), _ => true } }
     s.layout.labels.retain { id => ids.contains(id) }
     if s.layout.write() != was { s.keep_layout()? }
+    let open = s.unfolded.len()
+    s.unfolded.retain { id => ids.contains(id) }
+    if s.unfolded.len() != open { s.keep_folds()? }
 }
 
 /// Moves something at once, from a menu or from Settings.
@@ -357,12 +437,12 @@ pub fn State.nudge(mut s: State, p: Place, by: i64) needs { sql.Db } fails { sql
         if step(i, by, s.layout.side.len()) is .Some(j) { s.layout.side.swap(i, j) }
         else if by > 0 && p is .Folder(id) {
             s.layout.take(p)
-            let ids = s.labels((s.line(p) ?? return).account).filter { x => x != id }
+            let ids = s.peers(id).filter { x => x != id }
             slip(mut ids, 0, id)
             s.layout.order(ids)
         }
     } else if p is .Folder(id) {
-        let ids = s.labels((s.line(p) ?? return).account)
+        let ids = s.peers(id)
         let i = ids.find_index({ x => x == id }) ?? return
         if step(i, by, ids.len()) is .Some(j) { ids.swap(i, j); s.layout.order(ids) } else if by < 0 { s.layout.side.push(p.clone()) }
     }

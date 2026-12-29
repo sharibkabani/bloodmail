@@ -558,6 +558,9 @@ pub fn parse_head(raw: [u8]) -> Mail {
     let refs = ids(header(hs, "references"))
     for id in ids(header(hs, "in-reply-to")) { if !refs.contains(id) { refs.push(id.clone()) } }
     let from = addresses(header(hs, "from"))
+    // Some machines sign with a name and no address, or only as the one who sent it on.
+    if from.len() == 0 { from = addresses(header(hs, "sender")) }
+    if from.len() == 0 { from.push(Addr { name: decode_words(header(hs, "from")).trim(), addr: "" }) }
     let reply = addresses(header(hs, "reply-to"))
     Mail {
         message_id: ids(header(hs, "message-id")).get(0) ?? ""

@@ -228,3 +228,31 @@ test "quitting preserves old queue entries and retry deadlines" {
         assert sql"SELECT count(*) FROM ops WHERE run_at = $at".scalar<i64>()? == 2
     }
 }
+
+priv fn listed(path: str, role: str, marked: bool) -> bloodmail.imap.Folder { bloodmail.imap.Folder { path: path.clone(), name: path.clone(), role: role.clone(), delim: "/", marked } }
+
+test "a mailbox inside another does not take over its Sent, and Outlook's other lists are not mail" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let list: Vec<bloodmail.imap.Folder> = [listed("INBOX", "inbox", false), listed("Drafts", "drafts", false), listed("Notes", "", false), listed("Outbox", "", false), listed("old@mail.test", "", false), listed("old@mail.test/Drafts", "drafts", false), listed("old@mail.test/Sent Items", "sent", false), listed("Sent", "sent", false)]
+        let a = save_account(Account { email: "ada@outlook.test", name: "Ada", provider: "microsoft", username: "ada", imap_host: "h", smtp_host: "h" })?
+        // What an earlier version made of it.
+        for f in list { let _ = sql"INSERT INTO folders(account_id, path, name, role) VALUES($a, ${f.path}, ${f.name}, ${if f.path == "Sent" { "" } else { f.role.clone() }})".exec()? }
+        save_folders(a, list.clone())?
+        let now = folders()?
+        assert now.find({ f => f.path == "Sent" }) is .Some(f) && f.role == "sent" && f.delim == "/"
+        assert now.find({ f => f.path == "old@mail.test/Sent Items" }) is .Some(f) && f.role.is_empty()
+        assert now.find({ f => f.path == "old@mail.test/Drafts" }) is .Some(f) && f.role.is_empty()
+        assert now.find({ f => f.path == "Drafts" }) is .Some(f) && f.role == "drafts"
+        assert now.len() == 6 && !now.any({ f => f.path == "Outbox" || f.path == "Notes" })
+        // Anywhere else, Notes is a folder like any other.
+        let b = save_account(Account { email: "bob@mail.test", name: "Bob", username: "bob", imap_host: "h", smtp_host: "h" })?
+        save_folders(b, list.clone())?
+        assert folders()?.filter({ f => f.account_id == b }).len() == 8
+        // What the server marks beats any name, wherever it is.
+        list.push(listed("Mail/Gesendet", "sent", true))
+        save_folders(b, list)?
+        assert folders()?.filter({ f => f.account_id == b && f.role == "sent" }).len() == 1
+        assert folders()?.any({ f => f.account_id == b && f.role == "sent" && f.path == "Mail/Gesendet" })
+    }
+}

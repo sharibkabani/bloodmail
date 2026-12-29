@@ -1918,3 +1918,59 @@ test "a typo is named even when it comes first, and a quote in a name does not e
         assert bloodmail.app.last_piece("${field}bo") == field.len() - 1
     }
 }
+
+priv fn line_of(s: bloodmail.app.State, name: str) -> Option<bloodmail.app.Spot> { s.spots().find({ x => x.label == name }) }
+
+test "folders inside a folder are folded away under it, and open with a click" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let a = s.accounts[0].id
+        let inbox = s.folders.find({ f => f.role == "inbox" }) ?? fail std.NotFound {}
+        let list: Vec<bloodmail.imap.Folder> = [bloodmail.imap.Folder { path: inbox.path, name: "Inbox", role: "inbox", delim: "/" }]
+        for p in ["old@mail.test", "old@mail.test/Games", "old@mail.test/Games/Misc", "old@mail.test/Inbox", "Trips"] { list.push(bloodmail.imap.Folder { path: p.clone(), name: p.clone(), role: "", delim: "/" }) }
+        bloodmail.store.save_folders(a, list)?
+        let misc = bloodmail.store.folders()?.find({ f => f.path.ends_with("/Misc") }) ?? fail std.NotFound {}
+        let m = bloodmail.mime.Mail { message_id: "g@x", subject: "Level up", date: 7, to: [bloodmail.mime.Addr { name: "Me", addr: "me@x.org" }] }
+        let _ = bloodmail.store.add(a, misc.id, bloodmail.store.Arrival { uid: 1, size: 9, seen: false, flagged: false, mail: m })?
+        let back = bloodmail.mime.Mail { message_id: "h@x", refs: ["g@x"], subject: "Re: Level up", date: 8, from: bloodmail.mime.Addr { name: "Me", addr: "me@x.org" } }
+        let _ = bloodmail.store.add(a, misc.id, bloodmail.store.Arrival { uid: 2, size: 9, seen: true, flagged: false, mail: back })?
+        s.accounts_changed()?
+        let w = ui.Scene.open<bloodmail.app.Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        step(mut s, mut w, mut sh)
+        let was = s.place.clone()
+        assert down(s).ends_with("old@mail.test Trips")
+        assert line_of(s, "old@mail.test") is .Some(x) && x.open == .Some(false) && x.unread == 1
+        // The arrow opens it and leaves you where you are.
+        click(mut s, mut w, mut sh, "Unfold old@mail.test")?
+        rest(mut s, mut w, mut sh)
+        assert down(s).ends_with("old@mail.test Games Inbox Trips") && s.place == was && s.carry is .None
+        assert line_of(s, "old@mail.test") is .Some(x) && x.unread == 0
+        assert line_of(s, "Games") is .Some(x) && x.depth == 1 && x.open == .Some(false) && x.unread == 1
+        // It is still open next time.
+        let again = bloodmail.app.State.new()
+        again.load()?
+        assert down(again).ends_with("old@mail.test Games Inbox Trips")
+        // One is dragged past the other, but not out of the folder both are in.
+        let (g, i) = (spot_xy(s, "Games")?, spot_xy(s, "Inbox")?)
+        // `small_box` has one account, so the only "Inbox" down there is the nested one.
+        let low = s.spots().filter({ x => x.label == "Inbox" && x.depth == 1 })[0].y
+        at(mut s, mut w, mut sh, g, (g.0, bloodmail.app.SIDE_Y + low + 16.0))
+        send(mut s, mut w, mut sh, .Up { x: g.0, y: bloodmail.app.SIDE_Y + low + 16.0 })
+        rest(mut s, mut w, mut sh)
+        assert down(s).ends_with("old@mail.test Inbox Games Trips") && i.1 > 0.0
+        // Folding it hides everything in it at once.
+        click(mut s, mut w, mut sh, "Fold old@mail.test")?
+        rest(mut s, mut w, mut sh)
+        assert down(s).ends_with("old@mail.test Trips")
+        // Going to a folder, from anywhere, shows where it is.
+        act(mut s, mut w, mut sh, [.Go(.Folder(misc.id))])
+        assert s.len() == 1 && down(s).ends_with("old@mail.test Inbox Games Misc Trips")
+        assert line_of(s, "Misc") is .Some(x) && x.depth == 2
+        rest(mut s, mut w, mut sh)
+        assert s.shown[0].who == "No sender, Me"
+        // Moved to the top it goes by its whole name, and hiding the folder hides what is in it.
+        act(mut s, mut w, mut sh, [.PutPlace { place: .Folder(s.within.lookup(s.within.lookup(misc.id) ?? 0) ?? 0), home: .Hidden }])
+        assert down(s).ends_with("Trips") && !down(s).contains("Games")
+    }
+}

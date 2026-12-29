@@ -54,7 +54,7 @@ Everything moves by dragging, and what is in the way makes room.
 
 - **Panes**: point at the top of the sidebar, the list or the message, and drag the handle that shows. Any order works.
 - **Tabs**: drag one along the row, or into the sidebar, where it becomes a line of its own. Drag it back the same way.
-- **Sidebar**: drag a line up or down. A label can go to the top, and back under its account.
+- **Sidebar**: drag a line up or down. A label can go to the top, and back under its account. Folders inside a folder are folded away under it: click the arrow to open or fold it.
 
 Escape, or letting go over nothing, puts it back. Right-click a tab or a line to move or hide it without dragging. Settings, Layout does all of this too, brings back what you have hidden, and has **Reset layout**. The inbox and the tab with all mail can move but not hide, so no mail is ever out of reach.
 

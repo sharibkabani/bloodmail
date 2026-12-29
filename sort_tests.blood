@@ -47,3 +47,11 @@ test "leaving a list prefers one click, then mail, then a page" {
     assert exit("<http://l.org/u>", "List-Unsubscribe=One-Click") is .None
     assert exit("<javascript:alert(1)>", "") is .None && exit("", "") is .None
 }
+
+test "mail that names no sender was not written by a person" {
+    assert of("", "Please update your details", false) == .Updates
+    assert of("ada@x.org", "Please update your details", false) == .Primary
+    // A lease is paperwork. A release, or saying please, is not.
+    assert of("noreply@homes.example", "Your lease is ready to sign", false) == .Business
+    assert from_google(3, "noreply@x.org", "Please read: release 2.0") == .Updates
+}

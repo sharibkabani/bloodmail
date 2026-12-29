@@ -364,8 +364,17 @@ priv fn places(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink
         let at = ui.ListAt { first: 0, end: all.len(), anchor: 0, top: 0.0 - s.side_top, sticky: .None, count: all.len() }
         if away is .Some(_) { at.end += 1; at.count += 1 }
         let still = v.style(ui.Style { snap_children: !s.side_glide })
+        // The lines in a folder being opened fade in as those below make room for them.
+        let fade: Vec<f32> = [1.0]
+        let seen: Vec<f32> = []
+        for x in all {
+            let a = fade[x.depth]
+            seen.push(a)
+            fade.truncate(x.depth + 1)
+            if x.open is .Some(o) && x.place is .Some(p) { fade.push(a * std.num.clamp(v.spring("open${p.key()}", if o { 1.0 } else { 0.0 }, MOVE) * 1.6 - 0.6, 0.0, 1.0)) }
+        }
         v.list("spots", ui.Box { h: .Fixed(std.num.max(s.h - bloodmail.app.SIDE_Y - 36.0, 1.0)), style: still }, at) { mut v =>
-            for i in 0..all.len() { spot(s, all[i], i, mut v, k, w) }
+            for i in 0..all.len() { spot(s, all[i], i, mut v, k, w, seen[i]) }
             // It has to be built just like the line it stands for, or it is taken for another.
             if away is .Some(p) {
                 v.col_ix(p.key(), ui.Box { h: .Fixed(1.0) }) { mut v => v.row("b", ui.Box { h: .Fixed(1.0) }) { mut v => v.on_click(.Go(p.clone())); v.space() }; v.on_input { move e => grasp(s, e, .Line(p.clone()), 0.0, 0.0, false) } }
@@ -381,7 +390,7 @@ priv fn places(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink
     }
 }
 
-priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32) {
+priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.View<bloodmail.app.Msg>, k: Ink, w: f32, seen: f32) {
     match x.place {
         .None if x.add => {
             let pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 10.0, top: 10.0 }, transition: .Curve(MOVE.enter) })
@@ -414,16 +423,23 @@ priv fn spot(s: bloodmail.app.State, x: bloodmail.app.Spot, i: u64, mut v: ui.Vi
                 if s.lifted(p) && k.hold > 0.0 { v.row("b", ui.Box { h: .Fixed(28.0) }) { mut v => v.on_click(.Go(p.clone())); v.space() }; v.on_input { move e => spot_input(s, e, x, i, k) }; return }
                 let fill = if aimed { k.blood } else { ui.Color.with_alpha(k.side, 0.0) }
                 let much = std.num.clamp(v.spring("on", if on { 1.0 } else { 0.0 }, MOVE), 0.0, 1.0)
-                let st = v.style(ui.Style { pad: ui.Insets { left: if aimed { 13.0 } else { 8.0 }, right: 8.0 }, radius: 6.0, bg: .Some(fill), hover_bg: .Some(if aimed { k.blood } else if on { ui.Color.clear() } else { k.hover }), animate: true })
+                let st = v.style(ui.Style { pad: ui.Insets { left: (if aimed { 13.0 } else { 8.0 }) + 14.0 * x.depth.to_f32(), right: 8.0 }, radius: 6.0, bg: .Some(fill), hover_bg: .Some(if aimed { k.blood } else if on { ui.Color.clear() } else { k.hover }), animate: true })
                 v.row("b", ui.Box { h: .Fixed(28.0), align: .Center, gap: 9.0, style: st }) { mut v =>
                     v.on_click(.Go(p.clone()))
-                    let c = if aimed { k.white } else { ui.Color.mix_srgb(k.muted, k.text, much) }
-                    v.system_symbol("i", glyph(x.icon), 16.0, 12.5, 5, .Color { color: if aimed { c } else { ui.Color.mix_srgb(k.muted, k.vein, much) } })
-                    v.decorative()
+                    let c = ui.Color.scale_alpha(if aimed { k.white } else { ui.Color.mix_srgb(k.muted, k.text, much) }, seen)
+                    let tint: ui.IconTint = .Color { color: if aimed { c } else { ui.Color.scale_alpha(ui.Color.mix_srgb(k.muted, k.vein, much), seen) } }
+                    // With folders in it, an arrow stands where the picture would, and opens and folds it.
+                    if x.open is .Some(open) && p is .Folder(id) {
+                        v.stack("fold", ui.Box { w: .Fixed(16.0), h: .Fill }) { mut v =>
+                            let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero() })
+                            v.button_box("b", if open { "Fold ${x.label}" } else { "Unfold ${x.label}" }, .Fill, .Fill, bare, .Fold(id))
+                            v.row("o", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); v.system_symbol("i", if open { "chevron.down" } else { "chevron.right" }, 16.0, 10.5, 5, tint) }
+                        }
+                    } else { v.system_symbol("i", glyph(x.icon), 16.0, 12.5, 5, tint); v.decorative() }
                     let t = v.style(type_style(c, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
-                    v.text("n", fit(mut v, x.label, font(13.0, ui.FACE_MEDIUM), w - 92.0), t)
+                    v.text("n", fit(mut v, x.label, font(13.0, ui.FACE_MEDIUM), w - 92.0 - 14.0 * x.depth.to_f32()), t)
                     v.space()
-                    if x.unread > 0 { let cs = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..font(11.5, ui.FACE_MEDIUM) }, color: .Some(if aimed { k.white } else { k.vein }) }); v.text("c", "${x.unread}", cs) }
+                    if x.unread > 0 { let cs = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..font(11.5, ui.FACE_MEDIUM) }, color: .Some(ui.Color.scale_alpha(if aimed { k.white } else { k.vein }, seen)) }); v.text("c", "${x.unread}", cs) }
                 }
                 v.on_input { move e => spot_input(s, e, x, i, k) }
             }
@@ -518,7 +534,7 @@ priv fn title_of(s: bloodmail.app.State) -> str {
     if s.picked.len() > 0 { return "${s.picked.len()} selected" }
     match s.place {
         .Role(r) => match r { "inbox" => "Inbox", "sent" => "Sent", "archive" => "Archive", "junk" => "Junk", "trash" => "Bin", _ => "Mail" }
-        .Folder(id) => (s.folders.find({ f => f.id == id }) ?? return "Folder").name
+        .Folder(id) => match s.line(s.place) { .Some(x) => x.label.clone(), .None => (s.folders.find({ f => f.id == id }) ?? return "Folder").name }
         .Kind(n) => if n < 0 { "All mail" } else { bloodmail.app.kind_name(n) }
         .Starred => "Starred", .Snoozed => "Snoozed", .Drafts => "Drafts", .Found => "Search"
     }
@@ -556,9 +572,9 @@ priv fn list(s: bloodmail.app.State, mut v: ui.View<bloodmail.app.Msg>, k: Ink, 
             let t = v.style(type_style(k.text, 14.0, ui.FACE_SEMIBOLD))
             v.text("title", fit(mut v, title_of(s), font(14.0, ui.FACE_SEMIBOLD), w - 150.0), t)
             v.describe_heading()
-            if s.accounts.len() > 1 && s.picked.len() == 0 && s.place is .Folder(id) && s.folders.find({ f => f.id == id }) is .Some(f) && f.role == "inbox" {
-                // Which account this inbox belongs to.
-                let who = (s.accounts.find({ a => a.id == f.account_id }) ?? bloodmail.store.Account {}).email
+            if s.picked.len() == 0 && s.place is .Folder(id) && s.folders.find({ f => f.id == id }) is .Some(f) && (f.role == "inbox" && s.accounts.len() > 1 || s.within.contains(id)) {
+                // Which account this inbox belongs to, or what this folder is in.
+                let who = match s.mother(id) { .Some(m) => m.name, .None => (s.accounts.find({ a => a.id == f.account_id }) ?? bloodmail.store.Account {}).email }
                 let a = v.style(ui.Style { pad: ui.Insets { left: 6.0 }, ..type_style(k.faint, 12.0, ui.FACE_REGULAR) })
                 v.text("of", fit(mut v, who, font(12.0, ui.FACE_REGULAR), w - 205.0), a)
             }

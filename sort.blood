@@ -25,9 +25,9 @@ const DESKS: [str; 17] = ["billing", "invoice", "rechnung", "facture", "factura"
 const PRESS: [str; 12] = ["newsletter", "news@", "marketing", "promo", "offers", "deals", "hello@", "editor", "digest", "weekly", "campaign", "info@"]
 
 /// Words that mean money, travel or paperwork, in the languages most mail arrives in.
-const LEDGER: [str; 52] = [
+const LEDGER: [str; 53] = [
     "invoice", "receipt", "your order", "order confirm", "order #", "order no", "payment", "statement", "shipped", "out for delivery", "delivered", "tracking number", "your booking", "booking confirm",
-    "reservation", "itinerary", "boarding pass", "e-ticket", "your ticket", "refund", "contract", "proposal", "quote for", "quotation", "purchase order", "bill is ready", "your bill", "tax ", "payslip", "payroll", "renewal", "lease",
+    "reservation", "itinerary", "boarding pass", "e-ticket", "your ticket", "refund", "contract", "proposal", "quote for", "quotation", "purchase order", "bill is ready", "your bill", "tax ", "payslip", "payroll", "renewal", "your lease", "lease agreement",
     "rechnung", "bestellung", "zahlung", "buchung", "lieferung", "vertrag", "facture", "commande", "paiement", "livraison", "devis", "factura", "pedido", "pago", "envío", "fattura", "ordine", "pagamento", "fatura", "encomenda",
 ]
 
@@ -48,7 +48,8 @@ pub fn classify(c: Clues) -> Kind {
     let at = from.find("@") ?? from.len()
     let name = "${from[..at].clone()}@"
     let host = from[at..].clone()
-    let robot = c.auto || any_of(name, ROBOTS)
+    // A person's mail has an address to answer.
+    let robot = c.auto || from.is_empty() || any_of(name, ROBOTS)
     let money = any_of(subject, LEDGER)
     // Someone writing to you is primary, whatever it is about.
     if !c.list && !robot && !any_of(name, DESKS) && !at_any(host, SOCIAL) {
