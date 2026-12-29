@@ -260,6 +260,22 @@ static void open_urls(id self, SEL _cmd, NSApplication *app, NSArray<NSURL *> *u
     come_forward();
 }
 
+// Once the pointer has been under another app's see-through window, such as one around the notch, macOS sends its
+// moves to no window at all until the next click, and the toolkit drops those. Where ours is the window that
+// shows, they are ours. The last one, when it no longer is, says that the pointer has left.
+static NSEvent *claimed(NSEvent *e) {
+    static BOOL ours;
+    NSWindow *win = g_reader.window;
+    if (e.window || !win) { ours = e.window && e.window == win; return e; }
+    BOOL was = ours;
+    NSPoint p = e.locationInWindow; // On the screen, for want of a window.
+    ours = win.isVisible && NSPointInRect(p, win.frame) && [NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0] == win.windowNumber;
+    if (!ours && !was) return e;
+    [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:ours ? [win convertPointFromScreen:p] : NSMakePoint(-1, -1) modifierFlags:e.modifierFlags
+                                       timestamp:e.timestamp windowNumber:win.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0] atStart:YES];
+    return nil;
+}
+
 // Call before the first window: a mail link may be what started the app.
 void bloodmail_mac_start(int32_t bell) {
     g_bell = bell;
@@ -270,6 +286,7 @@ void bloodmail_mac_start(int32_t bell) {
     static id<NSObject> watching;
     watching = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"Watching for new mail"];
     (void)watching; // Held for as long as the app runs.
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *e) { return claimed(e); }];
     // The toolkit has made its own menus by the time the app says it has launched.
     [NSNotificationCenter.defaultCenter addObserver:g_helper selector:@selector(menus:) name:NSApplicationDidFinishLaunchingNotification object:nil];
     method_setImplementation(class_getInstanceMethod(NSClassFromString(@"UiA11yElement"), @selector(accessibilityHitTest:)), (IMP)pointed_at);

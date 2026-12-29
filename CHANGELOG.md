@@ -3,6 +3,7 @@
 ## 0.2.2
 
 - Pointing at the inbox tabs opens the one you point at, every time. The others stay where they are.
+- Pointing works while another app has a see-through window on top, such as one around the notch. It used to stop until the next click.
 
 ## 0.2.1
 

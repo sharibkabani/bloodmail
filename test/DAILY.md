@@ -51,6 +51,8 @@ Automatic checks first: `blood test *_tests.blood`, `blood run bloodmail.live.ma
     with the versions in it, and nothing from your mail.
 25. Watch it move: tabs under the pointer and on a click, J and K, the sidebar, search, Settings opening,
     changing sections and closing, light to dark. Nothing jumps, and nothing is waited for.
+    With the real pointer, and once with another app's see-through window over the tabs (a notch app has one): without a
+    click, each tab still opens and closes.
 26. Drag the message, the list and the sidebar by the handle at their top: the window stays where it is, the
     page goes along, and Escape puts it back. Drag a tab along the row, into the sidebar and back, and a
     line up and down. Right-click a line, hide it, and bring it back in Settings, Layout. Reset layout.
