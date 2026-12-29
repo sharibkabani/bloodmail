@@ -183,3 +183,34 @@ test "mail you send yourself is news, and a copy you have seen is not" {
         assert fresh.len() == 1
     }
 }
+
+test "a Gmail inbox follows what Google shows in Primary, except for senders you placed yourself" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = seed()?
+        let inbox = role_folder(a, "inbox")?
+        let ids: Vec<i64> = []
+        // A transfer Google calls an update but has in Primary, as it does when its Updates tab is off, a sale, and a note.
+        for x in [(1u32, 3i64, true), (2, 2, false), (3, 0, true)] {
+            let m = mail("g${x.0}@x", [], "INTERAC e-Transfer", 9)
+            m.from = bloodmail.mime.Addr { name: "Bank", addr: "s${x.0}@bank.org" }
+            ids.push((add(a, inbox, Arrival { uid: x.0, size: 10, seen: false, flagged: false, mail: m, category: x.1, main: x.2 })? ?? fail std.NotFound {}).id)
+        }
+        assert [(m.kind, m.main) for m in some_messages(ids)?] == [(3, true), (2, false), (0, true)]
+        // The tab turned on in Gmail: the transfer leaves Primary. Turned off again, it is back.
+        let of: Map<i64, i64> = Map.new()
+        of.insert(1, 3)
+        of.insert(2, 2)
+        let first: Set<i64> = Set.new()
+        let _ = first.insert(3)
+        assert recategorize(inbox, of, first)? == [ids[0]]
+        let _ = first.insert(1)
+        assert recategorize(inbox, of, first)? == [ids[0]] && recategorize(inbox, of, first)?.len() == 0
+        // Your own choice is the last word, for what is here and for what comes.
+        sort_sender("s1@bank.org", 3)?
+        assert recategorize(inbox, of, first)?.len() == 0
+        let again = mail("g4@x", [], "INTERAC e-Transfer", 10)
+        again.from = bloodmail.mime.Addr { name: "Bank", addr: "S1@bank.org" }
+        let late = (add(a, inbox, Arrival { uid: 4, size: 10, seen: false, flagged: false, mail: again, category: 3, main: true })? ?? fail std.NotFound {}).id
+        for m in some_messages([ids[0], late])? { assert m.kind == 3 && !m.main }
+    }
+}

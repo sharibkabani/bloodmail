@@ -71,7 +71,7 @@ Escape, or letting go over nothing, puts it back. Right-click a tab or a line to
 
 ## The inbox
 
-The inbox opens on Primary, and only Primary counts towards the number in the sidebar and on the Dock icon. For Gmail, the tabs follow Google's own categories, so Primary here is Primary there; receipts and bills among its updates go to Business. For everyone else, Bloodmail sorts by sender and subject on this Mac.
+The inbox opens on Primary, and only Primary counts towards the number in the sidebar and on the Dock icon. For Gmail, the tabs follow Google's own categories, so Primary here is Primary there. If you have turned off a tab in Gmail, such as Updates, its mail is in Primary there, and so it is here; it is under its own tab as well. Receipts and bills among the updates go to Business. For everyone else, Bloodmail sorts by sender and subject on this Mac. Hide a tab, and its mail moves to Primary.
 
 Add as many accounts as you like, up to 12 syncing at once. Each has its labels under its address. Their mail comes together in one inbox, unless Settings, Accounts says to keep the inboxes separate.
 

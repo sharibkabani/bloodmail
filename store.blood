@@ -55,8 +55,11 @@ const DRAFTS: str = """
     ALTER TABLE drafts ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
     """
 
+/// Whether Google shows a message in Primary. The next full look at an inbox fills it in.
+const MAIN: str = "ALTER TABLE messages ADD COLUMN main INTEGER NOT NULL DEFAULT 0;"
+
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }, sql.Migration { version: 5, name: "drafts everywhere", up: DRAFTS }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "start", up: SCHEMA }, sql.Migration { version: 2, name: "by date", up: "CREATE INDEX messages_date ON messages(account_id, date);" }, sql.Migration { version: 3, name: "real dates", up: REDATE }, sql.Migration { version: 4, name: "pictures in drafts", up: "ALTER TABLE draft_files ADD COLUMN cid TEXT NOT NULL DEFAULT '';" }, sql.Migration { version: 5, name: "drafts everywhere", up: DRAFTS }, sql.Migration { version: 6, name: "what Google has in Primary", up: MAIN }])?
     if setting("sorted")? != SORTED { resort()?; set("sorted", SORTED)? }
 }
 
@@ -118,11 +121,13 @@ pub struct Message {
     pub files: str
     /// See `sort.Kind`.
     pub kind: i64
+    /// Google shows it in Primary, whatever kind it is.
+    pub main: bool
     /// True when the sender offers a way to unsubscribe.
     pub leave: bool
 }
 
-const COLS: str = "id, account_id, folder_id, srv_folder, uid, mid, thread, subject, from_name, from_addr, to_json, date, seen, flagged, state, preview, files, kind, leave <> '' AS leave"
+const COLS: str = "id, account_id, folder_id, srv_folder, uid, mid, thread, subject, from_name, from_addr, to_json, date, seen, flagged, state, preview, files, kind, main, leave <> '' AS leave"
 
 @derive(std.Json, Eq, Show)
 pub struct Person { pub name: str = "", pub addr: str = "" }
@@ -283,6 +288,7 @@ pub struct Arrival {
     pub mail: bloodmail.mime.Mail
     /// Google's own category, as a `sort.Kind` number, or -1.
     pub category: i64 = -1
+    pub main: bool = false
 }
 
 pub struct Stored {
@@ -313,13 +319,15 @@ pub fn add(account: i64, folder: i64, a: Arrival) -> Option<Stored> needs { sql.
     let touched: Vec<i64> = []
     let thread = thread_for(account, mid, m.refs, mut touched)?
     let sender = std.text.ascii_lower_str(m.from.addr)
-    let kind = sql"SELECT kind FROM senders WHERE addr = $sender".scalar_opt<i64>()? ?? (if a.category >= 0 { bloodmail.sort.from_google(a.category, m.from.addr, m.subject) } else { bloodmail.sort.classify(bloodmail.sort.Clues { from: m.from.addr.clone(), subject: m.subject.clone(), list: m.list, auto: m.auto }) }).number()
+    let placed = sql"SELECT kind FROM senders WHERE addr = $sender".scalar_opt<i64>()?
+    let main = a.main && placed is .None
+    let kind = placed ?? (if a.category >= 0 { bloodmail.sort.from_google(a.category, m.from.addr, m.subject) } else { bloodmail.sort.classify(bloodmail.sort.Clues { from: m.from.addr.clone(), subject: m.subject.clone(), list: m.list, auto: m.auto }) }).number()
     let elsewhere = sql"SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.account_id = $account AND m.mid = $mid AND f.role NOT IN ('sent', 'archive')".scalar<i64>()?
     let twin = sql"SELECT id FROM messages WHERE account_id = $account AND mid = $mid ORDER BY state = 1 DESC LIMIT 1".scalar_opt<i64>()?
     let _ = sql"""
-        INSERT INTO messages(account_id, folder_id, srv_folder, uid, mid, thread, refs, subject, from_name, from_addr, to_json, cc_json, reply_to, date, seen, flagged, size, kind, leave, leave_post)
+        INSERT INTO messages(account_id, folder_id, srv_folder, uid, mid, thread, refs, subject, from_name, from_addr, to_json, cc_json, reply_to, date, seen, flagged, size, kind, main, leave, leave_post)
         VALUES($account, $folder, $folder, ${a.uid}, $mid, $thread, ${std.json.encode(m.refs)}, ${m.subject}, ${m.from.name}, ${m.from.addr},
-        ${people(m.to)}, ${people(m.cc)}, ${m.reply_to}, ${m.date}, ${a.seen}, ${a.flagged}, ${a.size}, $kind, ${m.unsubscribe}, ${m.unsubscribe_post})
+        ${people(m.to)}, ${people(m.cc)}, ${m.reply_to}, ${m.date}, ${a.seen}, ${a.flagged}, ${a.size}, $kind, $main, ${m.unsubscribe}, ${m.unsubscribe_post})
         """.exec()?
     let id = sql"SELECT id FROM messages WHERE srv_folder = $folder AND uid = ${a.uid}".scalar<i64>()?
     let text = ""
@@ -657,7 +665,7 @@ priv fn mark(account: i64, ms: Vec<Message>, flag: str, on: bool, now: i64) -> D
 pub fn sort_sender(addr: str, kind: i64) needs { sql.Db } fails { sql.Error } {
     let who = std.text.ascii_lower_str(addr)
     let _ = sql"INSERT INTO senders(addr, kind) VALUES($who, $kind) ON CONFLICT(addr) DO UPDATE SET kind = excluded.kind".exec()?
-    let _ = sql"UPDATE messages SET kind = $kind WHERE from_addr = $addr COLLATE NOCASE".exec()?
+    let _ = sql"UPDATE messages SET kind = $kind, main = 0 WHERE from_addr = $addr COLLATE NOCASE".exec()?
 }
 
 /// Senders you placed yourself.
@@ -679,15 +687,16 @@ priv fn resort() needs { sql.Db } fails { sql.Error } {
     } })?
 }
 
-/// Brings a Gmail inbox in line with Google's categories, by UID. Returns what changed.
-pub fn recategorize(folder: i64, of: Map<i64, i64>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+/// Brings a Gmail inbox in line with Google's categories and what it shows in Primary, by UID. Returns what changed.
+pub fn recategorize(folder: i64, of: Map<i64, i64>, first: Set<i64>) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } {
         let mine = placed()?
         let changed: Vec<i64> = []
         for m in in_folder(folder)? {
             if mine.contains(std.text.ascii_lower_str(m.from_addr)) { continue }
             let kind = bloodmail.sort.from_google(of.lookup(m.uid) ?? 0, m.from_addr, m.subject).number()
-            if kind != m.kind { let _ = sql"UPDATE messages SET kind = $kind WHERE id = ${m.id}".exec()?; changed.push(m.id) }
+            let main = first.contains(m.uid)
+            if kind != m.kind || main != m.main { let _ = sql"UPDATE messages SET kind = $kind, main = $main WHERE id = ${m.id}".exec()?; changed.push(m.id) }
         }
         changed
     } })?

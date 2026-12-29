@@ -98,6 +98,8 @@ pub struct Filter {
     pub awake_only: bool = false
     /// Show one kind of mail.
     pub kind: Option<i64> = .None
+    /// Kinds with no place of their own. They are in Primary, so that nothing is only among all mail.
+    pub folded: [bool; 5] = [false; 5]
 }
 
 /// One conversation in a list: its newest matching message and what the row must show at a glance.
@@ -113,7 +115,7 @@ pub struct Entry {
 
 pub struct Listing {
     pub entries: Vec<Entry> = []
-    /// Unread conversations of each kind, before the kind filter.
+    /// Unread conversations of each kind, before the kind filter. Primary's include those of other kinds that are in it.
     pub unread: [u64; 5] = [0; 5]
 }
 
@@ -144,9 +146,10 @@ pub fn Mailbox.list(b: Mailbox, f: Filter) -> Listing {
     let sleepers = f.awake_only && b.asleep.len() > 0
     for e in all {
         if sleepers && b.asleep.contains(e.thread) { continue }
-        let kind = b.kind_of(e)
-        if e.unread { out.unread[kind.to_u64()] += 1 }
-        if f.kind is .Some(want) && want != kind { continue }
+        let (kind, main) = b.kind_of(e)
+        let also = kind != 0 && (main || f.folded[kind.to_u64()])
+        if e.unread { out.unread[kind.to_u64()] += 1; if also { out.unread[0] += 1 } }
+        if f.kind is .Some(want) && want != kind && !(want == 0 && also) { continue }
         out.entries.push(e)
     }
     // Equal times fall back to position, so rows never swap places between frames.
@@ -154,12 +157,14 @@ pub fn Mailbox.list(b: Mailbox, f: Filter) -> Listing {
     move out
 }
 
-/// A conversation is personal once a person is in it, whatever the later messages look like.
-priv fn Mailbox.kind_of(b: Mailbox, e: Entry) -> i64 {
+/// What kind of conversation this is, and whether Google has it in Primary as well. It is personal once a person
+/// is in it, whatever the later messages look like.
+priv fn Mailbox.kind_of(b: Mailbox, e: Entry) -> (i64, bool) {
     let k = b.messages[e.newest.to_u64()].kind
-    if k == 0 { return 0 }
-    for x in b.members(e.thread) { if b.messages[x.to_u64()].kind == 0 { return 0 } }
-    if k > 4 { 3 } else { k }
+    if k == 0 { return (0, true) }
+    let main = false
+    for x in b.members(e.thread) { let m = b.messages[x.to_u64()]; if m.kind == 0 { return (0, true) }; main = main || m.main }
+    (if k > 4 { 3 } else { k }, main)
 }
 
 /// Unread conversations in each folder.

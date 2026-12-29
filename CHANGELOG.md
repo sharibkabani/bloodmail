@@ -4,6 +4,7 @@
 
 - Pointing at the inbox tabs opens the one you point at, every time. The others stay where they are.
 - Pointing works while another app has a see-through window on top, such as one around the notch. It used to stop until the next click.
+- Primary has everything Gmail shows in Primary, such as bank transfers when Gmail's Updates tab is off. The mail of a tab you hide goes to Primary too.
 
 ## 0.2.1
 

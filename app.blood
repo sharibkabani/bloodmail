@@ -746,10 +746,17 @@ priv fn State.kind_here(s: State) -> Option<i64> {
     if k >= 0 { .Some(k) } else { .None }
 }
 
+/// The kinds of mail you have hidden the tab of.
+priv fn State.folded(s: State) -> [bool; 5] {
+    let out: [bool; 5] = [false; 5]
+    for k in 1..5i64 { out[k.to_u64()] = s.layout.home(.Kind(k)) == .Hidden }
+    out
+}
+
 /// Rebuilds the list for the current place, keeping the same conversation selected.
 priv fn State.arrange(mut s: State) needs { sql.Db } fails { sql.Error } {
     let keep = s.current()
-    let f = bloodmail.mailbox.Filter { starred: s.place == .Starred, asleep: s.place == .Snoozed, awake_only: s.at_inbox() || s.place is .Kind(_), kind: s.kind_here() }
+    let f = bloodmail.mailbox.Filter { starred: s.place == .Starred, asleep: s.place == .Snoozed, awake_only: s.at_inbox() || s.place is .Kind(_), kind: s.kind_here(), folded: s.folded() }
     for x in s.folders { if x.role == "trash" || x.role == "junk" { let _ = f.binned.insert(x.id) } }
     for id in s.here() { let _ = f.here.insert(id) }
     if s.place == .Found { f.found = .Some(s.hits.clone()) }
@@ -763,7 +770,7 @@ priv fn State.arrange(mut s: State) needs { sql.Db } fails { sql.Error } {
     s.kinds = [0; 5]
     for x in s.folders {
         if x.role != "inbox" { continue }
-        let inbox = bloodmail.mailbox.Filter { awake_only: true }
+        let inbox = bloodmail.mailbox.Filter { awake_only: true, folded: s.folded() }
         let _ = inbox.here.insert(x.id)
         let each = s.mail.list(inbox).unread
         for i in 0..5u64 { s.kinds[i] += each[i] }
@@ -950,7 +957,7 @@ pub fn State.hear(mut s: State, move e: bloodmail.sync.Event) needs { sql.Db, st
                 // A new reply brings a snoozed conversation straight back.
                 if s.mail.lookup(account, m.thread) is .Some(t) && s.mail.until(t) > 0 { bloodmail.store.snooze(account, m.thread, 0)?; s.mail.sleep(t, 0); s.stale = true }
                 // Promotions and social noise can wait until you look.
-                if m.kind == 0 || s.news == 2 || (s.news == 1 && m.kind != 2 && m.kind != 4) { news.push(m.clone()) }
+                if m.kind == 0 || m.main || s.news == 2 || (s.news == 1 && m.kind != 2 && m.kind != 4) { news.push(m.clone()) }
             }
             if s.quiet.contains(account) { return s.settle()? }
             if !s.focused && news.len() > 3 { s.effects.push(.Notify { title: "${news.len()} new messages", subtitle: "", body: "${s.sent_to(account)}From ${sender(news[0])} and others", thread: "$account ${news[0].thread}" }) }
@@ -1821,7 +1828,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             // Your own replies say nothing about where a conversation belongs.
             let from = (s.items.find({ x => !s.is_me(x.message.from_addr) }) ?? return).message.from_addr
             bloodmail.store.sort_sender(from, k)?
-            for i in 0..s.mail.messages.len() { if std.text.eq_ignore_ascii_case(s.mail.messages[i].from_addr, from) { s.mail.messages[i].kind = k } }
+            for i in 0..s.mail.messages.len() { if std.text.eq_ignore_ascii_case(s.mail.messages[i].from_addr, from) { s.mail.messages[i].kind = k; s.mail.messages[i].main = false } }
             s.stale = true
             s.say("Mail from $from goes to ${bloodmail.sort.Kind.from_number(k).label()}")
         }
@@ -1841,7 +1848,7 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Nudge { place, by } => s.nudge(place, by)?
         .PutPlace { place, home } => {
             s.place_at(place, home)?
-            if home == .Hidden && s.sheet is .None { s.say("Hidden. Settings, Layout brings it back.") }
+            if home == .Hidden && s.sheet is .None { s.say(if place is .Kind(_) { "Hidden. Its mail is in Primary. Settings, Layout brings it back." } else { "Hidden. Settings, Layout brings it back." }) }
         }
         .PutPane { pane, at } => s.put_pane(pane, at)?
         .ResetLayout => { s.shut(); s.reset_layout()? }

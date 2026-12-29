@@ -507,9 +507,9 @@ priv fn Worker.sync(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.Fd, mut
     for u in there.keys() { if u >= low && !have.contains(u) { missing.push(u.to_u32()) } }
     missing.sort()
     if full && folder == w.inbox && w.account.provider == "google" {
-        let of = w.categories(mut p, mut s, "$low:*")?
+        let (of, first) = w.categories(mut p, mut s, "$low:*")?
         w.smart = of.len() > 0
-        if w.smart { let moved = try { bloodmail.store.recategorize(folder, of)? } catch { e => fail db(e) }; if moved.len() > 0 { tell(hub, bell, .Rows(moved)) } }
+        if w.smart { let moved = try { bloodmail.store.recategorize(folder, of, first)? } catch { e => fail db(e) }; if moved.len() > 0 { tell(hub, bell, .Rows(moved)) } }
     }
     w.fetch_heads(hub, bell, mut p, mut s, folder, missing, f.role == "inbox" && !first)?
 }
@@ -523,14 +523,14 @@ priv fn Worker.fetch_heads(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.
         let got: Vec<bloodmail.store.Arrival> = []
         let batch = bloodmail.imap.uid_set(uids.slice(start, end))
         let sorted = w.smart && folder == w.inbox
-        let of: Map<i64, i64> = if sorted { w.categories(mut p, mut s, batch)? } else { Map.new() }
+        let (of, first): (Map<i64, i64>, Set<i64>) = if sorted { w.categories(mut p, mut s, batch)? } else { (Map.new(), Set.new()) }
         let own = w.account.provider == "google" && (bloodmail.store.folder(folder) ?? .None) is .Some(f) && f.role == "archive"
         s.fetch(mut p, batch, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])", { x, buf =>
             if x.body is .Some((a, b)) && !(own && x.draft) {
                 let mail = bloodmail.mime.parse_head(buf[a..b])
                 // Some senders give no date, or one centuries away, which would sit on top for good.
                 if mail.date <= 0 || mail.date > x.arrived + 86400 && x.arrived > 0 { mail.date = x.arrived }
-                got.push(bloodmail.store.Arrival { uid: x.uid, size: x.size, seen: x.seen, flagged: x.flagged, mail, category: if sorted { of.lookup(x.uid.to_i64()) ?? 0 } else { -1 } })
+                got.push(bloodmail.store.Arrival { uid: x.uid, size: x.size, seen: x.seen, flagged: x.flagged, mail, category: if sorted { of.lookup(x.uid.to_i64()) ?? 0 } else { -1 }, main: first.contains(x.uid.to_i64()) })
             }
         })?
         let fresh: Vec<i64> = []
@@ -549,15 +549,19 @@ priv fn Worker.fetch_heads(mut w: Worker, hub: Shared<Mutex<Hub>>, bell: std.os.
     }
 }
 
-/// Asks Google which of these inbox messages belong outside Primary.
-priv fn Worker.categories(mut w: Worker, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session, set: str) -> Map<i64, i64> needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
+/// Asks Google what kind of mail these inbox messages are, and which it shows in Primary. That is not only those of
+/// no kind: someone who has turned off a tab in Gmail, such as Updates, finds its mail in Primary.
+priv fn Worker.categories(mut w: Worker, mut p: bloodmail.net.Port, mut s: bloodmail.imap.Session, set: str) -> (Map<i64, i64>, Set<i64>) needs { bloodmail.imap.Wire } fails { bloodmail.net.Error } {
     let out: Map<i64, i64> = Map.new()
     let kinds = [("promotions", 2i64), ("social", 4i64), ("updates", 3i64), ("forums", 3i64)]
     let ask: Vec<str> = []
+    let first: Set<i64> = Set.new()
     for k in kinds { ask.push("UID $set X-GM-RAW \"category:${k.0}\"") }
-    let hits = try { s.searches(mut p, ask)? } catch { e => { if e.fault == .Refused { return out }; fail e } }
-    for i in 0..hits.len() { for u in hits[i] { out.insert(u.to_i64(), kinds[i].1) } }
-    out
+    ask.push("UID $set X-GM-RAW \"category:primary\"")
+    let hits = try { s.searches(mut p, ask)? } catch { e => { if e.fault == .Refused { return (out, first) }; fail e } }
+    for i in 0..kinds.len() { for u in hits[i] { out.insert(u.to_i64(), kinds[i].1) } }
+    for u in hits[kinds.len()] { let _ = first.insert(u.to_i64()) }
+    (out, first)
 }
 
 /// Makes (`folder` 0), renames or, with no name, removes a folder, then reads the list again.

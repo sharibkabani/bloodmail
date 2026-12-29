@@ -1,7 +1,7 @@
 namespace bloodmail.mailbox
 
 priv fn letter(id: i64, folder: i64, thread: str, date: i64, kind: i64, seen: bool, flagged: bool) -> bloodmail.store.Message {
-    bloodmail.store.Message { id, account_id: 1, folder_id: folder, srv_folder: folder, uid: id, mid: "m$id", thread: thread.clone(), subject: "", from_name: "", from_addr: "", to_json: "[]", date, seen, flagged, state: 0, preview: "", files: "[]", kind, leave: false }
+    bloodmail.store.Message { id, account_id: 1, folder_id: folder, srv_folder: folder, uid: id, mid: "m$id", thread: thread.clone(), subject: "", from_name: "", from_addr: "", to_json: "[]", date, seen, flagged, state: 0, preview: "", files: "[]", kind, main: false, leave: false }
 }
 
 /// The slow, obvious way to build the same list.
@@ -65,5 +65,24 @@ test "one person in a conversation makes all of it personal" {
         assert b.list(f).entries.len() == 0 && b.list(f).unread == [0, 0, 1, 1, 0]
         b.put(letter(3, 0, "a", 0, 0, true, false))
         assert b.list(f).entries.len() == 1 && b.list(f).unread == [1, 0, 1, 0, 0]
+    }
+}
+
+/// How many conversations the tab for this kind has.
+priv fn shown(b: Mailbox, mut f: Filter, kind: i64) -> u64 { f.kind = .Some(kind); b.list(f).entries.len() }
+
+test "what Google has in Primary is in Primary and under its own kind, and a kind without a tab goes to Primary" {
+    provide { std.sys.Random.Fixed } {
+        let b = Mailbox.open()
+        b.put(bloodmail.store.Message { main: true, ..letter(1, 0, "transfer", 3, 3, false, false) })
+        b.put(letter(2, 0, "code", 2, 3, false, false))
+        b.put(letter(3, 0, "sale", 1, 2, false, false))
+        let f = Filter {}
+        let _ = f.here.insert(0)
+        assert shown(b, mut f, 0) == 1 && shown(b, mut f, 3) == 2 && shown(b, mut f, 2) == 1 && b.list(f).unread == [1, 0, 1, 2, 0]
+        // With a kind's tab hidden, there is nothing that only the list of all mail has.
+        f.folded[2] = true
+        f.folded[3] = true
+        assert shown(b, mut f, 0) == 3 && b.list(f).unread[0] == 3
     }
 }

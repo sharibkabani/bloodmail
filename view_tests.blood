@@ -1003,9 +1003,9 @@ test "a tab goes to the sidebar and back, and what it shows goes with it" {
         send(mut s, mut w, mut sh, .Up { x: s.pane_x(.List) + 24.0, y: bloodmail.app.HEAD_H + 15.0 })
         rest(mut s, mut w, mut sh)
         assert s.place == .Role("inbox") && s.tab == 1 && s.len() == 2 && !down(s).contains("Business") && along(s).starts_with("Business All Primary")
-        // Hidden, its mail is still in All, which can move but not hide.
+        // Hidden, its mail is in Primary, and still in All, which can move but not hide.
         act(mut s, mut w, mut sh, [.PutPlace { place: .Kind(1), home: .Hidden }, .PutPlace { place: .Kind(-1), home: .Hidden }])
-        assert s.tab == 0 && along(s) == "All Primary Promotions Social Updates"
+        assert s.tab == 0 && along(s) == "All Primary Promotions Social Updates" && s.len() == 2
         act(mut s, mut w, mut sh, [.PutPlace { place: .Kind(-1), home: .Side }])
         click(mut s, mut w, mut sh, "All")?
         assert s.place == .Kind(-1) && s.len() == 2
