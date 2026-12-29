@@ -1249,14 +1249,24 @@ priv fn State.next(mut s: State) needs { sql.Db } fails { sql.Error } {
         }
         .Client => {
             let id = u.client.value.trim()
-            if id.is_empty() { s.with_setup { mut u => u.error = "Paste the client ID." }; return }
             let plan = u.plan ?? return
+            if id.is_empty() && !bloodmail.setup.built_in(plan.account.provider).is_empty() { s.by_browser(plan.account.provider)?; return }
+            if id.is_empty() { s.with_setup { mut u => u.error = "Paste the client ID." }; return }
             bloodmail.store.set("client.${plan.account.provider}", id)?
             bloodmail.store.set("secret.${plan.account.provider}", u.secret.value.trim())?
             s.browser(id, u.secret.value.trim())
         }
         _ => {}
     }
+}
+
+/// Signs in under an ID typed here before, or else the app's own. False if there is neither.
+priv fn State.by_browser(mut s: State, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = bloodmail.store.setting("client.$provider")?
+    if !id.is_empty() { s.browser(id, bloodmail.store.setting("secret.$provider")?); return true }
+    let own = bloodmail.setup.built_in(provider)
+    if !own.is_empty() { s.browser(own, "") }
+    !own.is_empty()
 }
 
 priv fn State.browser(mut s: State, id: str, secret: str) {
@@ -1909,13 +1919,11 @@ priv fn State.react(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .Next => s.next()?
         .Restart => { s.with_setup { mut u => u.step = .Email; u.error = ""; u.password = ui.TextField {} }; cmds.focus(setup_field("email")) }
         .UseBrowser => {
-            let .Setup(u) = s.sheet else { return }
-            let provider = (u.plan ?? return).account.provider
-            let id = bloodmail.store.setting("client.$provider")?
-            let secret = bloodmail.store.setting("secret.$provider")?
-            if id.is_empty() { s.with_setup { mut u => u.step = .Client; u.error = "" }; cmds.focus(setup_field("client")) } else { s.browser(id, secret) }
+            let .Setup(u) = s.sheet.clone() else { return }
+            let provider = (u.plan ?? return).account.provider.clone()
+            if !s.by_browser(provider)? { s.with_setup { mut u => u.step = .Client; u.error = "" }; cmds.focus(setup_field("client")) }
         }
-        .UsePassword => { s.effects.push(.CancelBrowser); s.with_setup { mut u => u.step = .Password; u.error = "" }; cmds.focus(first_field(.Password)) }
+        .UsePassword => { s.effects.push(.CancelBrowser); s.with_setup { mut u => u.step = if u.plan is .Some(p) && p.password { .Password } else { .Client }; u.error = "" }; cmds.focus(first_field(.Password)) }
         .UseServers => { s.with_setup { mut u => u.step = .Servers; u.error = "" }; cmds.focus(first_field(.Servers)) }
         .RemoveAccount(id) => { s.shut(); if s.compose is .Some(c) && c.account == id { s.compose = .None }; s.effects.push(.Forget(id)) }
         .Refresh => { s.sheet = .None; for a in s.accounts { s.effects.push(.Tell { account: a.id, cmd: .Refresh }) }; s.say("Checking for new mail") }

@@ -2,7 +2,7 @@
 namespace bloodmail.app
 
 /// Kept equal to `package.blood` by the build.
-pub const VERSION: str = "0.2.2"
+pub const VERSION: str = "0.2.3"
 const REPORTS: str = "https://github.com/sharibkabani/bloodmail/issues/new"
 
 @derive(Copy, Eq, Show)

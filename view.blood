@@ -1086,7 +1086,7 @@ priv fn setup(s: bloodmail.app.State, u: bloodmail.app.Setup, mut v: ui.View<blo
                 .Email | .Looking => if again { ("Sign in again", u.email.value.clone()) } else { (if first { "Bloodmail" } else { "Add an account" }, if first { "Fast, quiet mail." } else { "It gets its own inbox, and joins the shared one." }) }
                 .Password | .Checking => (if u.steps().len() > 0 { "Make an app password" } else { "Enter your password" }, match plan { .Some(p) => p.hint.clone(), .None => "" })
                 .Servers => ("Mail servers", "Bloodmail could not find these on its own. Your provider lists them under IMAP and SMTP.")
-                .Client => ("Connect to $brand", "$brand only lets registered apps sign in. Paste the client ID from your own free registration. The README has the steps.")
+                .Client => if !bloodmail.setup.built_in(provider).is_empty() { ("Sign in with $brand", "Your browser opens $brand's page. For an outlook.com, hotmail.com or live.com address, first turn on “Let devices and apps use IMAP” in Outlook.com, under Settings, Mail, Forwarding and IMAP.") } else { ("Connect to $brand", "$brand only lets registered apps sign in. Paste the client ID from your own free registration. The README has the steps.") }
                 .Browser => ("Finish in your browser", "Approve access there and come back. This window will continue by itself.")
             }
             let ts = v.style(type_style(k.text, if big > 40.0 { 34.0 } else { 22.0 }, ui.FACE_SEMIBOLD))
@@ -1123,7 +1123,7 @@ priv fn setup(s: bloodmail.app.State, u: bloodmail.app.Setup, mut v: ui.View<blo
                     input(mut v, k, "setup-user", "User name", u.user, .User)
                     secret(u.password, mut v, k)
                 }
-                .Client => {
+                .Client => if bloodmail.setup.built_in(provider).is_empty() {
                     input(mut v, k, "setup-client", "Client ID", u.client, .Client)
                     if provider == "google" { input(mut v, k, "setup-secret", "Client secret", u.secret, .Secret) }
                 }

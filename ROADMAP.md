@@ -42,14 +42,13 @@ one command that builds, notarizes and publishes; Gmail's app password explained
 Still open:
 
 - **macOS 15 and 26.** Built for them, only run on 27. The Intel half has only run on Apple silicon, translated.
-- **Outlook sign-in** with a button, using one registration of ours instead of one per person.
+- **Sending from newer personal Outlook accounts.** Microsoft refuses SMTP for them, and its other way in, Graph, was losing mail in December 2026.
 - **Bug reports without GitHub**: an email address for people who have no account there.
 - **VoiceOver**: pointing at Settings where it covers an open message finds the message. Moving with the keyboard works.
 - **A trial with 5 to 10 people** before the link goes on the website.
 
 ## Needed from the owner
 
-- Outlook: a free app registration in Microsoft Entra.
 - The key that signs updates is in the keychain of the Mac that releases. Without a copy of it, nobody can update the app again.
 
 ## Later

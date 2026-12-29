@@ -125,6 +125,9 @@ pub fn discover(email: str) -> Plan needs { bloodmail.net.Web, std.sys.Clock } {
 @derive(Eq)
 pub struct Client { pub id: str = "", pub secret: str = "" }
 
+/// The ID Bloodmail is registered under with a provider, or nothing. It is not a secret: every copy has it.
+pub fn built_in(provider: str) -> str { if provider == "microsoft" { "a4f37664-ec8d-46ba-90c9-3c17ec41e918" } else { "" } }
+
 @derive(std.Json)
 priv struct Grant { access_token: str = "", refresh_token: str = "", expires_in: i64 = 0, error: str = "" }
 

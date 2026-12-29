@@ -48,7 +48,9 @@ priv fn try_account(a: bloodmail.store.Account, secret: bloodmail.imap.Secret) n
     defer p.close()
     let s = bloodmail.imap.open(mut p, a.imap_host, a.imap_port, security(a.imap_tls), a.username, secret)?
     s.close(mut p)
-    bloodmail.smtp.check(mut p, a.smtp_host, a.smtp_port, security(a.smtp_tls), a.username, secret)?
+    // Reading is worth having without sending. A message that cannot go says why.
+    let sends: Result<(), bloodmail.net.Error> = try bloodmail.smtp.check(mut p, a.smtp_host, a.smtp_port, security(a.smtp_tls), a.username, secret)
+    if sends is .Err(e) && e.text != bloodmail.smtp.NO_SENDING { fail e.clone() }
 }
 
 priv fn security(s: str) -> bloodmail.net.Security { match s { "tls" => .Tls, "starttls" => .StartTls, _ => .None } }

@@ -46,27 +46,14 @@ Type your address and Bloodmail finds the servers. What it asks for next depends
 | Provider | What you need |
 |---|---|
 | Gmail | An [app password](https://myaccount.google.com/apppasswords) (needs 2-Step Verification), or a client ID, below |
-| Outlook, Hotmail, Microsoft 365 | A client ID, below. Microsoft no longer accepts passwords |
+| Outlook, Hotmail, Microsoft 365 | Your browser: you sign in on Microsoft's own page. See below |
 | iCloud, Yahoo, AOL, Fastmail | An app password from your account's security page |
 | GMX, WEB.DE | Your password, after turning on IMAP in their settings |
 | Anything else with IMAP and SMTP | Your password. If the servers can't be found, you type them in |
 
 Every connection is encrypted by macOS itself, the same way Safari's are, and a server without a certificate macOS trusts is refused. Passwords and tokens are kept in the Mac keychain.
 
-<details>
-<summary><b>Client ID for Microsoft</b></summary>
-
-1. You need a Microsoft directory of your own. A personal Outlook account has none, and the admin center turns it away: "does not exist in tenant 'Microsoft Services'". A [free Azure account](https://azure.microsoft.com/free) comes with one. [Azure for Students](https://azure.microsoft.com/free/students) does too, and asks for no card.
-2. In the [Entra admin center](https://entra.microsoft.com), open App registrations and choose New registration.
-3. Allow accounts in any organizational directory and personal Microsoft accounts.
-4. Under Redirect URI choose "Public client/native" and enter `http://localhost`.
-5. Under Authentication, allow public client flows.
-6. Copy the Application (client) ID into Bloodmail. There is no secret.
-7. For an outlook.com, hotmail.com or live.com address, open Outlook.com's settings, Mail, Forwarding and IMAP, and turn on "Let devices and apps use IMAP". It is [off by default](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com).
-
-Many newer personal Outlook accounts can read mail in apps like this one but not send it. Microsoft refuses with "SmtpClientAuthentication is disabled for the Mailbox", and there is no setting for it.
-
-</details>
+For an outlook.com, hotmail.com or live.com address, first open Outlook.com's settings, Mail, Forwarding and IMAP, and turn on "Let devices and apps use IMAP". It is [off by default](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com). Many newer personal accounts can read mail in apps like this one but not send it: Microsoft has turned that off, and there is no setting for it. Some work and school accounts need their administrator's approval.
 
 <details>
 <summary><b>Client ID for Google</b></summary>

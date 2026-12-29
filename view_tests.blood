@@ -1852,3 +1852,21 @@ test "a notification says who, what about, and how it starts" {
         assert s.effects.any({ e => e is .Tell { cmd, .. } && cmd is .Glance }) && !s.effects.any({ e => e is .Tell { cmd, .. } && cmd is .Refresh })
     }
 }
+
+test "Outlook signs in through the browser with nothing to paste, and cancelling goes back a step" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let s = small_box()?
+        let c = ui.Cmds.new<bloodmail.app.Msg>()
+        s.update(.AddAccount, mut c)
+        s.hear(.Found(bloodmail.setup.known("ada@outlook.com") ?? fail std.NotFound {}))?
+        assert s.sheet is .Setup(u) && u.step == .Client
+        s.effects.clear()
+        s.update(.Next, mut c)
+        assert s.sheet is .Setup(u) && u.step == .Browser
+        assert s.effects.any({ e => e is .Browser { account, client } && client.id == bloodmail.setup.built_in("microsoft") && account.auth == "oauth" })
+        s.update(.UsePassword, mut c)
+        assert s.sheet is .Setup(u) && u.step == .Client
+        // Google has none yet, so it still asks for one.
+        assert bloodmail.setup.built_in("google").is_empty()
+    }
+}

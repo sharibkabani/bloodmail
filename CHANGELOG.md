@@ -1,5 +1,9 @@
 # What is new
 
+## 0.2.3
+
+- Outlook, Hotmail and Microsoft 365 sign in through the browser, with nothing to set up first. Newer personal accounts can read but not send, because Microsoft has turned that off for them. Bloodmail now says so.
+
 ## 0.2.2
 
 - Pointing at the inbox tabs opens the one you point at, every time. The others stay where they are.

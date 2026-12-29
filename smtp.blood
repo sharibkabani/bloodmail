@@ -74,9 +74,12 @@ priv fn Session.sign_in(mut s: Session, mut p: bloodmail.net.Port, user: str, se
     }
     if r.code != 235 {
         if r.code >= 400 && r.code < 500 { fail judge(r) }
-        fail bloodmail.net.Error { fault: .Auth, text: r.text.replace("\n", " ") }
+        fail bloodmail.net.Error { fault: .Auth, text: if r.text.contains("SmtpClientAuthentication is disabled") { NO_SENDING } else { r.text.replace("\n", " ") } }
     }
 }
+
+/// Many newer personal Outlook accounts are like this. They can be read, and have no setting for it.
+pub const NO_SENDING: str = "Microsoft doesn't let this account send from other mail apps. Send it from Outlook.com."
 
 priv fn b64(t: str) -> str { std.enc.base64_str(std.bytes.of_str(t).view_of(), .Standard) }
 
