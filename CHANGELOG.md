@@ -2,7 +2,7 @@
 
 ## 0.2.3
 
-- Outlook, Hotmail and Microsoft 365 sign in through the browser, with nothing to set up first. Newer personal accounts can read but not send, because Microsoft has turned that off for them. Bloodmail now says so.
+- Outlook, Hotmail and Microsoft 365 sign in through the browser, with nothing to set up first. Some newer personal accounts can read but not send, because Microsoft has turned that off for them. Bloodmail says so when it happens.
 - The Yahoo sign-in step says that new accounts may have to wait for an app password.
 - Folders inside a folder are folded away under it, with one arrow to open them. A mailbox once imported into Outlook used to fill the sidebar with its folders, and could stand in for your real Sent.
 - Deleting a folder that has others in it moves all their mail to the bin first. If one of them cannot be opened, nothing is deleted.
