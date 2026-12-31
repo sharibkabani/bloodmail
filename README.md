@@ -1,17 +1,18 @@
 # Bloodmail downloads
 
-**13** downloads so far. Updated 2026-12-30.
+**15** downloads so far. Updated 2026-12-31.
 
 ```mermaid
 xychart-beta
   title "Downloads in all"
-  x-axis ["12-29", "12-30"]
-  y-axis "downloads" 0 --> 14
-  line [3, 13]
+  x-axis ["12-29", "12-30", "12-31"]
+  y-axis "downloads" 0 --> 16
+  line [3, 13, 15]
 ```
 
 | Day | New downloads | Downloads in all | Updates fetched | Copies in use, about |
 |---|---:|---:|---:|---:|
+| 2026-12-31 | 2 | 15 | 0 | 1 |
 | 2026-12-30 | 10 | 13 | 4 | 11 |
 | 2026-12-29 | 3 | 3 | 0 | – |
 
